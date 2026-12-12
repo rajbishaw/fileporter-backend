@@ -1384,6 +1384,62 @@ impl Node {
         self.finish(&tid, res);
     }
 
+    /// Make every file in `batch` durable with one flush, then put each in
+    /// place. A file only ever appears under its real name after it matched
+    /// the sender's hash and reached the disk.
+    async fn commit(
+        &self,
+        batch: &mut Batch,
+        choices: &HashMap<u32, ConflictPolicy>,
+        failed: &mut Vec<u32>,
+    ) {
+        if batch.files.is_empty() {
+            return;
+        }
+        let synced = match batch.last.take() {
+            Some(f) => full_sync(f).await,
+            None => Ok(()),
+        };
+        batch.bytes = 0;
+        for v in std::mem::take(&mut batch.files) {
+            if let Err(e) = &synced {
+                tracing::warn!(error = %e, "received files couldn't be flushed to disk");
+                let _ = std::fs::remove_file(&v.part);
+                failed.push(v.id);
+                continue;
+            }
+            let exists = std::fs::symlink_metadata(&v.target).is_ok();
+            let replace = exists
+                && choices.get(&v.id) == Some(&ConflictPolicy::Replace)
+                && !v.target.is_dir();
+            // Replace = the user's file goes to the Trash first. If
+            // that fails, keep both rather than lose anything.
+            let trashed = replace && {
+                let (t, trash) = (v.target.clone(), self.0.trash.clone());
+                match tokio::task::spawn_blocking(move || trash.put(&t)).await {
+                    Ok(Ok(())) => true,
+                    other => {
+                        tracing::warn!(
+                            ?other,
+                            "couldn't move the replaced file to the Trash; keeping both"
+                        );
+                        false
+                    }
+                }
+            };
+            let final_path = if exists && !trashed {
+                keep_both_path(&v.target)
+            } else {
+                v.target.clone()
+            };
+            if let Err(e) = std::fs::rename(&v.part, &final_path) {
+                tracing::warn!(error = %e, "received file couldn't be put in place");
+                let _ = std::fs::remove_file(&v.part);
+                failed.push(v.id);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn receive_inner(
         &self,
@@ -1533,7 +1589,11 @@ impl Node {
             discard(cur);
             Fail(mismatch(), true)
         };
+        // Verified files waiting for one shared flush to disk before they're
+        // put in place (see `commit`).
+        let mut batch = Batch::default();
 
+        let outcome: Result<(), Fail> = async {
         loop {
             let m = tokio::select! {
                 _ = token.cancelled() => {
@@ -1597,40 +1657,22 @@ impl Node {
                     let Some(mut c) = cur.take() else {
                         return Err(protocol(&mut cur));
                     };
-                    let flushed = c.file.flush().await.and(c.file.sync_all().await);
+                    let flushed = match c.file.flush().await {
+                        Ok(()) => light_sync(&c.file).await,
+                        Err(e) => Err(e),
+                    };
                     let ok = flushed.is_ok()
                         && c.written == c.expected
                         && c.hasher.finalize().as_bytes() == &blake3;
-                    drop(c.file);
                     if ok {
-                        let exists = std::fs::symlink_metadata(&c.target).is_ok();
-                        let replace = exists
-                            && choices.get(&c.id) == Some(&ConflictPolicy::Replace)
-                            && !c.target.is_dir();
-                        // Replace = the user's file goes to the Trash first. If
-                        // that fails, keep both rather than lose anything.
-                        let trashed = replace
-                            && {
-                                let (t, trash) = (c.target.clone(), self.0.trash.clone());
-                                match tokio::task::spawn_blocking(move || trash.put(&t)).await {
-                                    Ok(Ok(())) => true,
-                                    other => {
-                                        tracing::warn!(?other, "couldn't move the replaced file to the Trash; keeping both");
-                                        false
-                                    }
-                                }
-                            };
-                        let final_path = if exists && !trashed {
-                            keep_both_path(&c.target)
-                        } else {
-                            c.target.clone()
-                        };
-                        if let Err(e) = std::fs::rename(&c.part, &final_path) {
-                            tracing::warn!(error = %e, "received file couldn't be put in place");
-                            let _ = std::fs::remove_file(&c.part);
-                            failed.push(c.id);
+                        batch.bytes += c.written;
+                        batch.files.push(Verified { id: c.id, target: c.target, part: c.part });
+                        batch.last = Some(c.file);
+                        if batch.files.len() >= BATCH_FILES || batch.bytes >= BATCH_BYTES {
+                            self.commit(&mut batch, &choices, &mut failed).await;
                         }
                     } else {
+                        drop(c.file);
                         tracing::warn!(file = c.id, "received file failed verification");
                         let _ = std::fs::remove_file(&c.part);
                         failed.push(c.id);
@@ -1645,6 +1687,7 @@ impl Node {
                     if cur.is_some() {
                         return Err(protocol(&mut cur));
                     }
+                    self.commit(&mut batch, &choices, &mut failed).await;
                     self.set_state(tid, TransferState::Verifying, false, None);
                     put(
                         wr,
@@ -1673,6 +1716,13 @@ impl Node {
                 }
             }
         }
+        Ok(())
+        }
+        .await;
+        // Files already verified are kept even if the transfer then stopped,
+        // as they were before batching.
+        self.commit(&mut batch, &choices, &mut failed).await;
+        outcome?;
         if failed.is_empty() {
             Ok(())
         } else {
@@ -1695,6 +1745,86 @@ struct Incoming {
     hasher: blake3::Hasher,
     written: u64,
     expected: u64,
+}
+
+/// Flush a received file in groups: up to this many files or bytes share one
+/// full disk flush. Flushing each 4 KB file on its own capped transfers at
+/// ~200 files/s on macOS (each full flush is ~5 ms).
+const BATCH_FILES: usize = 256;
+const BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A received file that matched its hash, waiting to be put in place.
+struct Verified {
+    id: u32,
+    target: PathBuf,
+    part: PathBuf,
+}
+
+#[derive(Default)]
+struct Batch {
+    files: Vec<Verified>,
+    bytes: u64,
+    /// The newest file's handle, used for the batch's full flush.
+    last: Option<tokio::fs::File>,
+}
+
+/// Per-file step of the two-step flush.
+/// macOS: plain `fsync` hands the file's data to the drive (cheap); the
+/// batch's `F_FULLFSYNC` then empties the drive's cache for all of them.
+/// Linux: nothing here; the batch's `syncfs` writes every file at once.
+/// Elsewhere (Windows): a full flush per file, as before.
+async fn light_sync(f: &tokio::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::fd::AsRawFd;
+        let std = f.try_clone().await?.into_std().await;
+        return tokio::task::spawn_blocking(move || {
+            // SAFETY: `std` owns a valid descriptor for the whole call.
+            if unsafe { libc::fsync(std.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = f;
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    f.sync_all().await
+}
+
+/// Batch step of the two-step flush; see [`light_sync`].
+async fn full_sync(f: tokio::fs::File) -> std::io::Result<()> {
+    #[cfg(target_vendor = "apple")]
+    {
+        // std's sync_all is F_FULLFSYNC on Apple platforms.
+        return f.sync_all().await;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let std = f.into_std().await;
+        return tokio::task::spawn_blocking(move || {
+            // SAFETY: `std` owns a valid descriptor for the whole call.
+            if unsafe { libc::syncfs(std.as_raw_fd()) } == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+    }
+    #[allow(unreachable_code)]
+    {
+        drop(f);
+        Ok(())
+    }
 }
 
 fn discard(cur: &mut Option<Incoming>) {

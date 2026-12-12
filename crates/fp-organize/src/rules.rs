@@ -209,7 +209,8 @@ pub fn preview(store: &Store, req: &RulePreviewRequest) -> Result<StoredPlan, Ap
     let mut b = Builder::new(req.conflict_policy.unwrap_or(ConflictPolicy::KeepBoth));
     let now = SystemTime::now();
     let mut n = 0u32;
-    for f in store.files_for_scan(&req.scan_id)? {
+    for f in store.files_iter(&req.scan_id) {
+        let f = f?;
         if f.item.is_symlink || !matches(&rule, &f, now) {
             continue;
         }

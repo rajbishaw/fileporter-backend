@@ -40,6 +40,7 @@ macro_rules! app_handlers {
             $crate::commands::organize::operation_apply,
             $crate::commands::organize::history_list,
             $crate::commands::organize::operation_detail,
+            $crate::commands::organize::plan_actions,
             $crate::commands::organize::operation_undo,
             $crate::commands::organize::duplicates_find,
             $crate::commands::organize::duplicates_list,

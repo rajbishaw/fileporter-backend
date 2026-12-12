@@ -47,18 +47,21 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 | Command | `req` | Response | Errors | Status |
 |---|---|---|---|---|
 | `categories_summary` | `ScanRef { scanId }` | `CategorySummary[]` | `E_NOT_FOUND` | ✅ |
-| `categorize_preview` | `CategorizePreviewRequest { scanId, destFolderId?, kinds?, conflictPolicy? }` | `Plan` | `E_NOT_FOUND`, `E_PATH_NOT_ALLOWED`, `E_DEST_UNAVAILABLE` | ✅ |
+| `categorize_preview` | `CategorizePreviewRequest { scanId, destFolderId?, kinds?, conflictPolicy? }` | `Plan` (first 100 actions; see `plan_actions`) | `E_NOT_FOUND`, `E_PATH_NOT_ALLOWED`, `E_DEST_UNAVAILABLE` | ✅ |
 | `duplicates_find` | `ScanRef { scanId }` | `JobStarted`; then `op://progress` (phase `hashing`), `op://completed` | `E_NOT_FOUND` | ✅ |
-| `duplicates_list` | `ScanRef { scanId }` | `DuplicateGroup[]` (empty until `duplicates_find` has run for this scan) | `E_NOT_FOUND` | ✅ |
-| `duplicates_preview` | `DuplicatesPreviewRequest { scanId, fileIds, action }` | `Plan` | `E_INVALID_INPUT` (would remove every copy in a group: `details.groupId`) | ✅ |
+| `duplicates_list` | `DuplicatesListRequest { scanId, cursor?, limit? }` (default 50 groups, max 200) | `DuplicatesPage { items: DuplicateGroup[], nextCursor?, groupCount, fileCount, recoverableBytes }` (totals cover all groups; empty until `duplicates_find` has run for this scan) | `E_NOT_FOUND`, `E_INVALID_INPUT` (bad cursor) | ✅ |
+| `duplicates_preview` | `DuplicatesPreviewRequest { scanId, fileIds, action }` | `Plan` (first 100 actions; see `plan_actions`) | `E_INVALID_INPUT` (would remove every copy in a group: `details.groupId`) | ✅ |
 | `rules_list` | — | `Rule[]` | — | ✅ |
 | `rules_save` | `Rule` (no `id` = create) | `Rule` (with `id`) | `E_INVALID_INPUT` (`details.field`), `E_PATH_NOT_ALLOWED`, `E_NOT_FOUND` (unknown `id`) | ✅ |
 | `rules_delete` | `IdRequest { id }` | `null` | `E_NOT_FOUND` | ✅ |
-| `rules_preview` | `RulePreviewRequest { ruleId, scanId, conflictPolicy? }` | `Plan` (may have 0 actions) | `E_NOT_FOUND`, `E_PATH_NOT_ALLOWED`, `E_DEST_UNAVAILABLE` | ✅ |
+| `rules_preview` | `RulePreviewRequest { ruleId, scanId, conflictPolicy? }` | `Plan` (may have 0 actions; first 100; see `plan_actions`) | `E_NOT_FOUND`, `E_PATH_NOT_ALLOWED`, `E_DEST_UNAVAILABLE` | ✅ |
+| `plan_actions` | `PlanActionsRequest { planId, cursor?, limit? }` (default 100, max 500) | `Page<PlannedAction>` | `E_NOT_FOUND` (plan expired or unknown), `E_INVALID_INPUT` (plan already applied, bad cursor) | ✅ |
 | `operation_apply` | `ApplyRequest { planId, confirmReplace }` | `JobStarted`; then `op://progress`, `op://completed` | `E_PLAN_STALE`, `E_INVALID_INPUT` (replace not confirmed), `E_NOT_FOUND` (plan expired or unknown), `E_PATH_NOT_ALLOWED` (folder removed), `E_DEST_UNAVAILABLE` | ✅ |
 | `history_list` | `HistoryListRequest { cursor?, limit? }` | `Page<OperationSummary>` (newest first; scans not listed); `req` may be omitted | — | ✅ |
-| `operation_detail` | `IdRequest { id }` | `OperationDetail` (per-file outcomes) | `E_NOT_FOUND` | ✅ |
+| `operation_detail` | `OperationDetailRequest { id, cursor?, limit? }` (default 100, max 500; `{ id }` alone works) | `OperationDetail { summary, items, nextCursor? }` (one page of per-file outcomes) | `E_NOT_FOUND`, `E_INVALID_INPUT` (bad cursor) | ✅ |
 | `operation_undo` | `IdRequest { id }` | `JobStarted` (the undo is its own operation) | `E_UNDO_UNAVAILABLE`, `E_NOT_FOUND` | ✅ (moves; built early) |
+
+**Large results are paged (0.6.0).** Previews return the first 100 actions in `Plan.actions`; when there are more, `Plan.nextActionsCursor` is set and `plan_actions` returns the rest. `actionCount` is the total, and `operation_apply` always applies the whole plan. A plan is complete when `actions.length === actionCount` or `nextActionsCursor` is set. `operation_detail`'s first page runs the full undo check; later pages a quick one. In `history_list`, operations with more than 500 changed files get a quick `undoable` from the journal (no per-file disk check); `operation_undo` always runs the full check and can still give `E_UNDO_UNAVAILABLE`.
 
 A plan expires 30 minutes after it's created. Applying checks that every file still has the size and modified time it had in the preview; if any differ, the result is `E_PLAN_STALE` (with `details.changedItems`) and nothing changes.
 
@@ -76,8 +79,8 @@ A plan expires 30 minutes after it's created. Applying checks that every file st
 ### Duplicates behaviour (0.5.0)
 
 - **Finding.** `duplicates_find` compares files of the same size: first a BLAKE3 hash of the first 64 KB, then a full hash of those that still match. Empty files, symlinks and cloud placeholders are skipped, and so are files changed since the scan. It is a job (progress phase `hashing`, cancel with `operation_cancel`) but is not listed in History.
-- **Groups.** `duplicates_list` returns groups largest first. `suggestedKeepId` is the oldest copy (by modified time). `recoverableBytes` is size × (copies − 1). `groupId` is stable for the same content.
-- **Preview.** `duplicates_preview` with `action: "trash"` plans moves to the Trash / Recycle Bin; `"moveToReview"` moves them to `FilePorter Review/` in the scanned folder (Keep both on name clashes). At least one copy of every group must stay out of `fileIds`.
+- **Groups.** `duplicates_list` returns pages of groups, most recoverable bytes first. `suggestedKeepId` is the oldest copy (by modified time). `files` lists at most 50 copies (`fileCount` is the real number), suggested keep first and always included; unlisted copies are kept unless their IDs are sent. `recoverableBytes` is size × (copies − 1). `groupId` is stable for the same content.
+- **Preview.** `duplicates_preview` with `action: "trash"` plans moves to the Trash / Recycle Bin; `"moveToReview"` moves them to `FilePorter Review/` in the scanned folder (Keep both on name clashes). At least one copy of every group must stay out of `fileIds`, counting unlisted copies. Only the groups of the chosen files are checked.
 - **Apply** also checks that the copies you kept still exist with the same size; otherwise `E_PLAN_STALE`, and nothing changes.
 
 ### Rules behaviour (0.5.0)

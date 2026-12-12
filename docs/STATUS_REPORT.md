@@ -1,6 +1,6 @@
 # FilePorter backend: status report
 
-Date: 12 Dec 2026 · Contract version: 0.5.0 (draft)
+Date: 12 Dec 2026 · Contract version: 0.6.0 (draft)
 
 Milestones 0–3 and 6–7 are on GitHub (`main`, merged from PR #1). The M4/M5 work and the M6–M7 fixes described here are local on `develop` and not committed yet.
 
@@ -18,6 +18,7 @@ The backend now covers every milestone up to and including Milestone 7:
 Status:
 
 - **All 44 commands in the contract are live.** Only hardening (M8) remains.
+- **Contract 0.6.0 pages large results** (`duplicates_list`, plan previews via the new `plan_actions`, `operation_detail`), so a 194K-file folder with 32,618 duplicate groups no longer freezes the window.
 - **188 automated tests pass.** Two more tests use the real macOS Trash and Keychain, so they only run by hand; both passed.
 - Clippy (warnings treated as errors) and formatting are clean.
 - The dev UI's Duplicates and Rules screens use the real backend.
@@ -128,6 +129,21 @@ The dev UI test covered:
 - Two physical computers.
 - Windows and Linux locally. CI runs on all three after a push.
 
+### Performance and footprint
+
+Full method, numbers and trade-offs: [PERFORMANCE.md](PERFORMANCE.md). Highlights (Apple M1, release build, synthetic folders):
+
+| | Before | After |
+|---|---|---|
+| First scan, 100K / 500K files | 4.7 s / 55 s | 2.7 s / 23 s |
+| Peak memory, scan and screens' queries, 500K files | 1,085 MB | 33 MB |
+| Sort by modified, 500K files | 956 ms | 4 ms |
+| Duplicate re-check after rescanning an unchanged folder | re-reads everything | reads nothing |
+| Database after rescans (Downloads, 201K files) | grew to 380 MB | stays ~110 MB |
+| Clean build output / release binary | 5.0 GB / — | 1.3 GB / 13.9 MB |
+
+How: scan rows written 5,000 per transaction from a separate walker thread; one `lstat` per file; time-ordered 64-bit IDs; indexes for the slow sorts and totals (migrations 0005–0006); duplicate check in chunks of 2,000 files that reuses hashes of unchanged files; freed database space returned after each scan; smaller debug info in builds. Open: rescans still rewrite every row (1.3–1.5× a first scan), and parallel walking was measured but not added. Both are explained in PERFORMANCE.md.
+
 ## 4. What's pending
 
 ### Backend milestones
@@ -139,7 +155,7 @@ The dev UI test covered:
 - **Trash restore on Windows and Linux:** files FilePorter sends to the Recycle Bin / Trash can't be restored by Undo there. Undo reports them instead.
 - **Resuming partial transfers:** Retry starts from the beginning.
 - **Rules run only when you click "Preview & apply".** Running them automatically when files arrive is a future release.
-- **Security setting:** `tauri.conf.json` has a relaxed Content Security Policy for the `ui-dev` prototype. Restore the strict one when the real UI replaces it.
+- **Frontend:** the app window now loads the real frontend ([rajbishaw/fileporter-frontend](https://github.com/rajbishaw/fileporter-frontend)) with the strict Content Security Policy. Its Duplicates and Rules screens are wired to the backend (local change in that repo, not pushed).
 - **History cost:** each row checks files on disk to decide whether undo is safe; very large operations may need caching.
 - **CI:** the first run on GitHub failed on Windows only. That is fixed locally and will be confirmed by the next push.
 

@@ -593,3 +593,211 @@ async fn hidden_computer_refuses_new_pairings_but_can_be_shown() {
     let incoming = wait_for(&b, ev::PAIR_INCOMING, |_| true).await;
     assert_eq!(incoming["code"], started.code.as_str());
 }
+
+/// Received files are flushed to disk in batches. Every file must still land
+/// whole under its real name, across several batches, and stopping halfway
+/// keeps the files already verified and leaves no partial files behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_files_land_whole_across_batches_and_on_cancel() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("many");
+    let n = 700; // more than two batches of 256
+    for i in 0..n {
+        write(
+            &dir.join(format!("d{}/f{i}.txt", i % 7)),
+            &pattern(1000 + i, i as u8),
+        );
+    }
+    let check = |root: &Path| {
+        let all = walk(root);
+        assert!(
+            all.iter()
+                .all(|p| !p.to_string_lossy().ends_with(".fporter-part")),
+            "no partial files left"
+        );
+        let mut whole = 0;
+        for i in 0..n {
+            let p = root.join(format!("many/d{}/f{i}.txt", i % 7));
+            if let Ok(got) = std::fs::read(&p) {
+                assert_eq!(got, pattern(1000 + i, i as u8), "{p:?} arrived whole");
+                whole += 1;
+            }
+        }
+        whole
+    };
+
+    // All of them.
+    let sel = a
+        .node
+        .add_selection(Selection::build(std::slice::from_ref(&dir)).unwrap())
+        .selection_id
+        .unwrap();
+    let tid = a
+        .node
+        .send(b.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    wait_for(&b, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == tid.as_str()
+    })
+    .await;
+    b.node.transfer_accept(&tid, b.downloads.clone()).unwrap();
+    wait_state(&b, &tid, "completed").await;
+    assert_eq!(check(&b.downloads), n);
+
+    // Stopped part way, into a fresh folder.
+    let into = b.downloads.join("second");
+    let sel = a
+        .node
+        .add_selection(Selection::build(&[dir]).unwrap())
+        .selection_id
+        .unwrap();
+    let tid = a
+        .node
+        .send(b.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    wait_for(&b, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == tid.as_str()
+    })
+    .await;
+    b.node.transfer_accept(&tid, into.clone()).unwrap();
+    wait_for(&b, ev::TRANSFER_PROGRESS, |v| {
+        v["transferId"] == tid.as_str() && v["filesDone"].as_u64().unwrap_or(0) >= 300
+    })
+    .await;
+    b.node.transfer_cancel(&tid);
+    wait_for(&b, ev::TRANSFER_STATE, |v| {
+        v["transferId"] == tid.as_str() && v["state"] == "cancelled"
+    })
+    .await;
+    // Give the receiver a moment to finish putting the last batch in place.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let kept = check(&into);
+    assert!(
+        kept >= 256,
+        "files verified before the stop are kept: {kept}"
+    );
+}
+
+/// Transfer throughput between two paired nodes over localhost TLS (the
+/// network itself is not measured: it shows FilePorter's own ceiling).
+/// `cargo test --release -p fp-net --test two_nodes transfer_bench -- --ignored --nocapture`
+/// FP_BENCH_MB (default 1024) for the big file, FP_BENCH_SMALL (default 10000) small files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn transfer_bench() {
+    use std::io::Write;
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let mb = env("FP_BENCH_MB", 1024);
+    let small = env("FP_BENCH_SMALL", 10_000);
+    let (a, b) = paired().await;
+
+    async fn run(a: &Side, b: &Side, label: &str, paths: Vec<PathBuf>, bytes: u64, files: usize) {
+        let sel = a
+            .node
+            .add_selection(Selection::build(&paths).unwrap())
+            .selection_id
+            .unwrap();
+        let t0 = Instant::now();
+        let tid = a
+            .node
+            .send(b.node.device_id(), &sel)
+            .await
+            .unwrap()
+            .transfer_id;
+        let deadline = Instant::now() + Duration::from_secs(1800);
+        loop {
+            if b.events
+                .all(ev::TRANSFER_INCOMING)
+                .iter()
+                .any(|v| v["transferId"] == tid.as_str())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let approval = t0.elapsed();
+        let t1 = Instant::now();
+        b.node.transfer_accept(&tid, b.downloads.clone()).unwrap();
+        loop {
+            let st = b
+                .events
+                .all(ev::TRANSFER_STATE)
+                .into_iter()
+                .rev()
+                .find(|v| v["transferId"] == tid.as_str());
+            if let Some(v) = st {
+                if v["state"] == "completed" {
+                    break;
+                }
+                assert!(v["state"] != "failed", "{v}");
+            }
+            assert!(Instant::now() < deadline, "timed out");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let secs = t1.elapsed().as_secs_f64();
+        let mbs = bytes as f64 / 1_048_576.0 / secs;
+        println!("XFER {label:<28} {files:>6} files {:>9.1} MB  offer {:>6.1} ms  transfer {:>7.2} s  {:>7.1} MB/s  {:>7.0} files/s",
+            bytes as f64 / 1_048_576.0, approval.as_secs_f64() * 1e3, secs, mbs, files as f64 / secs);
+    }
+
+    let src = tempfile::tempdir().unwrap();
+    // One big file, written 8 MB at a time.
+    let big = src.path().join("big.bin");
+    {
+        let mut f = std::fs::File::create(&big).unwrap();
+        let block = pattern(8 * 1024 * 1024, 3);
+        for _ in 0..(mb / 8).max(1) {
+            f.write_all(&block).unwrap();
+        }
+    }
+    let big_bytes = std::fs::metadata(&big).unwrap().len();
+    run(&a, &b, "1 large file", vec![big.clone()], big_bytes, 1).await;
+
+    // Many small files (4 KB each) in nested folders.
+    let dir = src.path().join("small");
+    let body = pattern(4096, 9);
+    for i in 0..small {
+        let p = dir.join(format!("d{}/f{i}.txt", i % 100));
+        if i < 100 {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(&p, &body).unwrap();
+    }
+    run(
+        &a,
+        &b,
+        "many 4 KB files",
+        vec![dir],
+        (small * 4096) as u64,
+        small,
+    )
+    .await;
+
+    // Mixed: 200 files of 1 MB.
+    let mixed = src.path().join("mixed");
+    std::fs::create_dir_all(&mixed).unwrap();
+    let mb1 = pattern(1024 * 1024, 5);
+    for i in 0..200 {
+        std::fs::write(mixed.join(format!("photo{i}.jpg")), &mb1).unwrap();
+    }
+    run(
+        &a,
+        &b,
+        "200 x 1 MB (photos)",
+        vec![mixed],
+        200 * 1024 * 1024,
+        200,
+    )
+    .await;
+}

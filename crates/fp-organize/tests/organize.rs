@@ -26,6 +26,13 @@ struct Fixture {
     known: std::sync::atomic::AtomicBool,
 }
 
+fn detail_req(id: &str) -> OperationDetailRequest {
+    OperationDetailRequest {
+        id: id.into(),
+        page: Default::default(),
+    }
+}
+
 fn write(root: &Path, rel: &str, body: &[u8]) {
     let p = root.join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -180,7 +187,7 @@ fn preview_apply_history_undo_round_trip() {
     let row = &page.items[0];
     assert_eq!((row.item_count, row.succeeded, row.undoable), (3, 3, true));
     assert_eq!(row.detail, "3 files moved into category folders.");
-    let det = history::detail(&fx.store, "op-1").unwrap();
+    let det = history::detail(&fx.store, &detail_req("op-1")).unwrap();
     assert_eq!(det.items.len(), 3);
     assert!(det.items.iter().all(|i| i.outcome == ItemOutcome::Done));
 
@@ -265,7 +272,7 @@ fn conflicts_keep_both_skip_and_replace() {
         1,
         "the old file went to the Trash"
     );
-    let det = history::detail(&fx.store, "op-1").unwrap();
+    let det = history::detail(&fx.store, &detail_req("op-1")).unwrap();
     assert_eq!(
         det.items
             .iter()
@@ -450,7 +457,7 @@ fn crash_mid_apply_is_recovered() {
             .unwrap();
     }
     assert_eq!(recover::recover(&fx.store), 1);
-    let det = history::detail(&fx.store, "op-x").unwrap();
+    let det = history::detail(&fx.store, &detail_req("op-x")).unwrap();
     let outcomes: Vec<_> = det.items.iter().map(|i| i.outcome).collect();
     assert_eq!(
         outcomes,
@@ -578,6 +585,123 @@ fn duplicate_detection_groups_and_suggests_oldest() {
     // Running again gives the same answer.
     find_dupes(&fx);
     assert_eq!(duplicates::list(&fx.store, &fx.scan_id).unwrap().len(), 2);
+}
+
+/// Bytes read by the last duplicate check (from its final progress event).
+fn bytes_read(rec: &Recorder) -> u64 {
+    rec.last("op://progress").unwrap()["bytesDone"]
+        .as_u64()
+        .unwrap()
+}
+
+#[test]
+fn rescan_reuses_hashes_of_unchanged_files_only() {
+    let fx = dup_fixture();
+    find_dupes(&fx);
+    // 3 IMG copies + near.jpg (64 KB, then all 100 KB each) + a/b.txt (5 B each).
+    assert_eq!(bytes_read(&fx.rec), 4 * (65_536 + 100_000) + 10);
+
+    // Same folder later: one new copy, one copy edited in place (same size,
+    // new content and modified time), the rest untouched.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let big = vec![7u8; 100_000];
+    write(&fx.root, "new copy.jpg", &big);
+    let mut edited = big.clone();
+    edited[0] = 9;
+    write(&fx.root, "IMG (1).jpg", &edited);
+    let scan2 = rescan(&fx.store, &fx.root);
+    let rec = Recorder::default();
+    let done = duplicates::find(
+        &fx.store,
+        &rec,
+        "op-find-2",
+        &scan2,
+        &CancellationToken::new(),
+    );
+    assert_eq!(done.status, OperationStatus::Completed, "{done:?}");
+    // Only the new and the edited file are read. The new copy's first 64 KB
+    // matches the stored hash of the others, so it is hashed in full; the
+    // edited one differs in its first 64 KB, so that is all that's read.
+    assert_eq!(bytes_read(&rec), (65_536 + 100_000) + 65_536);
+    let groups = duplicates::list(&fx.store, &scan2).unwrap();
+    let names = |i: usize| {
+        let mut n: Vec<&str> = groups[i].files.iter().map(|f| f.name.as_str()).collect();
+        n.sort();
+        n
+    };
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        names(0),
+        ["IMG copy.jpg", "IMG.jpg", "new copy.jpg"],
+        "edited copy left out, new copy found"
+    );
+    assert_eq!(names(1), ["a.txt", "b.txt"]);
+}
+
+#[test]
+fn duplicate_groups_are_paged_and_large_groups_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    for i in 0..60 {
+        write(&root, &format!("many/copy {i:02}.bin"), &[1u8; 1000]);
+    }
+    set_mtime(&root.join("many/copy 37.bin"), 30); // oldest: the one to keep
+    write(&root, "big1.bin", &[2u8; 50_000]);
+    write(&root, "big2.bin", &[2u8; 50_000]);
+    write(&root, "small1.bin", &[3u8; 10]);
+    write(&root, "small2.bin", &[3u8; 10]);
+    let store = Store::open_in_memory().unwrap();
+    let scan_id = rescan(&store, &root);
+    let done = duplicates::find(
+        &store,
+        &Recorder::default(),
+        "op-f",
+        &scan_id,
+        &CancellationToken::new(),
+    );
+    assert_eq!(done.succeeded, 3, "{}", done.detail);
+
+    let req = |cursor: Option<String>| DuplicatesListRequest {
+        scan_id: scan_id.clone(),
+        page: PageRequest {
+            cursor,
+            limit: Some(2),
+        },
+    };
+    let p1 = duplicates::page(&store, &req(None)).unwrap();
+    assert_eq!((p1.group_count, p1.file_count), (3, 64));
+    assert_eq!(p1.recoverable_bytes, 59 * 1000 + 50_000 + 10);
+    // Most space to free first: 59 x 1000 bytes, then 50,000.
+    assert_eq!(p1.items[0].file_count, 60);
+    assert_eq!(p1.items[0].files.len(), DUPLICATE_GROUP_FILES, "capped");
+    assert_eq!(
+        p1.items[0].files[0].name, "copy 37.bin",
+        "suggested copy first"
+    );
+    assert_eq!(p1.items[0].suggested_keep_id, p1.items[0].files[0].id);
+    assert_eq!(p1.items[1].size_bytes, 50_000);
+    let p2 = duplicates::page(&store, &req(p1.next_cursor.clone())).unwrap();
+    assert_eq!(p2.items.len(), 1);
+    assert_eq!(p2.items[0].size_bytes, 10);
+    assert!(p2.next_cursor.is_none());
+
+    // A file beyond the listed 50 can still be chosen, and the whole group
+    // is checked so at least one copy stays.
+    let all = &duplicates::list(&store, &scan_id).unwrap()[0];
+    assert_eq!(all.files.len(), 60);
+    let ids: Vec<String> = all.files.iter().map(|f| f.id.clone()).collect();
+    let preview = |ids: Vec<String>| {
+        duplicates::preview(
+            &store,
+            &DuplicatesPreviewRequest {
+                scan_id: scan_id.clone(),
+                file_ids: ids,
+                action: DuplicateAction::Trash,
+            },
+        )
+    };
+    assert!(preview(ids.clone()).is_err(), "can't remove every copy");
+    assert_eq!(preview(ids[1..].to_vec()).unwrap().plan.action_count, 59);
 }
 
 #[test]

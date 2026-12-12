@@ -823,6 +823,19 @@ fn organise_preview_apply_history_undo() {
     assert_eq!(plan["kind"], "categorize");
     assert_eq!(plan["actionCount"], 3);
     assert_eq!(plan["conflictCount"], 1);
+    // The rest of a plan's actions come in pages.
+    let p1 = h.ok(
+        "plan_actions",
+        Some(json!({ "planId": plan["planId"], "limit": 2 })),
+    );
+    assert_eq!(p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(p1["items"][0], plan["actions"][0]);
+    let p2 = h.ok(
+        "plan_actions",
+        Some(json!({ "planId": plan["planId"], "cursor": p1["nextCursor"] })),
+    );
+    assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+    assert!(p2.get("nextCursor").is_none());
     let conflict = plan["actions"]
         .as_array()
         .unwrap()
@@ -899,6 +912,16 @@ fn organise_preview_apply_history_undo() {
     let det = h.ok("operation_detail", Some(json!({ "id": op })));
     assert_eq!(det["items"].as_array().unwrap().len(), 3);
     assert_eq!(det["items"][0]["outcome"], "done");
+    // Paged detail.
+    let d1 = h.ok("operation_detail", Some(json!({ "id": op, "limit": 2 })));
+    assert_eq!(d1["items"].as_array().unwrap().len(), 2);
+    let d2 = h.ok(
+        "operation_detail",
+        Some(json!({ "id": op, "cursor": d1["nextCursor"] })),
+    );
+    assert_eq!(d2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(d2["items"][0], det["items"][2]);
+    assert_eq!(d2["summary"]["itemCount"], 3);
 
     // Undo.
     let started = h.ok("operation_undo", Some(json!({ "id": op })));
@@ -945,7 +968,7 @@ fn duplicates_and_rules_through_ipc() {
     // Duplicates.
     assert_eq!(
         h.ok("duplicates_list", Some(json!({ "scanId": scan_id }))),
-        json!([])
+        json!({ "items": [], "groupCount": 0, "fileCount": 0, "recoverableBytes": 0 })
     );
     let op = h.ok("duplicates_find", Some(json!({ "scanId": scan_id })))["operationId"]
         .as_str()
@@ -957,10 +980,19 @@ fn duplicates_and_rules_through_ipc() {
         h.last_event("op://progress", &op).unwrap()["phase"],
         "hashing"
     );
-    let groups = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    let page = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    assert_eq!(page["groupCount"], 1);
+    assert_eq!(page["fileCount"], 2);
+    assert_eq!(page["recoverableBytes"], 70_000);
+    let groups = &page["items"];
     assert_eq!(groups.as_array().unwrap().len(), 1);
     let g = &groups[0];
     assert_eq!(g["recoverableBytes"], 70_000);
+    assert_eq!(g["fileCount"], 2);
+    assert_eq!(
+        g["files"][0]["id"], g["suggestedKeepId"],
+        "suggested copy listed first"
+    );
     let all: Vec<Value> = g["files"]
         .as_array()
         .unwrap()

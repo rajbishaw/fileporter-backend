@@ -8,9 +8,20 @@ export type DuplicateGroup = { groupId: string,
 /**
  * BLAKE3 hex digest shared by every file in the group.
  */
-contentHash: string, sizeBytes: number, files: Array<FileItem>, 
+contentHash: string, sizeBytes: number, 
 /**
- * The copy suggested to keep (oldest by default). Always one per group.
+ * The suggested copy first, then by path. At most
+ * [`DUPLICATE_GROUP_FILES`] in `duplicates_list`; `fileCount` is the
+ * group's real size.
+ */
+files: Array<FileItem>, 
+/**
+ * Copies in the group (may be more than `files.len()`).
+ */
+fileCount: number, 
+/**
+ * The copy suggested to keep (oldest by default). Always one per group,
+ * and always included in `files`.
  */
 suggestedKeepId: string, 
 /**

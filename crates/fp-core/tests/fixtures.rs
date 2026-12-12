@@ -145,7 +145,7 @@ fn command_fixtures_match_dtos() {
     check_command::<ScanRef, Vec<CategorySummary>>("categories_summary", &mut s);
     check_command::<CategorizePreviewRequest, Plan>("categorize_preview", &mut s);
     check_command::<ScanRef, JobStarted>("duplicates_find", &mut s);
-    check_command::<ScanRef, Vec<DuplicateGroup>>("duplicates_list", &mut s);
+    check_command::<DuplicatesListRequest, DuplicatesPage>("duplicates_list", &mut s);
     check_command::<DuplicatesPreviewRequest, Plan>("duplicates_preview", &mut s);
     check_command::<NoArgs, Vec<Rule>>("rules_list", &mut s);
     check_command::<Rule, Rule>("rules_save", &mut s);
@@ -153,7 +153,8 @@ fn command_fixtures_match_dtos() {
     check_command::<RulePreviewRequest, Plan>("rules_preview", &mut s);
     check_command::<ApplyRequest, JobStarted>("operation_apply", &mut s);
     check_command::<HistoryListRequest, Page<OperationSummary>>("history_list", &mut s);
-    check_command::<IdRequest, OperationDetail>("operation_detail", &mut s);
+    check_command::<OperationDetailRequest, OperationDetail>("operation_detail", &mut s);
+    check_command::<PlanActionsRequest, Page<PlannedAction>>("plan_actions", &mut s);
     check_command::<IdRequest, JobStarted>("operation_undo", &mut s);
     // devices & pairing
     check_command::<NoArgs, ()>("devices_discover_start", &mut s);

@@ -2,13 +2,13 @@
 //! looked like then (size, modified time), so apply can refuse if anything
 //! changed in between.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use fp_core::dto::{
-    ActionKind, CategorizePreviewRequest, ConflictPolicy, FileKind, Plan, PlanKind, PlannedAction,
-    PlannedConflict,
+    ActionKind, CategorizePreviewRequest, ConflictPolicy, FileKind, Page, Plan, PlanActionsRequest,
+    PlanKind, PlannedAction, PlannedConflict, PLAN_PREVIEW_ACTIONS,
 };
 use fp_core::{ids, time, AppError, ErrorCode};
 use fp_store::files::FileRecord;
@@ -64,6 +64,17 @@ impl StoredPlan {
             payload: serde_json::to_string(self).map_err(|e| AppError::internal(e.to_string()))?,
         })?;
         Ok(())
+    }
+
+    /// The plan as a preview response: only the first
+    /// [`PLAN_PREVIEW_ACTIONS`] actions (`actionCount` stays the total).
+    pub fn into_preview(self) -> Plan {
+        let mut p = self.plan;
+        if p.actions.len() > PLAN_PREVIEW_ACTIONS {
+            p.actions.truncate(PLAN_PREVIEW_ACTIONS);
+            p.next_actions_cursor = Some(format!("o{PLAN_PREVIEW_ACTIONS}"));
+        }
+        p
     }
 
     /// Load an open, unexpired plan.
@@ -158,6 +169,10 @@ pub(crate) fn dest_folder(store: &Store, id: &str) -> Result<PathBuf, AppError> 
 pub(crate) struct Builder {
     policy: ConflictPolicy,
     taken: HashSet<String>,
+    /// Next "(n)" to try per destination name. Without it the 6,000th
+    /// `index.js` moved into one folder retried names 2..6000 (each a disk
+    /// check): an 84 s preview on a real Downloads folder.
+    next_n: HashMap<String, u32>,
     actions: Vec<PlannedAction>,
     items: Vec<PlanItem>,
     conflicts: u32,
@@ -170,6 +185,7 @@ impl Builder {
         Self {
             policy,
             taken: HashSet::new(),
+            next_n: HashMap::new(),
             actions: vec![],
             items: vec![],
             conflicts: 0,
@@ -202,7 +218,12 @@ impl Builder {
                 match effective {
                     ConflictPolicy::KeepBoth => {
                         let taken = &self.taken;
-                        *d = fp_fs::ops::unique_name(d, 2, &|c| taken.contains(&key(c)));
+                        let name_key = key(d);
+                        let start = self.next_n.get(&name_key).copied().unwrap_or(2);
+                        let (free, n) =
+                            fp_fs::ops::unique_name_from(d, start, &|c| taken.contains(&key(c)));
+                        self.next_n.insert(name_key, n + 1);
+                        *d = free;
                         conflict = Some(PlannedConflict {
                             policy: ConflictPolicy::KeepBoth,
                             resolved_name: d.file_name().map(|n| n.to_string_lossy().into_owned()),
@@ -277,6 +298,7 @@ impl Builder {
             title,
             action_count: self.actions.len() as u32,
             actions: self.actions,
+            next_actions_cursor: None,
             conflict_count: self.conflicts,
             total_bytes: self.total,
             needs_replace_confirmation: self.needs_replace,
@@ -309,7 +331,8 @@ pub fn categorize(store: &Store, req: &CategorizePreviewRequest) -> Result<Store
         _ => root.clone(),
     };
     let mut b = Builder::new(req.conflict_policy.unwrap_or(ConflictPolicy::KeepBoth));
-    for f in store.files_for_scan(&req.scan_id)? {
+    for f in store.files_iter(&req.scan_id) {
+        let f = f?;
         let kind = f.item.file_kind;
         if f.item.is_symlink || req.kinds.as_ref().is_some_and(|k| !k.contains(&kind)) {
             continue;
@@ -334,4 +357,24 @@ pub fn categorize(store: &Store, req: &CategorizePreviewRequest) -> Result<Store
         root,
         vec![],
     )
+}
+
+/// A page of an open plan's actions, for previews too big to send at once.
+pub fn actions_page(
+    store: &Store,
+    req: &PlanActionsRequest,
+) -> Result<Page<PlannedAction>, AppError> {
+    let offset = fp_store::files::parse_cursor(req.page.cursor.as_deref())? as usize;
+    let limit = req.page.limit.unwrap_or(100).clamp(1, 500) as usize;
+    let sp = StoredPlan::load(store, &req.plan_id)?;
+    let total = sp.plan.actions.len();
+    let items = sp
+        .plan
+        .actions
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .collect();
+    let next_cursor = (offset + limit < total).then(|| format!("o{}", offset + limit));
+    Ok(Page { items, next_cursor })
 }

@@ -1,12 +1,12 @@
 //! Duplicate detection (size → first 64 KB → full BLAKE3) and plans that
 //! remove duplicates while always keeping at least one copy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use fp_core::dto::{
-    ActionKind, ConflictPolicy, DuplicateAction, DuplicateGroup, DuplicatesPreviewRequest,
-    OperationStatus, PlanKind,
+    ActionKind, ConflictPolicy, DuplicateAction, DuplicateGroup, DuplicatesListRequest,
+    DuplicatesPage, DuplicatesPreviewRequest, OperationStatus, PlanKind, DUPLICATE_GROUP_FILES,
 };
 use fp_core::events::{self as ev, emit, EventSink, OpCompleted, OpPhase, OpProgress};
 use fp_core::AppError;
@@ -15,7 +15,6 @@ use fp_store::files::FileRecord;
 use fp_store::Store;
 use tokio_util::sync::CancellationToken;
 
-use crate::apply::mtime_of;
 use crate::plan::{completed_scan, Builder, StoredPlan};
 use crate::undo::REVIEW_FOLDER;
 
@@ -102,11 +101,144 @@ fn human_bytes(b: u64) -> String {
     }
 }
 
-/// Unchanged since the scan (same size and modified time)?
+/// Unchanged since the scan (same size and modified time)? One `lstat`.
 fn fresh(f: &FileRecord) -> bool {
-    let p = f.abs_path();
-    std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == f.item.size_bytes)
-        && (f.item.modified_at.is_none() || mtime_of(&p) == f.item.modified_at)
+    let Ok(m) = std::fs::symlink_metadata(f.abs_path()) else {
+        return false;
+    };
+    m.is_file()
+        && m.len() == f.item.size_bytes
+        && (f.item.modified_at.is_none()
+            || m.modified().ok().map(fp_core::time::to_rfc3339) == f.item.modified_at)
+}
+
+/// Files loaded from the database at a time. Candidates are processed a few
+/// sizes at a time so memory stays flat however large the scan is.
+const CHUNK_FILES: u32 = 2000;
+
+struct Hasher<'a> {
+    token: &'a CancellationToken,
+    skipped: u32,
+    done: u32,
+    total: u32,
+    bytes: u64,
+    bytes_total: u64,
+    /// Hash results waiting to be written (one transaction per chunk).
+    out: Vec<(String, Option<String>, Option<String>)>,
+}
+
+/// `Err(())` means cancelled.
+type Step<T> = Result<T, ()>;
+
+/// Hex digits of the first-64-KB hash that are stored. It only picks which
+/// files get a full hash (a rare prefix collision costs one extra read);
+/// duplicates are always decided by the full hash.
+const PARTIAL_DIGITS: usize = 16;
+
+/// A file in a size group, with what is known about its content.
+struct Item<'a> {
+    file: &'a FileRecord,
+    partial: String,
+    full: Option<String>,
+    /// Hashes computed now that need writing back.
+    dirty: bool,
+}
+
+impl Hasher<'_> {
+    fn hash(&mut self, f: &FileRecord, limit: Option<u64>) -> Step<Option<String>> {
+        let token = self.token;
+        let bytes = &mut self.bytes;
+        match hash_file(&f.abs_path(), limit, &|| token.is_cancelled(), &mut |n| {
+            *bytes += n
+        }) {
+            Ok(h) => Ok(Some(h)),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(()),
+            Err(_) => {
+                self.skipped += 1;
+                self.done += 1;
+                self.out.push((f.item.id.clone(), None, None));
+                Ok(None)
+            }
+        }
+    }
+
+    /// One size group (two or more files of `size` bytes). Stage 1: hash of
+    /// the first 64 KB (the whole file when smaller). Stage 2: full hash only
+    /// for files whose first 64 KB matches another file's. Hashes carried over
+    /// from the previous scan (unchanged files) are reused without reading.
+    fn group(&mut self, size: u64, files: &[FileRecord]) -> Step<()> {
+        let first = size.min(PARTIAL);
+        let mut items: Vec<Item> = Vec::with_capacity(files.len());
+        for f in files {
+            if self.token.is_cancelled() {
+                return Err(());
+            }
+            if !fresh(f) {
+                self.skipped += 1;
+                self.done += 1;
+                self.bytes_total -= first;
+                self.out.push((f.item.id.clone(), None, None));
+                continue;
+            }
+            let small_known = (size <= PARTIAL).then(|| f.content_hash.clone()).flatten();
+            let known = f.partial_hash.clone().or_else(|| {
+                small_known
+                    .as_ref()
+                    .map(|h| h[..PARTIAL_DIGITS.min(h.len())].to_string())
+            });
+            if let Some(partial) = known {
+                self.bytes_total -= first;
+                items.push(Item {
+                    file: f,
+                    partial,
+                    full: f.content_hash.clone(),
+                    dirty: false,
+                });
+                continue;
+            }
+            let Some(h) = self.hash(f, Some(PARTIAL))? else {
+                continue;
+            };
+            let partial = h[..PARTIAL_DIGITS].to_string();
+            // Up to 64 KB, the first-64-KB hash is the whole file's hash.
+            let full = (size <= PARTIAL).then_some(h);
+            items.push(Item {
+                file: f,
+                partial,
+                full,
+                dirty: true,
+            });
+        }
+        items.sort_by(|a, b| a.partial.cmp(&b.partial));
+        for same in items.chunk_by_mut(|a, b| a.partial == b.partial) {
+            if same.len() > 1 {
+                for it in same.iter_mut().filter(|it| it.full.is_none()) {
+                    self.bytes_total += size;
+                    let Some(h) = self.hash(it.file, None)? else {
+                        it.dirty = false; // recorded as unreadable
+                        it.partial.clear();
+                        continue;
+                    };
+                    it.full = Some(h);
+                    it.dirty = true;
+                }
+            }
+            for it in same.iter() {
+                if it.partial.is_empty() {
+                    continue;
+                }
+                self.done += 1;
+                if it.dirty {
+                    self.out.push((
+                        it.file.item.id.clone(),
+                        Some(it.partial.clone()),
+                        it.full.clone(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// (groups, freeable bytes, skipped, cancelled)
@@ -118,131 +250,126 @@ fn run_find(
     token: &CancellationToken,
 ) -> Result<(u32, u64, u32, bool), AppError> {
     completed_scan(store, scan_id)?;
-    let candidates = store.dup_candidates(scan_id)?;
-    let cancelled = || token.is_cancelled();
-    let mut skipped = 0u32;
+    let sizes = store.dup_sizes(scan_id)?;
+    let mut h = Hasher {
+        token,
+        skipped: 0,
+        done: 0,
+        total: sizes.iter().map(|(_, n)| n).sum(),
+        bytes: 0,
+        bytes_total: sizes.iter().map(|(s, n)| s.min(&PARTIAL) * *n as u64).sum(),
+        out: Vec::new(),
+    };
     let mut last = Instant::now() - Duration::from_secs(1);
-    let mut tick = |done: u32, total: u32, bytes: u64, bytes_total: u64, force: bool| {
+    let mut tick = |h: &Hasher, force: bool| {
         if force || last.elapsed() >= Duration::from_millis(100) {
             last = Instant::now();
-            progress(sink, op, done, total, bytes, bytes_total);
+            progress(sink, op, h.done, h.total, h.bytes, h.bytes_total);
         }
     };
+    tick(&h, true);
 
-    // Pass 1: partial hash (whole file when small).
-    let total = candidates.len() as u32;
-    let bytes_total: u64 = candidates
-        .iter()
-        .map(|f| f.item.size_bytes.min(PARTIAL))
-        .sum();
-    let mut bytes = 0u64;
-    let mut partial: HashMap<(u64, String), Vec<&FileRecord>> = HashMap::new();
-    tick(0, total, 0, bytes_total, true);
-    for (i, f) in candidates.iter().enumerate() {
-        if cancelled() {
-            return Ok((0, 0, skipped, true));
+    let mut i = 0;
+    while i < sizes.len() {
+        // The next few sizes, about CHUNK_FILES files in all.
+        let start = i;
+        let mut n = 0;
+        while i < sizes.len() && (i == start || n + sizes[i].1 <= CHUNK_FILES) {
+            n += sizes[i].1;
+            i += 1;
         }
-        if !fresh(f) {
-            skipped += 1;
-            store.file_set_hash(&f.item.id, None)?;
-            continue;
+        let wanted = &sizes[start..i];
+        let rows =
+            store.dup_candidates_between(scan_id, wanted[0].0, wanted[wanted.len() - 1].0)?;
+        let mut cancelled = false;
+        for group in rows.chunk_by(|a, b| a.item.size_bytes == b.item.size_bytes) {
+            let size = group[0].item.size_bytes;
+            if group.len() < 2 || wanted.binary_search_by_key(&size, |w| w.0).is_err() {
+                continue;
+            }
+            if h.group(size, group).is_err() {
+                cancelled = true;
+                break;
+            }
+            tick(&h, false);
         }
-        match hash_file(&f.abs_path(), Some(PARTIAL), &cancelled, &mut |n| {
-            bytes += n
-        }) {
-            Ok(h) => partial.entry((f.item.size_bytes, h)).or_default().push(f),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                return Ok((0, 0, skipped, true))
-            }
-            Err(_) => {
-                skipped += 1;
-                store.file_set_hash(&f.item.id, None)?;
-            }
-        }
-        tick(i as u32 + 1, total, bytes, bytes_total, false);
-    }
-
-    // Pass 2: full hash where the first 64 KB matched.
-    let mut full_needed: Vec<&FileRecord> = Vec::new();
-    for ((size, h), files) in &partial {
-        if files.len() < 2 {
-            for f in files {
-                store.file_set_hash(&f.item.id, None)?;
-            }
-        } else if *size <= PARTIAL {
-            for f in files {
-                store.file_set_hash(&f.item.id, Some(h))?;
-            }
-        } else {
-            full_needed.extend(files.iter().copied());
+        // Keep what was hashed even when cancelled: the next check reuses it.
+        store.files_set_hashes(&std::mem::take(&mut h.out))?;
+        if cancelled {
+            return Ok((0, 0, h.skipped, true));
         }
     }
-    let total = full_needed.len() as u32;
-    let bytes_total: u64 = full_needed.iter().map(|f| f.item.size_bytes).sum();
-    let mut bytes = 0u64;
-    for (i, f) in full_needed.iter().enumerate() {
-        if cancelled() {
-            return Ok((0, 0, skipped, true));
-        }
-        match hash_file(&f.abs_path(), None, &cancelled, &mut |n| bytes += n) {
-            Ok(h) => store.file_set_hash(&f.item.id, Some(&h))?,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                return Ok((0, 0, skipped, true))
-            }
-            Err(_) => {
-                skipped += 1;
-                store.file_set_hash(&f.item.id, None)?;
-            }
-        }
-        tick(
-            i as u32 + 1,
-            total,
-            bytes,
-            bytes_total,
-            i + 1 == full_needed.len(),
-        );
-    }
+    tick(&h, true);
     store.scan_mark_dupes_checked(scan_id)?;
-    let groups = list(store, scan_id)?;
-    let freeable = groups.iter().map(|g| g.recoverable_bytes).sum();
-    Ok((groups.len() as u32, freeable, skipped, false))
+    let (groups, _, freeable) = store.dup_totals(scan_id)?;
+    Ok((groups, freeable, h.skipped, false))
 }
 
-/// The copy to suggest keeping: oldest modified, then shortest path.
-fn suggested_keep(files: &[FileRecord]) -> &FileRecord {
-    files
-        .iter()
-        .min_by(|a, b| {
-            let am = a.item.modified_at.as_deref().unwrap_or("9999");
-            let bm = b.item.modified_at.as_deref().unwrap_or("9999");
-            am.cmp(bm)
-                .then(a.rel_path.len().cmp(&b.rel_path.len()))
-                .then(a.rel_path.cmp(&b.rel_path))
-        })
-        .expect("a group has at least two files")
+fn group_dto(size: u64, hash: &str, count: u32, files: Vec<FileRecord>) -> DuplicateGroup {
+    // `dup_group_files` puts the suggested copy first.
+    let keep = files[0].item.id.clone();
+    DuplicateGroup {
+        group_id: format!("dup-{}", &hash[..hash.len().min(16)]),
+        content_hash: hash.to_string(),
+        size_bytes: size,
+        recoverable_bytes: size * (count as u64 - 1),
+        suggested_keep_id: keep,
+        file_count: count,
+        files: files.into_iter().map(|f| f.item).collect(),
+    }
 }
 
-/// Duplicate groups from the last finished check (empty if never run).
+/// One page of duplicate groups from the last finished check, most space to
+/// free first, with totals for all groups. Each group lists at most
+/// [`DUPLICATE_GROUP_FILES`] files (the suggested copy first).
+pub fn page(store: &Store, req: &DuplicatesListRequest) -> Result<DuplicatesPage, AppError> {
+    completed_scan(store, &req.scan_id)?;
+    let offset = fp_store::files::parse_cursor(req.page.cursor.as_deref())?;
+    let limit = req
+        .page
+        .limit
+        .unwrap_or(GROUPS_PAGE)
+        .clamp(1, GROUPS_PAGE_MAX);
+    let (group_count, file_count, recoverable_bytes) = store.dup_totals(&req.scan_id)?;
+    let keys = store.dup_group_keys(&req.scan_id, offset, limit)?;
+    let mut items = Vec::with_capacity(keys.len());
+    for (size, hash, count) in keys {
+        let files = store.dup_group_files(
+            &req.scan_id,
+            size,
+            &hash,
+            Some(DUPLICATE_GROUP_FILES as u32),
+        )?;
+        if !files.is_empty() {
+            items.push(group_dto(size, &hash, count, files));
+        }
+    }
+    let next_cursor = (offset + limit < group_count).then(|| format!("o{}", offset + limit));
+    Ok(DuplicatesPage {
+        items,
+        next_cursor,
+        group_count,
+        file_count,
+        recoverable_bytes,
+    })
+}
+
+/// Every duplicate group with every file, in page order. For tests and small
+/// scans; the UI pages with [`page`].
 pub fn list(store: &Store, scan_id: &str) -> Result<Vec<DuplicateGroup>, AppError> {
     completed_scan(store, scan_id)?;
-    let groups = store.dup_groups(scan_id)?;
-    Ok(groups
-        .into_iter()
-        .map(|files| {
-            let hash = files[0].content_hash.clone().unwrap_or_default();
-            let size = files[0].item.size_bytes;
-            let keep = suggested_keep(&files).item.id.clone();
-            DuplicateGroup {
-                group_id: format!("dup-{}", &hash[..hash.len().min(16)]),
-                content_hash: hash,
-                size_bytes: size,
-                recoverable_bytes: size * (files.len() as u64 - 1),
-                suggested_keep_id: keep,
-                files: files.into_iter().map(|f| f.item).collect(),
-            }
-        })
-        .collect())
+    let mut out = Vec::new();
+    for (size, hash, count) in store.dup_group_keys(scan_id, 0, u32::MAX)? {
+        let files = store.dup_group_files(scan_id, size, &hash, None)?;
+        if !files.is_empty() {
+            out.push(group_dto(size, &hash, count, files));
+        }
+    }
+    Ok(out)
 }
+
+const GROUPS_PAGE: u32 = 50;
+const GROUPS_PAGE_MAX: u32 = 200;
 
 /// Plan removing the chosen duplicates. Refuses a plan that would remove
 /// every copy in a group, or files that aren't known duplicates.
@@ -254,7 +381,8 @@ pub fn preview(store: &Store, req: &DuplicatesPreviewRequest) -> Result<StoredPl
                 .with_details(serde_json::json!({ "field": "fileIds" })),
         );
     }
-    let groups = store.dup_groups(&req.scan_id)?;
+    // Only the groups the chosen files belong to, not every group.
+    let groups = store.dup_groups_for_files(&req.scan_id, &req.file_ids)?;
     let wanted: HashSet<&str> = req.file_ids.iter().map(String::as_str).collect();
     let known: HashSet<&str> = groups
         .iter()

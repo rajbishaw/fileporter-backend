@@ -50,26 +50,29 @@ fn plural(n: u32, one: &str, many: &str) -> String {
     )
 }
 
+/// The checks that need no journal rows or disk access.
+pub(crate) fn precheck(op: &OperationRecord) -> Result<(), AppError> {
+    let unavailable = |msg: &str| Err(AppError::new(ErrorCode::UndoUnavailable, msg));
+    match op.status {
+        OperationStatus::Running => return unavailable("This operation is still running."),
+        OperationStatus::Undone => return unavailable("This was already undone."),
+        _ => {}
+    }
+    match op.kind {
+        OperationKind::Undo => {
+            unavailable("An undo can't be undone. Run the original change again instead.")
+        }
+        OperationKind::Scan => unavailable("Scans don't change files."),
+        _ => Ok(()),
+    }
+}
+
 pub fn check(store: &Store, op_id: &str) -> Result<UndoCheck, AppError> {
     let op = store
         .operation_get(op_id)?
         .ok_or_else(|| AppError::not_found("That operation isn't in History any more."))?;
     let unavailable = |msg: String| AppError::new(ErrorCode::UndoUnavailable, msg);
-    match op.status {
-        OperationStatus::Running => {
-            return Err(unavailable("This operation is still running.".into()))
-        }
-        OperationStatus::Undone => return Err(unavailable("This was already undone.".into())),
-        _ => {}
-    }
-    if op.kind == OperationKind::Undo {
-        return Err(unavailable(
-            "An undo can't be undone. Run the original change again instead.".into(),
-        ));
-    }
-    if op.kind == OperationKind::Scan {
-        return Err(unavailable("Scans don't change files.".into()));
-    }
+    precheck(&op)?;
     let done: Vec<JournalRow> = store
         .journal_rows(op_id)?
         .into_iter()

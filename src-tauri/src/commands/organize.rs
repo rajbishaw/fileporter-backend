@@ -1,9 +1,10 @@
 //! Categories, plan → apply, History and undo.
 
 use fp_core::dto::{
-    ApplyRequest, CategorizePreviewRequest, CategorySummary, DuplicateGroup,
+    ApplyRequest, CategorizePreviewRequest, CategorySummary, DuplicatesListRequest, DuplicatesPage,
     DuplicatesPreviewRequest, HistoryListRequest, IdRequest, JobStarted, OperationDetail,
-    OperationSummary, Page, Plan, Rule, RulePreviewRequest, ScanRef,
+    OperationDetailRequest, OperationSummary, Page, Plan, PlanActionsRequest, PlannedAction, Rule,
+    RulePreviewRequest, ScanRef,
 };
 use fp_core::{ids, AppError, AppResult};
 use fp_organize::apply::{self, Env};
@@ -52,7 +53,7 @@ pub async fn categorize_preview(
     let store = state.store.clone();
     blocking(move || {
         let _ = store.plans_prune(&fp_core::time::now());
-        Ok(plan::categorize(&store, &req)?.plan)
+        Ok(plan::categorize(&store, &req)?.into_preview())
     })
     .await
 }
@@ -104,10 +105,20 @@ pub async fn history_list(
 #[tauri::command]
 pub async fn operation_detail(
     state: State<'_, AppState>,
-    req: IdRequest,
+    req: OperationDetailRequest,
 ) -> AppResult<OperationDetail> {
     let store = state.store.clone();
-    blocking(move || history::detail(&store, &req.id)).await
+    blocking(move || history::detail(&store, &req)).await
+}
+
+/// A page of a previewed plan's actions (previews include only the first 100).
+#[tauri::command]
+pub async fn plan_actions(
+    state: State<'_, AppState>,
+    req: PlanActionsRequest,
+) -> AppResult<Page<PlannedAction>> {
+    let store = state.store.clone();
+    blocking(move || plan::actions_page(&store, &req)).await
 }
 
 #[tauri::command]
@@ -177,10 +188,10 @@ pub async fn duplicates_find<R: Runtime>(
 #[tauri::command]
 pub async fn duplicates_list(
     state: State<'_, AppState>,
-    req: ScanRef,
-) -> AppResult<Vec<DuplicateGroup>> {
+    req: DuplicatesListRequest,
+) -> AppResult<DuplicatesPage> {
     let store = state.store.clone();
-    blocking(move || duplicates::list(&store, &req.scan_id)).await
+    blocking(move || duplicates::page(&store, &req)).await
 }
 
 #[tauri::command]
@@ -191,7 +202,7 @@ pub async fn duplicates_preview(
     let store = state.store.clone();
     blocking(move || {
         let _ = store.plans_prune(&fp_core::time::now());
-        Ok(duplicates::preview(&store, &req)?.plan)
+        Ok(duplicates::preview(&store, &req)?.into_preview())
     })
     .await
 }
@@ -232,7 +243,7 @@ pub async fn rules_preview(state: State<'_, AppState>, req: RulePreviewRequest) 
     let store = state.store.clone();
     blocking(move || {
         let _ = store.plans_prune(&fp_core::time::now());
-        Ok(rules::preview(&store, &req)?.plan)
+        Ok(rules::preview(&store, &req)?.into_preview())
     })
     .await
 }
