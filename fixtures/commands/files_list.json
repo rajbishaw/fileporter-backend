@@ -128,6 +128,29 @@
       "response": {
         "items": []
       }
+    },
+    {
+      "name": "scan_gone",
+      "request": {
+        "scanId": "scan-old"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "Those scan results are no longer available. Scan the folder again.",
+        "retryable": false
+      }
+    },
+    {
+      "name": "bad_cursor",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "cursor": "nope"
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Invalid page cursor.",
+        "retryable": false
+      }
     }
   ]
 }

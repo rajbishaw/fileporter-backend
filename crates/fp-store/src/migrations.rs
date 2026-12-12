@@ -3,7 +3,11 @@ use rusqlite::Connection;
 use crate::{StoreError, StoreResult};
 
 /// Ordered migrations. Never edit a released script; append a new one.
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_init.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../migrations/0001_init.sql"),
+    include_str!("../migrations/0002_file_name_key.sql"),
+    include_str!("../migrations/0003_transfer_error_message.sql"),
+];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
 

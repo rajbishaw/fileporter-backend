@@ -1,3 +1,18 @@
-//! Organisation: planner (categorise, duplicates, rules), executor, journal, undo.
+//! Organisation: plan → apply → undo, with a journal.
 //!
-//! Placeholder crate; implemented in Milestones 3-5 (see docs/IMPLEMENTATION_PLAN.md).
+//! - `plan`: turns a request (categorise; later duplicates and rules) into a
+//!   concrete list of changes, stored so apply runs exactly what was shown.
+//! - `apply`: checks the plan is still accurate, then makes each change,
+//!   journalling it first. Never overwrites: Replace sends the existing file
+//!   to the Trash.
+//! - `undo`: reverses an operation if every file is still where it was left.
+//! - `history`: summaries for the History screen.
+//! - `recover`: settles operations a crash interrupted.
+
+pub mod apply;
+pub mod history;
+pub mod plan;
+pub mod recover;
+pub mod undo;
+
+pub use plan::StoredPlan;

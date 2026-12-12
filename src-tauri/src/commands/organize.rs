@@ -1,0 +1,141 @@
+//! Categories, plan → apply, History and undo.
+
+use fp_core::dto::{
+    ApplyRequest, CategorizePreviewRequest, CategorySummary, HistoryListRequest, IdRequest,
+    JobStarted, OperationDetail, OperationSummary, Page, Plan, ScanRef,
+};
+use fp_core::{ids, AppError, AppResult};
+use fp_organize::apply::{self, Env};
+use fp_organize::{history, plan, undo};
+use tauri::{AppHandle, Manager, Runtime, State};
+
+use super::blocking;
+use crate::events::TauriSink;
+use crate::state::AppState;
+
+#[tauri::command]
+pub async fn categories_summary(
+    state: State<'_, AppState>,
+    req: ScanRef,
+) -> AppResult<Vec<CategorySummary>> {
+    let store = state.store.clone();
+    blocking(move || {
+        store
+            .scan_get(&req.scan_id)?
+            .filter(|s| s.status == "completed")
+            .ok_or_else(|| {
+                AppError::not_found(
+                    "Those scan results are no longer available. Scan the folder again.",
+                )
+            })?;
+        let mut out: Vec<CategorySummary> = store
+            .kind_totals(&req.scan_id)?
+            .into_iter()
+            .map(|(kind, file_count, total_bytes)| CategorySummary {
+                kind,
+                file_count,
+                total_bytes,
+            })
+            .collect();
+        out.sort_by_key(|c| plan::ALL_KINDS.iter().position(|k| *k == c.kind));
+        Ok(out)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn categorize_preview(
+    state: State<'_, AppState>,
+    req: CategorizePreviewRequest,
+) -> AppResult<Plan> {
+    let store = state.store.clone();
+    blocking(move || {
+        let _ = store.plans_prune(&fp_core::time::now());
+        Ok(plan::categorize(&store, &req)?.plan)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn operation_apply<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    req: ApplyRequest,
+) -> AppResult<JobStarted> {
+    let store = state.store.clone();
+    let sp = blocking(move || {
+        let sp = plan::StoredPlan::load(&store, &req.plan_id)?;
+        apply::check_ready(&store, &sp, req.confirm_replace)?;
+        if !store.plan_take(&req.plan_id)? {
+            return Err(AppError::invalid_input(
+                "These changes were already applied.",
+            ));
+        }
+        Ok(sp)
+    })
+    .await?;
+    let op = ids::new_id(ids::OPERATION);
+    let token = state.jobs.start(&op);
+    let (store, trash, op2) = (state.store.clone(), state.trash.clone(), op.clone());
+    tracing::info!(operation_id = %op, actions = sp.plan.action_count, "apply started");
+    tauri::async_runtime::spawn_blocking(move || {
+        let sink = TauriSink(app.clone());
+        let env = Env {
+            store: &store,
+            sink: &sink,
+            trash: &*trash,
+        };
+        apply::apply(&env, &op2, &sp, &token);
+        app.state::<AppState>().jobs.finish(&op2);
+    });
+    Ok(JobStarted { operation_id: op })
+}
+
+#[tauri::command]
+pub async fn history_list(
+    state: State<'_, AppState>,
+    req: Option<HistoryListRequest>,
+) -> AppResult<Page<OperationSummary>> {
+    let store = state.store.clone();
+    blocking(move || history::list(&store, &req.unwrap_or_default())).await
+}
+
+#[tauri::command]
+pub async fn operation_detail(
+    state: State<'_, AppState>,
+    req: IdRequest,
+) -> AppResult<OperationDetail> {
+    let store = state.store.clone();
+    blocking(move || history::detail(&store, &req.id)).await
+}
+
+#[tauri::command]
+pub async fn operation_undo<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    req: IdRequest,
+) -> AppResult<JobStarted> {
+    if state.jobs.is_running(&req.id) {
+        return Err(AppError::new(
+            fp_core::ErrorCode::UndoUnavailable,
+            "This operation is still running.",
+        ));
+    }
+    let store = state.store.clone();
+    let chk = blocking(move || undo::check(&store, &req.id)).await?;
+    let op = ids::new_id(ids::OPERATION);
+    let token = state.jobs.start(&op);
+    let (store, trash, op2) = (state.store.clone(), state.trash.clone(), op.clone());
+    tracing::info!(operation_id = %op, undo_of = %chk.op.id, "undo started");
+    tauri::async_runtime::spawn_blocking(move || {
+        let sink = TauriSink(app.clone());
+        let env = Env {
+            store: &store,
+            sink: &sink,
+            trash: &*trash,
+        };
+        undo::undo(&env, &op2, &chk, &token);
+        app.state::<AppState>().jobs.finish(&op2);
+    });
+    Ok(JobStarted { operation_id: op })
+}

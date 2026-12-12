@@ -13,3 +13,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 ts-rs.workspace = true
 uuid.workspace = true
+time.workspace = true
+unicode-normalization.workspace = true

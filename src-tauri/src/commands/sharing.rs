@@ -1,0 +1,184 @@
+//! Devices, pairing and transfers: thin wrappers over `fp_net::Node`.
+
+use std::path::PathBuf;
+
+use fp_core::dto::{
+    AcceptTransferRequest, Device, DeviceRef, ManualDeviceRequest, Page, PairRespondRequest,
+    PairingRef, PairingStarted, PickItemsRequest, PickMode, PickedItems, ResolveConflictRequest,
+    SendRequest, TransferRef, TransferStarted, TransferSummary, TransfersListRequest,
+};
+use fp_core::{AppError, AppResult};
+use fp_net::{Node, Selection};
+use tauri::{AppHandle, Runtime, State};
+use tauri_plugin_dialog::DialogExt;
+
+use super::blocking;
+use crate::state::AppState;
+
+fn node(state: &AppState) -> AppResult<Node> {
+    state.node.clone().ok_or_else(|| {
+        AppError::internal(
+            "Sharing couldn't start on this computer. Restart FilePorter and try again.",
+        )
+    })
+}
+
+// -------------------------------------------------------------- devices
+
+/// Start advertising and looking for other computers (idempotent). Results
+/// arrive as `device://found / updated / lost`.
+#[tauri::command]
+pub async fn devices_discover_start(state: State<'_, AppState>) -> AppResult<()> {
+    node(&state)?.discover_start()
+}
+
+/// Kept for the contract. Discovery keeps running so this computer stays
+/// visible to others while FilePorter is open.
+#[tauri::command]
+pub async fn devices_discover_stop() -> AppResult<()> {
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn devices_list(state: State<'_, AppState>) -> AppResult<Vec<Device>> {
+    let node = node(&state)?;
+    blocking(move || Ok(node.devices_list())).await
+}
+
+#[tauri::command]
+pub async fn devices_add_manual(
+    state: State<'_, AppState>,
+    req: ManualDeviceRequest,
+) -> AppResult<Device> {
+    node(&state)?.add_manual(&req.host, req.port).await
+}
+
+#[tauri::command]
+pub async fn devices_forget(state: State<'_, AppState>, req: DeviceRef) -> AppResult<()> {
+    let node = node(&state)?;
+    blocking(move || node.forget(&req.device_id)).await
+}
+
+// -------------------------------------------------------------- pairing
+
+#[tauri::command]
+pub async fn pair_request(state: State<'_, AppState>, req: DeviceRef) -> AppResult<PairingStarted> {
+    node(&state)?.pair_request(&req.device_id).await
+}
+
+#[tauri::command]
+pub async fn pair_respond(state: State<'_, AppState>, req: PairRespondRequest) -> AppResult<()> {
+    node(&state)?.pair_respond(&req.pairing_id, req.accept)
+}
+
+#[tauri::command]
+pub async fn pair_cancel(state: State<'_, AppState>, req: PairingRef) -> AppResult<()> {
+    node(&state)?.pair_cancel(&req.pairing_id);
+    Ok(())
+}
+
+// ------------------------------------------------------------ transfers
+
+/// Open the native picker. The UI gets a selection token and a summary,
+/// never paths.
+#[tauri::command]
+pub async fn transfer_pick_items<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    req: PickItemsRequest,
+) -> AppResult<PickedItems> {
+    let node = node(&state)?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<PathBuf>>>();
+    let picker = app.dialog().file().set_title("Choose what to send");
+    match req.mode {
+        PickMode::Files => picker.pick_files(move |p| {
+            let _ = tx.send(p.map(|v| v.into_iter().filter_map(|f| f.into_path().ok()).collect()));
+        }),
+        PickMode::Folder => picker.pick_folder(move |p| {
+            let _ = tx.send(p.and_then(|f| f.into_path().ok()).map(|p| vec![p]));
+        }),
+    }
+    let Some(paths) = rx.await.ok().flatten().filter(|p| !p.is_empty()) else {
+        return Ok(PickedItems {
+            selection_id: None,
+            items: vec![],
+            total_bytes: 0,
+        });
+    };
+    blocking(move || Ok(node.add_selection(Selection::build(&paths)?))).await
+}
+
+#[tauri::command]
+pub async fn transfer_send(
+    state: State<'_, AppState>,
+    req: SendRequest,
+) -> AppResult<TransferStarted> {
+    node(&state)?.send(&req.device_id, &req.selection_id).await
+}
+
+#[tauri::command]
+pub async fn transfer_cancel(state: State<'_, AppState>, req: TransferRef) -> AppResult<()> {
+    node(&state)?.transfer_cancel(&req.transfer_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn transfer_retry(
+    state: State<'_, AppState>,
+    req: TransferRef,
+) -> AppResult<TransferStarted> {
+    node(&state)?.retry(&req.transfer_id).await
+}
+
+/// Accept into a granted folder, or Downloads by default.
+#[tauri::command]
+pub async fn transfer_accept(
+    state: State<'_, AppState>,
+    req: AcceptTransferRequest,
+) -> AppResult<()> {
+    let node = node(&state)?;
+    let store = state.store.clone();
+    blocking(move || {
+        let dest = match &req.dest_folder_id {
+            Some(id) => {
+                let f = store.folder_get(id)?.ok_or_else(|| {
+                    AppError::not_found("That folder is no longer in FilePorter.")
+                })?;
+                if !f.path.is_dir() {
+                    return Err(AppError::new(
+                        fp_core::ErrorCode::DestUnavailable,
+                        "That folder isn't available. Reconnect the drive or pick another folder.",
+                    ));
+                }
+                f.path
+            }
+            None => node.downloads_dir().to_path_buf(),
+        };
+        node.transfer_accept(&req.transfer_id, dest)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn transfer_decline(state: State<'_, AppState>, req: TransferRef) -> AppResult<()> {
+    node(&state)?.transfer_decline(&req.transfer_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn transfer_resolve_conflict(
+    state: State<'_, AppState>,
+    req: ResolveConflictRequest,
+) -> AppResult<()> {
+    node(&state)?.resolve_conflict(&req.transfer_id, &req.item_id, req.choice, req.apply_to_all)
+}
+
+#[tauri::command]
+pub async fn transfers_list(
+    state: State<'_, AppState>,
+    req: Option<TransfersListRequest>,
+) -> AppResult<Page<TransferSummary>> {
+    let store = state.store.clone();
+    let page = req.unwrap_or_default().page;
+    blocking(move || store.transfers_list(&page)?).await
+}

@@ -4,8 +4,14 @@
 //! applied in order and tracked with `PRAGMA user_version`. Access is
 //! synchronous; callers in async code should use `spawn_blocking`.
 
+pub mod devices;
+pub mod files;
+pub mod folders;
 mod migrations;
+pub mod ops;
+pub mod scans;
 pub mod settings;
+pub mod transfers;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};

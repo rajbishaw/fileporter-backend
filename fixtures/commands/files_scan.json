@@ -20,7 +20,7 @@
       },
       "error": {
         "code": "E_PERMISSION_DENIED",
-        "message": "FilePorter doesn't have permission to access this location.",
+        "message": "macOS hasn't given FilePorter access to this folder. Allow it in System Settings › Privacy & Security › Files and Folders, then try again.",
         "retryable": true,
         "details": {
           "folderId": "fld-downloads"
@@ -35,7 +35,34 @@
       },
       "error": {
         "code": "E_PATH_NOT_FOUND",
-        "message": "The file or folder no longer exists.",
+        "message": "This folder no longer exists or its drive is disconnected.",
+        "retryable": false
+      }
+    },
+    {
+      "name": "already_running",
+      "request": {
+        "folderId": "fld-downloads",
+        "includeHidden": false
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "This folder is already being scanned.",
+        "retryable": false,
+        "details": {
+          "operationId": "op-7f21a9c0"
+        }
+      }
+    },
+    {
+      "name": "folder_revoked",
+      "request": {
+        "folderId": "fld-gone",
+        "includeHidden": false
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That folder is no longer in FilePorter.",
         "retryable": false
       }
     }

@@ -42,6 +42,27 @@
         "message": "The destination drive is not connected.",
         "retryable": true
       }
+    },
+    {
+      "operationId": "op-7f21a9c0",
+      "status": "cancelled",
+      "succeeded": 0,
+      "failed": 0,
+      "skipped": 0,
+      "detail": "Scan cancelled. Nothing was changed."
+    },
+    {
+      "operationId": "op-7f21a9c0",
+      "status": "failed",
+      "succeeded": 0,
+      "failed": 0,
+      "skipped": 0,
+      "detail": "This folder no longer exists or its drive is disconnected.",
+      "error": {
+        "code": "E_PATH_NOT_FOUND",
+        "message": "This folder no longer exists or its drive is disconnected.",
+        "retryable": false
+      }
     }
   ]
 }

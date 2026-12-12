@@ -1,7 +1,4 @@
-//! Tauri command handlers. Every command:
-//! - takes at most one argument named `req` (`invoke(name, { req })`),
-//! - returns `Result<T, AppError>` so the UI always gets the contract error shape,
-//! - runs database work on the blocking pool.
+//! App-level commands: ping, capabilities, settings, cancellation, dev job.
 
 use std::time::Instant;
 
@@ -11,22 +8,12 @@ use fp_core::dto::{
 };
 use fp_core::events::{self, OpCompleted, OpPhase, OpProgress};
 use fp_core::{ids, AppError, AppResult, ErrorCode};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
+use super::blocking;
 use crate::jobs::Throttle;
 use crate::platform;
 use crate::state::AppState;
-
-/// Run a blocking closure (database, filesystem) off the async runtime.
-async fn blocking<T, F>(f: F) -> AppResult<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> AppResult<T> + Send + 'static,
-{
-    tauri::async_runtime::spawn_blocking(f)
-        .await
-        .map_err(|e| AppError::internal(format!("background task failed: {e}")))?
-}
 
 // ----------------------------------------------------------------- app
 
@@ -43,6 +30,7 @@ pub fn ping_response(state: &AppState) -> PingResponse {
 
 #[tauri::command]
 pub async fn app_ping(state: State<'_, AppState>) -> AppResult<PingResponse> {
+    tracing::debug!("app_ping: UI connected");
     Ok(ping_response(&state))
 }
 
@@ -83,7 +71,11 @@ pub async fn settings_set(state: State<'_, AppState>, req: SettingsPatch) -> App
     validate_settings_patch(&mut patch)?;
     let store = state.store.clone();
     let defaults = state.default_settings.clone();
-    blocking(move || Ok(store.settings_update(&defaults, patch)?)).await
+    let saved = blocking(move || Ok(store.settings_update(&defaults, patch)?)).await?;
+    if let Some(node) = &state.node {
+        node.set_name(&saved.device_name);
+    }
+    Ok(saved)
 }
 
 // ---------------------------------------------------------- operations
@@ -97,18 +89,12 @@ pub async fn operation_cancel(state: State<'_, AppState>, req: CancelRequest) ->
     Ok(())
 }
 
-/// Alias of `operation_cancel` for scans, matching the Scan screen's contract.
-#[tauri::command]
-pub async fn files_cancel(state: State<'_, AppState>, req: CancelRequest) -> AppResult<()> {
-    operation_cancel(state, req).await
-}
-
 // ----------------------------------------------------------------- dev
 
 /// Debug-only fake job for UI integration (progress, cancel, partial failure).
 #[tauri::command]
-pub async fn dev_simulate_job(
-    app: AppHandle,
+pub async fn dev_simulate_job<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     req: SimulateJobRequest,
 ) -> AppResult<JobStarted> {

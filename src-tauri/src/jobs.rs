@@ -37,7 +37,6 @@ impl JobRegistry {
         self.lock().remove(id);
     }
 
-    #[cfg(test)]
     pub fn is_running(&self, id: &str) -> bool {
         self.lock().contains_key(id)
     }

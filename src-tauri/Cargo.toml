@@ -17,6 +17,10 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 fp-core.workspace = true
 fp-store.workspace = true
+fp-fs.workspace = true
+fp-net.workspace = true
+fp-organize.workspace = true
+tauri-plugin-dialog.workspace = true
 tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true
@@ -30,3 +34,4 @@ os_info = { version = "3", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true
+tauri = { version = "2", features = ["test"] }

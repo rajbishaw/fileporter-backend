@@ -12,6 +12,61 @@ use crate::dto::{
 };
 use crate::AppError;
 
+/// Where backend code sends events. The app implements it over the Tauri
+/// window; tests record events in memory. Lives here so every crate can emit
+/// without depending on Tauri.
+pub trait EventSink: Send + Sync {
+    fn emit_json(&self, event: &str, payload: serde_json::Value);
+}
+
+/// Serialise and emit one event.
+pub fn emit<T: Serialize>(sink: &dyn EventSink, event: &str, payload: &T) {
+    if let Ok(v) = serde_json::to_value(payload) {
+        sink.emit_json(event, v);
+    }
+}
+
+/// Collects events in memory, for tests in any crate.
+#[derive(Default)]
+pub struct Recorder(pub std::sync::Mutex<Vec<(String, serde_json::Value)>>);
+
+impl EventSink for Recorder {
+    fn emit_json(&self, event: &str, payload: serde_json::Value) {
+        self.0.lock().unwrap().push((event.to_string(), payload));
+    }
+}
+
+impl Recorder {
+    pub fn names(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(n, _)| n.clone())
+            .collect()
+    }
+    /// The latest event of this name.
+    pub fn last(&self, name: &str) -> Option<serde_json::Value> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    }
+    /// Every event of this name, oldest first.
+    pub fn all(&self, name: &str) -> Vec<serde_json::Value> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+}
+
 pub const SCAN_PROGRESS: &str = "scan://progress";
 pub const SCAN_COMPLETED: &str = "scan://completed";
 pub const OP_PROGRESS: &str = "op://progress";

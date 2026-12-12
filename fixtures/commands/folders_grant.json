@@ -20,6 +20,15 @@
       "name": "picker_closed",
       "request": {},
       "response": {}
+    },
+    {
+      "name": "whole_drive",
+      "request": {},
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Choose a specific folder rather than a whole drive.",
+        "retryable": false
+      }
     }
   ]
 }
