@@ -47,4 +47,5 @@ rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws
 mdns-sd = "0.22"
 blake3 = "1"
 postcard = { version = "1", features = ["use-std"] }
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
 trash = "5"

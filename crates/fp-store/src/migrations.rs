@@ -7,6 +7,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_file_name_key.sql"),
     include_str!("../migrations/0003_transfer_error_message.sql"),
+    include_str!("../migrations/0004_organise_extras.sql"),
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;

@@ -32,6 +32,7 @@ async fn side_on(name: &str, port: u16) -> Side {
     std::fs::create_dir_all(&downloads).unwrap();
     let node = Node::start(NodeConfig {
         data_dir: dir.path().join("data"),
+        key_store: fp_net::KeyStore::File,
         store: store.clone(),
         events: events.clone(),
         name: name.into(),
@@ -39,6 +40,7 @@ async fn side_on(name: &str, port: u16) -> Side {
         port,
         downloads_dir: downloads.clone(),
         discovery: false,
+        discoverable: true,
         trash: fp_net::Trash::Folder(dir.path().join("Trash")),
     })
     .await
@@ -499,4 +501,95 @@ async fn impostor_at_the_paired_address_gets_nothing() {
 
     // Pairing with C would show a fresh code; nothing is trusted silently.
     assert!(c.store.devices_trusted().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_works_after_the_sender_restarts() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("report.pdf"), &pattern(300_000, 4));
+    let sel = a
+        .node
+        .add_selection(Selection::build(&[src.path().join("report.pdf")]).unwrap())
+        .selection_id
+        .unwrap();
+    let tid = a
+        .node
+        .send(b.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    wait_for(&b, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == tid.as_str()
+    })
+    .await;
+    b.node.transfer_decline(&tid);
+    wait_state(&a, &tid, "declined").await;
+
+    // Restart A: same identity, database and trust; nothing in memory.
+    a.node.shutdown();
+    let a2 = Node::start(NodeConfig {
+        data_dir: a._dir.path().join("data"),
+        key_store: fp_net::KeyStore::File,
+        store: a.store.clone(),
+        events: a.events.clone(),
+        name: "Studio Mac".into(),
+        os_version: None,
+        port: 0,
+        downloads_dir: a.downloads.clone(),
+        discovery: false,
+        discoverable: true,
+        trash: fp_net::Trash::Folder(a._dir.path().join("Trash")),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        a2.device_id(),
+        a.node.device_id(),
+        "same identity after restart"
+    );
+    let again = a2.retry(&tid).await.unwrap().transfer_id;
+    wait_for(&b, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == again.as_str()
+    })
+    .await;
+    b.node.transfer_accept(&again, b.downloads.clone()).unwrap();
+    wait_state(&b, &again, "completed").await;
+    assert_eq!(
+        std::fs::read(b.downloads.join("report.pdf")).unwrap(),
+        pattern(300_000, 4)
+    );
+
+    // If the picked file is gone, Retry says so instead of sending nothing.
+    std::fs::remove_file(src.path().join("report.pdf")).unwrap();
+    a2.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hidden_computer_refuses_new_pairings_but_can_be_shown() {
+    let (a, b) = (side("Studio Mac").await, side("Desk PC").await);
+    b.node.set_discoverable(false);
+    a.node
+        .add_manual("127.0.0.1", Some(b.node.port()))
+        .await
+        .unwrap();
+    let pending = a.node.pair_request(b.node.device_id()).await;
+    let refused = match pending {
+        Err(e) => e,
+        Ok(_) => {
+            let r = wait_for(&a, ev::PAIR_RESULT, |_| true).await;
+            serde_json::from_value(r["error"].clone()).unwrap()
+        }
+    };
+    assert_eq!(refused.code, ErrorCode::PairingFailed);
+    assert!(refused.message.contains("hidden"), "{}", refused.message);
+    assert!(
+        b.events.all(ev::PAIR_INCOMING).is_empty(),
+        "nothing shown on the hidden computer"
+    );
+
+    b.node.set_discoverable(true);
+    let started = a.node.pair_request(b.node.device_id()).await.unwrap();
+    let incoming = wait_for(&b, ev::PAIR_INCOMING, |_| true).await;
+    assert_eq!(incoming["code"], started.code.as_str());
 }

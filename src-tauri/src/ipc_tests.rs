@@ -41,6 +41,7 @@ fn harness_with(sharing: Option<&Path>) -> Harness {
     if let Some(dir) = sharing {
         let cfg = fp_net::NodeConfig {
             data_dir: dir.join("data"),
+            key_store: fp_net::KeyStore::File,
             store: store.clone(),
             events: Arc::new(crate::events::TauriSink(app.handle().clone())),
             name: "App Mac".into(),
@@ -48,6 +49,7 @@ fn harness_with(sharing: Option<&Path>) -> Harness {
             port: 0,
             downloads_dir: dir.join("Downloads"),
             discovery: false,
+            discoverable: true,
             trash: fp_net::Trash::Folder(dir.join("Trash")),
         };
         state.node = Some(tauri::async_runtime::block_on(fp_net::Node::start(cfg)).unwrap());
@@ -574,6 +576,7 @@ fn other() -> Other {
     std::fs::create_dir_all(&downloads).unwrap();
     let node = tauri::async_runtime::block_on(fp_net::Node::start(fp_net::NodeConfig {
         data_dir: dir.path().join("data"),
+        key_store: fp_net::KeyStore::File,
         store: Arc::new(Store::open_in_memory().unwrap()),
         events: events.clone(),
         name: "Desk PC".into(),
@@ -581,6 +584,7 @@ fn other() -> Other {
         port: 0,
         downloads_dir: downloads.clone(),
         discovery: false,
+        discoverable: true,
         trash: fp_net::Trash::Folder(dir.path().join("Trash")),
     }))
     .unwrap();
@@ -913,4 +917,136 @@ fn organise_preview_apply_history_undo() {
         "E_NOT_FOUND",
         false,
     );
+}
+
+#[test]
+fn duplicates_and_rules_through_ipc() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::set_var(
+        "FILEPORTER_TRASH_DIR",
+        std::env::temp_dir().join("fp-ipc-trash"),
+    );
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let w = |rel: &str, body: &[u8]| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    w("photo.jpg", &[9u8; 70_000]);
+    w("old/photo copy.jpg", &[9u8; 70_000]);
+    w("Screenshot 1.png", b"shot");
+    w("notes.txt", b"n");
+    let folder = h.grant(&root);
+    let (_, done) = h.scan(&folder);
+    let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
+
+    // Duplicates.
+    assert_eq!(
+        h.ok("duplicates_list", Some(json!({ "scanId": scan_id }))),
+        json!([])
+    );
+    let op = h.ok("duplicates_find", Some(json!({ "scanId": scan_id })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let end = h.wait_event("op://completed", &op);
+    assert_eq!(end["status"], "completed", "{end}");
+    assert_eq!(
+        h.last_event("op://progress", &op).unwrap()["phase"],
+        "hashing"
+    );
+    let groups = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    assert_eq!(groups.as_array().unwrap().len(), 1);
+    let g = &groups[0];
+    assert_eq!(g["recoverableBytes"], 70_000);
+    let all: Vec<Value> = g["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].clone())
+        .collect();
+    let e = h.err(
+        "duplicates_preview",
+        Some(json!({ "scanId": scan_id, "fileIds": all, "action": "trash" })),
+    );
+    assert_error(&e, "E_INVALID_INPUT", false);
+    assert_eq!(e["details"]["groupId"], g["groupId"]);
+    let extra: Vec<Value> = all
+        .iter()
+        .filter(|id| **id != g["suggestedKeepId"])
+        .cloned()
+        .collect();
+    let plan = h.ok(
+        "duplicates_preview",
+        Some(json!({ "scanId": scan_id, "fileIds": extra, "action": "moveToReview" })),
+    );
+    assert_eq!(plan["kind"], "duplicates");
+    let op = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        h.wait_event("op://completed", &op)["detail"],
+        "1 file moved to the review folder."
+    );
+    assert!(root.join("FilePorter Review").exists());
+
+    // Rules: save (invalid, then valid), list, preview, apply, delete.
+    let bad = h.err("rules_save", Some(json!({ "name": "Shots", "enabled": true, "conditions": [], "action": { "type": "rename", "pattern": "{n}" } })));
+    assert_error(&bad, "E_INVALID_INPUT", false);
+    assert_eq!(bad["details"]["field"], "conditions");
+    let rule = h.ok(
+        "rules_save",
+        Some(json!({
+            "name": "Screenshots to folder", "enabled": true,
+            "conditions": [{ "type": "nameStartsWith", "values": ["Screenshot"] }],
+            "action": { "type": "move", "destFolderId": folder, "destination": ["Screenshots"] }
+        })),
+    );
+    let rule_id = rule["id"].as_str().unwrap().to_string();
+    let renamed = h.ok(
+        "rules_save",
+        Some(json!({ "id": rule_id, "name": "Shots", "enabled": false,
+        "conditions": rule["conditions"], "action": rule["action"] })),
+    );
+    assert_eq!(renamed["name"], "Shots");
+    let list = h.ok("rules_list", None);
+    assert_eq!(
+        (list[0]["id"].clone(), list[0]["enabled"].clone()),
+        (json!(rule_id), json!(false))
+    );
+    let plan = h.ok(
+        "rules_preview",
+        Some(json!({ "ruleId": rule_id, "scanId": scan_id })),
+    );
+    assert_eq!(
+        (plan["kind"].clone(), plan["actionCount"].clone()),
+        (json!("rule"), json!(1))
+    );
+    let op = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.wait_event("op://completed", &op)["status"], "completed");
+    assert!(root.join("Screenshots/Screenshot 1.png").exists());
+    let hist = h.ok("history_list", None);
+    assert_eq!(hist["items"][0]["kind"], "rule");
+    assert_eq!(hist["items"][1]["kind"], "duplicates");
+    h.ok("rules_delete", Some(json!({ "id": rule_id })));
+    assert_error(
+        &h.err("rules_delete", Some(json!({ "id": rule_id }))),
+        "E_NOT_FOUND",
+        false,
+    );
+    assert_error(
+        &h.err(
+            "rules_preview",
+            Some(json!({ "ruleId": rule_id, "scanId": scan_id })),
+        ),
+        "E_NOT_FOUND",
+        false,
+    );
+    std::env::remove_var("FILEPORTER_TRASH_DIR");
 }

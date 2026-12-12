@@ -6,6 +6,7 @@
 
 pub mod categorize;
 pub mod guard;
+pub mod hash;
 pub mod ops;
 pub mod platform;
 pub mod reveal;

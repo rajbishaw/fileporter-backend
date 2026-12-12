@@ -1,5 +1,17 @@
 # Contract changelog
 
+## 0.5.0 — 2026-12-12
+
+Additive only; no breaking changes. Types and events are unchanged.
+
+- Implemented (M4): `duplicates_find`, `duplicates_list`, `duplicates_preview`. `duplicates_preview` refusing a whole group gives `E_INVALID_INPUT` with `details.groupId`; empty or unknown `fileIds` give `details.field: "fileIds"` / `details.fileId`.
+- Implemented (M5): `rules_list`, `rules_save`, `rules_delete`, `rules_preview`. `rules_save` validation errors carry `details.field` (`name`, `conditions`, `action`); a destination folder that isn't granted gives `E_PATH_NOT_ALLOWED`.
+- `operation_apply` / `operation_undo` now handle plans of kind `duplicates` and `rule` (actions `move`, `copy`, `rename`, `trash`).
+- **Behaviour change:** Undo now restores files FilePorter put in the Trash (Replace, duplicates) on macOS, where the Trash location is known. Elsewhere those files stay in the Recycle Bin / Trash and the undo's detail (or `undoUnavailableReason`) says so.
+- Settings: `discoverable: false` now stops advertising this computer and refuses pairing requests from new computers (trusted computers can still send). A device-name change is re-advertised at once.
+- `transfer_retry` works after the app restarts: it rebuilds the selection from what was picked (as it is now on disk).
+- New "Duplicates behaviour" and "Rules behaviour" notes in commands.md.
+
 ## 0.4.0 — 2026-12-12
 
 Additive only; no breaking changes. Types and events are unchanged.

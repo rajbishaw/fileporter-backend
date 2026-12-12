@@ -60,6 +60,8 @@ type Rx = mpsc::Receiver<Result<Msg, WireError>>;
 pub struct NodeConfig {
     /// Where the identity lives (the app data folder).
     pub data_dir: PathBuf,
+    /// Where the device key is kept.
+    pub key_store: crate::identity::KeyStore,
     pub store: Arc<Store>,
     pub events: Arc<dyn EventSink>,
     pub name: String,
@@ -70,6 +72,8 @@ pub struct NodeConfig {
     pub downloads_dir: PathBuf,
     /// Advertise and browse with mDNS (off in tests).
     pub discovery: bool,
+    /// Advertise this device ("Visible to nearby computers").
+    pub discoverable: bool,
     /// Where Replace puts the user's existing file.
     pub trash: Trash,
 }
@@ -86,16 +90,8 @@ pub enum Trash {
 impl Trash {
     fn put(&self, path: &Path) -> Result<(), String> {
         match self {
-            Trash::System => move_to_trash(path),
-            Trash::Folder(dir) => {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                let name = path.file_name().ok_or("no file name")?;
-                let mut dest = dir.join(name);
-                if std::fs::symlink_metadata(&dest).is_ok() {
-                    dest = keep_both_path(&dest);
-                }
-                std::fs::rename(path, dest).map_err(|e| e.to_string())
-            }
+            Trash::System => move_to_trash(path).map(|_| ()),
+            Trash::Folder(dir) => fp_fs::trash::move_to_folder(dir, path).map(|_| ()),
         }
     }
 }
@@ -143,6 +139,7 @@ struct Inner {
     selections: Mutex<HashMap<String, Arc<Selection>>>,
     sent_from: Mutex<HashMap<String, String>>,
     discovery: Mutex<Option<Discovery>>,
+    visible: std::sync::atomic::AtomicBool,
     shutdown: CancellationToken,
 }
 
@@ -241,7 +238,7 @@ struct Fail(AppError, bool);
 
 impl Node {
     pub async fn start(cfg: NodeConfig) -> Result<Node, AppError> {
-        let id = Identity::load_or_create(&cfg.data_dir).map_err(|e| {
+        let id = Identity::load(&cfg.data_dir, &cfg.key_store).map_err(|e| {
             tracing::error!(error = %e, "identity");
             AppError::internal("FilePorter couldn't set up this computer's sharing identity.")
         })?;
@@ -277,6 +274,7 @@ impl Node {
             selections: Default::default(),
             sent_from: Default::default(),
             discovery: Default::default(),
+            visible: std::sync::atomic::AtomicBool::new(cfg.discoverable),
             shutdown: CancellationToken::new(),
         }));
 
@@ -320,10 +318,33 @@ impl Node {
         lock(&self.0.name).clone()
     }
 
-    /// Device name changed in Settings. Takes effect for new connections;
-    /// the mDNS advertisement updates on the next start.
+    /// Device name changed in Settings: used for new connections and
+    /// re-advertised on the network at once.
     pub fn set_name(&self, name: &str) {
         *lock(&self.0.name) = name.to_string();
+        if let Some(d) = lock(&self.0.discovery).as_mut() {
+            if let Err(e) = d.set_name(name) {
+                tracing::warn!(error = %e.message, "couldn't re-advertise the new name");
+            }
+        }
+    }
+
+    /// "Visible to nearby computers" setting. Hidden: not advertised, and
+    /// pairing requests from new computers are refused. Trusted computers
+    /// can still connect, and this computer still sees others.
+    pub fn set_discoverable(&self, visible: bool) {
+        self.0
+            .visible
+            .store(visible, std::sync::atomic::Ordering::SeqCst);
+        if let Some(d) = lock(&self.0.discovery).as_mut() {
+            if let Err(e) = d.set_visible(visible) {
+                tracing::warn!(error = %e.message, "couldn't change visibility");
+            }
+        }
+    }
+
+    pub fn is_discoverable(&self) -> bool {
+        self.0.visible.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn shutdown(&self) {
@@ -357,6 +378,7 @@ impl Node {
                 &self.name(),
                 Os::current(),
                 self.0.port,
+                self.is_discoverable(),
                 move |f| {
                     if let Some(inner) = weak.upgrade() {
                         Node(inner).on_found(f);
@@ -676,6 +698,13 @@ impl Node {
                     addr,
                 );
                 let _ = write_msg(&mut stream, &self.hello(Purpose::Probe)).await;
+            }
+            Purpose::Pair if !self.is_discoverable() => {
+                let e = AppError::new(
+                    ErrorCode::PairingFailed,
+                    "That computer is hidden from nearby computers. Turn on “Visible to nearby computers” in its Settings, then try again.",
+                );
+                let _ = write_msg(&mut stream, &reject_msg(&e)).await;
             }
             Purpose::Pair => {
                 self.remember(
@@ -1012,6 +1041,9 @@ impl Node {
             error: None,
         })?;
         lock(&self.0.sent_from).insert(tid.clone(), selection_id.to_string());
+        if let Err(e) = self.0.store.transfer_set_source(&tid, &sel.roots) {
+            tracing::warn!(error = %e, "couldn't save what was sent (Retry after restart won't work)");
+        }
         let token = self.track(&tid);
         let node = self.clone();
         let id = tid.clone();
@@ -1034,10 +1066,24 @@ impl Node {
                 "Only the sender can retry a transfer.",
             ));
         }
-        let sel = lock(&self.0.sent_from)
+        let in_memory = lock(&self.0.sent_from)
             .get(tid)
             .cloned()
-            .ok_or_else(|| AppError::not_found("Pick the files again to resend them."))?;
+            .filter(|sel| lock(&self.0.selections).contains_key(sel));
+        let sel = match in_memory {
+            Some(sel) => sel,
+            // After a restart: rebuild from what was picked, as it is now.
+            None => {
+                let roots = self
+                    .0
+                    .store
+                    .transfer_source(tid)?
+                    .filter(|r| !r.is_empty())
+                    .ok_or_else(|| AppError::not_found("Pick the files again to resend them."))?;
+                let rebuilt = Selection::build(&roots)?;
+                self.add_selection(rebuilt).selection_id.unwrap_or_default()
+            }
+        };
         self.send(&t.device_id, &sel).await
     }
 

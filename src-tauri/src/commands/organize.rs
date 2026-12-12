@@ -1,12 +1,13 @@
 //! Categories, plan → apply, History and undo.
 
 use fp_core::dto::{
-    ApplyRequest, CategorizePreviewRequest, CategorySummary, HistoryListRequest, IdRequest,
-    JobStarted, OperationDetail, OperationSummary, Page, Plan, ScanRef,
+    ApplyRequest, CategorizePreviewRequest, CategorySummary, DuplicateGroup,
+    DuplicatesPreviewRequest, HistoryListRequest, IdRequest, JobStarted, OperationDetail,
+    OperationSummary, Page, Plan, Rule, RulePreviewRequest, ScanRef,
 };
 use fp_core::{ids, AppError, AppResult};
 use fp_organize::apply::{self, Env};
-use fp_organize::{history, plan, undo};
+use fp_organize::{duplicates, history, plan, rules, undo};
 use tauri::{AppHandle, Manager, Runtime, State};
 
 use super::blocking;
@@ -138,4 +139,100 @@ pub async fn operation_undo<R: Runtime>(
         app.state::<AppState>().jobs.finish(&op2);
     });
     Ok(JobStarted { operation_id: op })
+}
+
+// ------------------------------------------------------------ duplicates
+
+#[tauri::command]
+pub async fn duplicates_find<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    req: ScanRef,
+) -> AppResult<JobStarted> {
+    let store = state.store.clone();
+    let scan_id = req.scan_id.clone();
+    blocking(move || {
+        store
+            .scan_get(&scan_id)?
+            .filter(|s| s.status == "completed")
+            .ok_or_else(|| {
+                AppError::not_found(
+                    "Those scan results are no longer available. Scan the folder again.",
+                )
+            })?;
+        Ok(())
+    })
+    .await?;
+    let op = ids::new_id(ids::OPERATION);
+    let token = state.jobs.start(&op);
+    let (store, op2) = (state.store.clone(), op.clone());
+    tracing::info!(operation_id = %op, "duplicate check started");
+    tauri::async_runtime::spawn_blocking(move || {
+        duplicates::find(&store, &TauriSink(app.clone()), &op2, &req.scan_id, &token);
+        app.state::<AppState>().jobs.finish(&op2);
+    });
+    Ok(JobStarted { operation_id: op })
+}
+
+#[tauri::command]
+pub async fn duplicates_list(
+    state: State<'_, AppState>,
+    req: ScanRef,
+) -> AppResult<Vec<DuplicateGroup>> {
+    let store = state.store.clone();
+    blocking(move || duplicates::list(&store, &req.scan_id)).await
+}
+
+#[tauri::command]
+pub async fn duplicates_preview(
+    state: State<'_, AppState>,
+    req: DuplicatesPreviewRequest,
+) -> AppResult<Plan> {
+    let store = state.store.clone();
+    blocking(move || {
+        let _ = store.plans_prune(&fp_core::time::now());
+        Ok(duplicates::preview(&store, &req)?.plan)
+    })
+    .await
+}
+
+// ----------------------------------------------------------------- rules
+
+#[tauri::command]
+pub async fn rules_list(state: State<'_, AppState>) -> AppResult<Vec<Rule>> {
+    let store = state.store.clone();
+    blocking(move || Ok(store.rules_list()?)).await
+}
+
+#[tauri::command]
+pub async fn rules_save(state: State<'_, AppState>, req: Rule) -> AppResult<Rule> {
+    let store = state.store.clone();
+    blocking(move || {
+        let rule = rules::validate(&store, &req)?;
+        store.rule_save(&rule)?
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rules_delete(state: State<'_, AppState>, req: IdRequest) -> AppResult<()> {
+    let store = state.store.clone();
+    blocking(move || {
+        if store.rule_delete(&req.id)? {
+            Ok(())
+        } else {
+            Err(AppError::not_found("That rule no longer exists."))
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn rules_preview(state: State<'_, AppState>, req: RulePreviewRequest) -> AppResult<Plan> {
+    let store = state.store.clone();
+    blocking(move || {
+        let _ = store.plans_prune(&fp_core::time::now());
+        Ok(rules::preview(&store, &req)?.plan)
+    })
+    .await
 }

@@ -88,6 +88,8 @@ Logs are written to `fileporter.log.<date>` (rotated daily). Debug builds also p
 | `FILEPORTER_DATA_DIR` | Use this folder for data instead of the app data dir. Logs then go to `<dir>/logs`. Gives a fully separate instance (own database, identity and logs). | Tauri app data dir |
 | `FILEPORTER_PORT` | Preferred TCP port for sharing. If it's taken, the app picks any free port. | `47800` |
 | `FILEPORTER_LOG` | Log filter (`tracing` `EnvFilter` syntax): `error`, `warn`, `info`, `debug`, `trace`, or per-crate like `info,fp_net=debug`. | Debug builds: `info,fileporter_lib=debug,fp_store=debug`. Release: `info`. |
+| `FILEPORTER_TRASH_DIR` | Send files to this folder instead of the real Trash / Recycle Bin (Replace, duplicates, undoing a copy). Handy while testing. | The system Trash |
+| `FILEPORTER_KEYCHAIN` | `1` keeps the device key in the macOS Keychain / Windows Credential Manager, `0` in a 0600 file in the data folder. | Release builds: `1` (macOS, Windows), unless `FILEPORTER_DATA_DIR` is set. Debug builds: `0`. |
 
 Examples:
 

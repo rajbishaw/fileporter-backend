@@ -8,11 +8,17 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-trash.workspace = true
+blake3.workspace = true
 fp-core.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+trash.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 
 [dev-dependencies]
 tempfile.workspace = true

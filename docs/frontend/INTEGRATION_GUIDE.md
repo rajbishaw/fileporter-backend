@@ -2,7 +2,7 @@
 
 For Developer 2. What you need to do to connect the FilePorter UI to the Rust backend.
 
-> **Statuses on this page match `docs/contracts/commands.md` for contract 0.4.0.** Milestone 3 is implemented: `categories_summary`, `categorize_preview`, `operation_apply`, `history_list`, `operation_detail` and `operation_undo` are live (see "Organise behaviour" in commands.md). Duplicates and rules (🧪) are still fixtures-only. Before you wire a 🧪 command, check its status in [commands.md](../contracts/commands.md) and the [CHANGELOG](../contracts/CHANGELOG.md).
+> **Statuses on this page match `docs/contracts/commands.md` for contract 0.5.0.** Every command up to Milestone 7 is implemented: organise (M3), duplicates (M4), rules (M5) and sharing (M6–M7). See the "Organise", "Duplicates", "Rules" and "Sharing" behaviour notes in commands.md. Before you wire a 🧪 command, check its status in [commands.md](../contracts/commands.md) and the [CHANGELOG](../contracts/CHANGELOG.md).
 
 Setup (building, running, data dirs, second instance) is in [BACKEND_SETUP.md](BACKEND_SETUP.md).
 
@@ -333,7 +333,7 @@ Read `platform_capabilities` once at start and keep it in a store. Hide or expla
 | `devices_list` (count `state === 'trusted'`) + `device://found/updated/lost` | ✅ |
 | `transfers_list { limit }` (recent transfers) + `transfer://state` | ✅ |
 | `history_list { limit }` (recent activity) | ✅ |
-| `duplicates_list` (duplicate count / recoverable space) | 🧪 [M4] |
+| `duplicates_list` (duplicate count / recoverable space; empty until `duplicates_find` ran for the scan) | ✅ |
 
 States: first run (`scans_latest` is `null`: call to action "Choose a folder"), has scan, loading. Show sample-free empty states for sections whose command isn't ready.
 
@@ -371,7 +371,7 @@ Also show `ScanCompleted.skippedEntries` (unreadable entries), and badges for `i
 | `files_list { scanId, kind }` (files of one category) | ✅ |
 | `categorize_preview { scanId, destFolderId?, kinds?, conflictPolicy? }` → `Plan` | ✅ |
 | `operation_apply { planId, confirmReplace }` → `JobStarted` | ✅ |
-| `op://progress`, `op://completed` | ✅ (events exist; emitted by apply once it lands) |
+| `op://progress`, `op://completed` | ✅ |
 
 States: loading, counts per kind, preview (see the Organise flow, §9), applying, done / partial / failed / cancelled. `destFolderId` must be a granted folder ID; absent means the scanned folder itself. Default `conflictPolicy` from `Settings.defaultConflictPolicy`.
 
@@ -379,24 +379,24 @@ States: loading, counts per kind, preview (see the Organise flow, §9), applying
 
 | Use | Status |
 |---|---|
-| `duplicates_find { scanId }` → `JobStarted`; `op://progress` (phase `hashing`), `op://completed` | 🧪 [M4] |
-| `duplicates_list { scanId }` → `DuplicateGroup[]` | 🧪 [M4] |
-| `duplicates_preview { scanId, fileIds, action }` → `Plan` | 🧪 [M4] |
-| `operation_apply` | ✅ (categorise plans; duplicates/rules plans arrive with M4/M5) |
+| `duplicates_find { scanId }` → `JobStarted`; `op://progress` (phase `hashing`), `op://completed` | ✅ |
+| `duplicates_list { scanId }` → `DuplicateGroup[]` (empty until `duplicates_find` has run for this scan) | ✅ |
+| `duplicates_preview { scanId, fileIds, action }` → `Plan` | ✅ |
+| `operation_apply`, `operation_undo` | ✅ |
 
-States: not checked yet, hashing (progress, cancel), no duplicates, groups (preselect all except `suggestedKeepId`; show `recoverableBytes`), preview, applying, done, **partial** (`E_FILE_IN_USE`, e.g. "2 skipped: file in use"). `duplicates_preview` rejects with `E_INVALID_INPUT` if the selection would remove every copy in a group: prevent that in the UI too. `action` is `trash` or `moveToReview`; default from `Settings.defaultDuplicateAction`.
+States: not checked yet, hashing (progress, cancel), no duplicates, groups (preselect all except `suggestedKeepId`; show `recoverableBytes`), preview, applying, done, **partial** (`E_FILE_IN_USE`, e.g. "2 skipped: file in use"). `duplicates_preview` rejects with `E_INVALID_INPUT` if the selection would remove every copy in a group: prevent that in the UI too (the error has `details.groupId`, so you can highlight the group). `action` is `trash` or `moveToReview`; default from `Settings.defaultDuplicateAction`. `duplicates_find` is not an operation in History: don't offer Undo for it. Run it when the user opens Duplicates for a scan that hasn't been checked (remember the `scanId` you checked; a new scan needs a new check). After an apply or undo, call `duplicates_list` again. On macOS, Undo restores trashed duplicates; elsewhere it explains that they're in the Recycle Bin. `ui-dev/live.js` has a working example.
 
 ### 8.5 Folder Rules
 
 | Use | Status |
 |---|---|
-| `rules_list` → `Rule[]` | 🧪 [M5] |
-| `rules_save` (`Rule` without `id` = create) → `Rule` | 🧪 [M5] |
-| `rules_delete { id }` | 🧪 [M5] |
-| `rules_preview { ruleId, scanId, conflictPolicy? }` → `Plan` (may have 0 actions) | 🧪 [M5] |
-| `operation_apply` | ✅ (categorise plans; duplicates/rules plans arrive with M4/M5) |
+| `rules_list` → `Rule[]` | ✅ |
+| `rules_save` (`Rule` without `id` = create) → `Rule` | ✅ |
+| `rules_delete { id }` | ✅ |
+| `rules_preview { ruleId, scanId, conflictPolicy? }` → `Plan` (may have 0 actions) | ✅ |
+| `operation_apply`, `operation_undo` | ✅ |
 
-Conditions (`RuleCondition`, all must match): `nameContains`, `nameStartsWith`, `extension`, `olderThan { days }`, `largerThan { bytes }`, `kind`. Actions (`RuleAction`): `move` / `copy` (`destFolderId` + `destination` segments) or `rename { pattern }`. States: no rules, list, editor with inline `E_INVALID_INPUT` (`details.field`), preview with 0 matches, preview with matches, applying.
+Conditions (`RuleCondition`, all must match): `nameContains`, `nameStartsWith`, `extension`, `olderThan { days }`, `largerThan { bytes }`, `kind`. Actions (`RuleAction`): `move` / `copy` (`destFolderId` + `destination` segments) or `rename { pattern }`. States: no rules, list, editor with inline `E_INVALID_INPUT` (`details.field`) or `E_PATH_NOT_ALLOWED` (destination not granted), preview with 0 matches, preview with matches, applying. The enable toggle is just `rules_save` with `enabled` flipped. Rename patterns use `{name}`, `{ext}`, `{date}`, `{n}` (see "Rules behaviour" in commands.md). The preview's actions say `move`, `copy` or `rename`: use that for the confirm button ("Copy 12 files").
 
 ### 8.6 History & Undo
 
@@ -575,7 +575,7 @@ From commands.md "Changes from the plan docx" (please confirm):
 3. **`transfer_pick_items` and `folders_grant`** open native pickers in the backend so the UI never sends paths. OK?
 4. **`scans_latest`** added for Overview. Enough for that screen?
 5. **Transfer progress uses `bytesDone`**, not the docx's `bytesSent`, because the receiver emits it too. OK?
-6. The contract is **0.4.0, draft, not yet approved by Developer 2**. Please review and sign off.
+6. The contract is **0.5.0, draft, not yet approved by Developer 2**. Please review and sign off.
 
 From docs/IMPLEMENTATION_PLAN.md §11:
 
@@ -589,7 +589,7 @@ Gaps noticed while writing this guide (raise with Developer 1):
 
 12. `Page<T>` has no total count. Filtered views ("312 images") need `categories_summary` or a count field.
 13. No command returns this computer's own IP/port, so the UI can't show "your address" for the manual-add fallback (and the port changes if 47800 is taken).
-14. `Settings.discoverable` is stored, but the sharing node doesn't read it yet. Should the toggle work in P0?
+14. (Settled in 0.5.0: `Settings.discoverable` works. Off = not advertised and new pairing requests refused; trusted computers can still send.)
 15. `Plan` has both `actions` and `actionCount`. Is `actions` always complete, or capped for huge plans?
 16. `OperationKind` includes `scan`. Do scans appear in `history_list`?
-17. (Settled in 0.4.0: `categories_summary`, `categorize_preview` and `operation_undo` shipped with M3.)
+17. (Settled in 0.4.0: `categories_summary`, `categorize_preview` and `operation_undo` shipped with M3. Settled in 0.5.0: duplicates and rules shipped; Undo restores trashed files on macOS.)

@@ -9,6 +9,7 @@ pub mod files;
 pub mod folders;
 mod migrations;
 pub mod ops;
+pub mod rules;
 pub mod scans;
 pub mod settings;
 pub mod transfers;
