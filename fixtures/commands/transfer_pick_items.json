@@ -1,0 +1,39 @@
+{
+  "command": "transfer_pick_items",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "mode": "files"
+      },
+      "response": {
+        "selectionId": "sel-77aa",
+        "items": [
+          {
+            "name": "Q3 Board Deck.pptx",
+            "isFolder": false,
+            "fileCount": 1,
+            "sizeBytes": 8400000
+          },
+          {
+            "name": "Design assets",
+            "isFolder": true,
+            "fileCount": 48,
+            "sizeBytes": 310000000
+          }
+        ],
+        "totalBytes": 318400000
+      }
+    },
+    {
+      "name": "picker_closed",
+      "request": {
+        "mode": "folder"
+      },
+      "response": {
+        "items": [],
+        "totalBytes": 0
+      }
+    }
+  ]
+}

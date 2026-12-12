@@ -1,0 +1,118 @@
+# Commands
+
+Status: ✅ implemented · 🧪 fixtures only (planned; milestone in brackets).
+Request and response types are in [`/bindings`](../../bindings), and examples for each command are in `fixtures/commands/<command>.json`.
+
+## App & settings
+
+| Command | `req` | Response | Errors | Status |
+|---|---|---|---|---|
+| `app_ping` | — | `PingResponse` | — | ✅ |
+| `platform_capabilities` | — | `Capabilities` | — | ✅ |
+| `settings_get` | — | `Settings` | `E_INTERNAL` | ✅ |
+| `settings_set` | `SettingsPatch` (only fields to change) | `Settings` (full, updated) | `E_INVALID_INPUT` | ✅ |
+| `operation_cancel` | `CancelRequest { operationId }` | `null` | — (idempotent) | ✅ |
+| `dev_simulate_job` | `SimulateJobRequest { steps, stepMs?, failAt? }` | `JobStarted` | `E_INVALID_INPUT`; `E_NOT_FOUND` in release builds | ✅ debug only |
+
+`dev_simulate_job` starts a fake job that emits `op://progress` and `op://completed` (with a `partial` status and `E_FILE_IN_USE` if `failAt` is set). Use it to build progress bars, cancel buttons and partial-failure banners before the real features exist.
+
+## Folders & scanning
+
+| Command | `req` | Response | Errors | Status |
+|---|---|---|---|---|
+| `folders_grant` | `GrantFolderRequest { title? }` (the whole `req` may be omitted): backend opens the native folder picker | `GrantFolderResponse { folder? }` (absent if the picker was closed). Granting an already-granted folder returns the existing grant | `E_INVALID_INPUT` (a whole drive / volume root), `E_PERMISSION_DENIED` | ✅ |
+| `folders_list` | — | `GrantedFolder[]` (oldest first; `available: false` if missing now) | — | ✅ |
+| `folders_revoke` | `IdRequest { id }` | `null` | `E_NOT_FOUND` | ✅ |
+| `files_scan` | `ScanRequest { folderId, includeHidden }` | `ScanStarted { scanId, operationId }`; then `scan://progress`, `scan://completed` (or `op://completed` with `cancelled` / `failed`) | Before the job starts: `E_NOT_FOUND` (folder revoked), `E_PATH_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_INVALID_INPUT` (that folder is already being scanned; `details.operationId`) | ✅ |
+| `files_cancel` | `CancelRequest { operationId }` | `null` | — (alias of `operation_cancel`) | ✅ |
+| `files_list` | `FileListRequest { scanId, kind?, query?, sort?, direction?, cursor?, limit? }` | `Page<FileItem>` | `E_NOT_FOUND` (unknown, replaced or unfinished scan), `E_INVALID_INPUT` (bad cursor) | ✅ |
+| `files_get_metadata` | `IdRequest { id }` | `FileDetail` | `E_NOT_FOUND` | ✅ |
+| `files_reveal` | `IdRequest { id }`: shows the file in Finder / File Explorer | `null` | `E_NOT_FOUND`, `E_PATH_NOT_FOUND` (moved since the scan), `E_PATH_NOT_ALLOWED` | ✅ |
+| `scans_latest` | — | `ScanSummary` or `null` | — | ✅ |
+
+### Scan behaviour
+
+- **What's listed:** regular files and symlinks under the folder. Symlinks are listed with `isSymlink: true` and never followed. Folders count toward `foldersScanned` but aren't listed.
+- **Hidden items:** names starting with `.`, and items with the OS hidden flag, are skipped unless `includeHidden` is set. Skipping a hidden folder skips everything inside it.
+- **Never entered:** macOS packages (`.app`, `.photoslibrary`, `.fcpbundle`, …), even with `includeHidden`. Reorganising their contents would break them.
+- **Cloud placeholders** (iCloud "dataless" files and `.name.icloud` stubs, OneDrive/Dropbox online-only files) are listed with `isPlaceholder: true` and are never opened. Stubs show the real file name and `sizeBytes: 0`.
+- **Unreadable entries** and names that aren't valid Unicode are skipped and counted in `ScanCompleted.skippedEntries`; the scan still succeeds.
+- **One result set per folder:** when a scan completes, the folder's previous scan results are deleted, so older `scanId`s and `fileId`s return `E_NOT_FOUND`. A cancelled or failed scan keeps nothing and leaves the previous results in place.
+- **Search** (`query`) is a case-insensitive substring match on the file name that ignores Unicode composition (a typed "é" matches macOS's decomposed "é"). `%` and `_` are literal.
+- **Sorting:** `name` (default), `kind`, `size`, `modified` (files without a time go last), `location`. Ties break by name.
+- **Paging:** `limit` defaults to 50, max 500. Pass `nextCursor` back as `cursor`; it's absent on the last page.
+
+## Organise: preview → apply → undo
+
+| Command | `req` | Response | Errors | Status |
+|---|---|---|---|---|
+| `categories_summary` | `ScanRef { scanId }` | `CategorySummary[]` | `E_NOT_FOUND` | ✅ |
+| `categorize_preview` | `CategorizePreviewRequest { scanId, destFolderId?, kinds?, conflictPolicy? }` | `Plan` | `E_NOT_FOUND`, `E_PATH_NOT_ALLOWED`, `E_DEST_UNAVAILABLE` | ✅ |
+| `duplicates_find` | `ScanRef { scanId }` | `JobStarted`; then `op://progress` (phase `hashing`), `op://completed` | `E_NOT_FOUND` | 🧪 [M4] |
+| `duplicates_list` | `ScanRef { scanId }` | `DuplicateGroup[]` | `E_NOT_FOUND` | 🧪 [M4] |
+| `duplicates_preview` | `DuplicatesPreviewRequest { scanId, fileIds, action }` | `Plan` | `E_INVALID_INPUT` (would remove every copy in a group) | 🧪 [M4] |
+| `rules_list` | — | `Rule[]` | — | 🧪 [M5] |
+| `rules_save` | `Rule` (no `id` = create) | `Rule` (with `id`) | `E_INVALID_INPUT` | 🧪 [M5] |
+| `rules_delete` | `IdRequest { id }` | `null` | `E_NOT_FOUND` | 🧪 [M5] |
+| `rules_preview` | `RulePreviewRequest { ruleId, scanId, conflictPolicy? }` | `Plan` (may have 0 actions) | `E_NOT_FOUND` | 🧪 [M5] |
+| `operation_apply` | `ApplyRequest { planId, confirmReplace }` | `JobStarted`; then `op://progress`, `op://completed` | `E_PLAN_STALE`, `E_INVALID_INPUT` (replace not confirmed), `E_NOT_FOUND` (plan expired or unknown), `E_PATH_NOT_ALLOWED` (folder removed), `E_DEST_UNAVAILABLE` | ✅ |
+| `history_list` | `HistoryListRequest { cursor?, limit? }` | `Page<OperationSummary>` (newest first; scans not listed); `req` may be omitted | — | ✅ |
+| `operation_detail` | `IdRequest { id }` | `OperationDetail` (per-file outcomes) | `E_NOT_FOUND` | ✅ |
+| `operation_undo` | `IdRequest { id }` | `JobStarted` (the undo is its own operation) | `E_UNDO_UNAVAILABLE`, `E_NOT_FOUND` | ✅ (moves; built early) |
+
+A plan expires 30 minutes after it's created. Applying checks that every file still has the size and modified time it had in the preview; if any differ, the result is `E_PLAN_STALE` (with `details.changedItems`) and nothing changes.
+
+### Organise behaviour (0.4.0)
+
+- **Categorise** moves each scanned file into `Documents/`, `Images/`, `Videos/`, `Audio/`, `Archives/`, `Code/` or `Other/` under `destFolderId` (default: the scanned folder). Files already in their category folder and symlinks are left out.
+- **A plan applies once.** Applying it again gives `E_INVALID_INPUT`. Unknown or expired plans give `E_NOT_FOUND`.
+- **Conflicts.** `keepBoth` (default) names the file `name (2).ext`, `(3)` and so on, and `resolvedName` in the preview is the name it will get. `skip` leaves the file. `replace` moves the existing file to the Trash, and `operation_apply` needs `confirmReplace: true`. Two files in the same plan with the same name always keep both.
+- **Never overwrites.** If a name gets taken between preview and apply, Keep both picks the next free name.
+- **Journal.** Every change is recorded before it happens. On startup, operations a crash interrupted are settled from the journal (status `partial` or `failed`, detail ends with "Interrupted").
+- **Scan results follow the moves.** `files_list` shows the new locations. Files moved to another granted folder leave this scan's list.
+- **Undo** puts moved files back in reverse order, only if every one still has the size and modified time it was left with and nothing sits at its original place. Otherwise `E_UNDO_UNAVAILABLE` (with `details.changedItems`), and `history_list` shows `undoable: false` with `undoUnavailableReason`. Empty category folders are removed. Files sent to the Trash by Replace are not restored; the undo's detail says so. Undo can't be undone. The original operation's status becomes `undone`.
+- **Cancel** with `operation_cancel` stops between files; finished moves stay and can be undone.
+
+## Devices & pairing
+
+| Command | `req` | Response | Errors | Status |
+|---|---|---|---|---|
+| `devices_discover_start` | — | `null`; then `device://found / updated / lost` | `E_DISCOVERY_BLOCKED` | ✅ |
+| `devices_discover_stop` | — | `null`. Discovery keeps advertising while the app is open so others can find this computer | — | ✅ |
+| `devices_list` | — | `Device[]` | — | ✅ |
+| `devices_add_manual` | `ManualDeviceRequest { host, port? }` | `Device` | `E_PEER_DISCONNECTED`, `E_PROTOCOL_MISMATCH` | ✅ |
+| `devices_forget` | `DeviceRef { deviceId }` | `null` | `E_NOT_FOUND` | ✅ |
+| `pair_request` | `DeviceRef { deviceId }` | `PairingStarted { pairingId, code, expiresAt }`; then `pair://result` | `E_PAIRING_FAILED` | ✅ |
+| `pair_respond` | `PairRespondRequest { pairingId, accept }`: used on both sides after comparing codes | `null` | `E_PAIRING_FAILED` (expired) | ✅ |
+| `pair_cancel` | `PairingRef { pairingId }` | `null` | — | ✅ |
+
+### Sharing behaviour
+
+- **Identity.** Each install creates a self-signed certificate once. `deviceId` is derived from it (BLAKE3, 16 bytes hex) and `fingerprint` is its first 16 hex digits in groups of four.
+- **Discovery.** mDNS service `_fileporter._tcp.local.`, TXT `id`, `name`, `os`, `v` (protocol version). Default port 47800, or any free port if taken. `devices_add_manual` defaults to port 47800.
+- **Pairing.** TLS 1.3 with both certificates; the 6-digit code comes from the session's exported keying material, so a man in the middle would make the codes differ. **Both** users call `pair_respond`; the device is trusted only when both accept. Expires after 2 minutes. `pair://result` arrives on both sides with each side's own `pairingId`.
+- **Transfers.** Accepted only from trusted devices, and the sender checks the receiver's certificate against the paired `deviceId` before sending anything. The receiver approves (`transfer://incoming`, expires after 10 minutes) and all conflicts are settled before data moves. Item IDs in `transfer://conflict` look like `item-<n>`. Files are written as `<name>.fporter-part` and renamed only after their BLAKE3 hash matches; mismatches end the transfer `failed` with `E_INTEGRITY_FAILED`.
+- **Replace** moves the existing file to the Trash / Recycle Bin first. If that fails, the incoming file is kept beside it (Keep both), so nothing is lost.
+- **Paths from the sender** are sanitised: `..`, absolute paths and empty components refuse the whole transfer; `\ : * ? " < > |` and control characters become `_`. Nothing is ever written outside the chosen folder.
+- **Retry** works while the app stays open (the selection is kept in memory) and starts from the beginning. Transfers running when the app quit are marked `failed` on the next start.
+
+## Transfers
+
+| Command | `req` | Response | Errors | Status |
+|---|---|---|---|---|
+| `transfer_pick_items` | `PickItemsRequest { mode: files \| folder }`: backend opens the native picker | `PickedItems { selectionId?, items, totalBytes }` | — | ✅ |
+| `transfer_send` | `SendRequest { deviceId, selectionId }` | `TransferStarted`; then `transfer://state`, `transfer://progress` | `E_NOT_PAIRED`, `E_PEER_DISCONNECTED` | ✅ |
+| `transfer_cancel` | `TransferRef { transferId }` | `null` | — (idempotent) | ✅ |
+| `transfer_retry` | `TransferRef { transferId }` | `TransferStarted` (new ID; starts again from the beginning) | `E_NOT_PAIRED` | ✅ |
+| `transfer_accept` | `AcceptTransferRequest { transferId, destFolderId? }` | `null` | `E_DISK_FULL`, `E_NOT_FOUND` | ✅ |
+| `transfer_decline` | `TransferRef { transferId }` | `null` | — | ✅ |
+| `transfer_resolve_conflict` | `ResolveConflictRequest { transferId, itemId, choice, applyToAll }` | `null` | `E_NOT_FOUND` | ✅ |
+| `transfers_list` | `TransfersListRequest { cursor?, limit? }` | `Page<TransferSummary>` | — | ✅ |
+
+## Changes from the plan docx (for review)
+
+- **Naming follows the prototype**, not the docx: `operation_apply` instead of `files_move` / `files_copy`, and `pair_*` / `transfer_*` instead of `sharing_*`. Events use `domain://name` (`scan://progress`) instead of `scan-progress`.
+- **No direct `files_move` / `files_copy`.** Every change goes through a plan, so the "preview before any destructive action" rule holds by construction.
+- **Added `transfer_pick_items` and `folders_grant`** so the UI never sends paths (security requirement in §9 of the docx).
+- **Added `scans_latest`** for the Overview screen.
+- **Transfer progress** uses `bytesDone` rather than the docx's `bytesSent`, because the receiver emits it too.

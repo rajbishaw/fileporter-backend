@@ -1,0 +1,25 @@
+{
+  "event": "pair://result",
+  "examples": [
+    {
+      "pairingId": "pair-90e1d2c3",
+      "deviceId": "dev-41e9b7d2",
+      "outcome": "approved"
+    },
+    {
+      "pairingId": "pair-90e1d2c3",
+      "deviceId": "dev-41e9b7d2",
+      "outcome": "rejected"
+    },
+    {
+      "pairingId": "pair-90e1d2c3",
+      "deviceId": "dev-41e9b7d2",
+      "outcome": "timedOut",
+      "error": {
+        "code": "E_PAIRING_FAILED",
+        "message": "The other computer didn't respond in time.",
+        "retryable": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,63 @@
+{
+  "command": "devices_list",
+  "cases": [
+    {
+      "name": "success",
+      "response": [
+        {
+          "deviceId": "dev-3f9a1c2b",
+          "name": "Pavan's MacBook Pro",
+          "os": "macos",
+          "osVersion": "macOS 15",
+          "state": "trusted",
+          "address": "192.168.1.24",
+          "lastSeenAt": "2026-12-12T09:41:00Z",
+          "fingerprint": "3F9A 1C2B 77E0 4D11"
+        },
+        {
+          "deviceId": "dev-8b20e4f1",
+          "name": "DESKTOP-OPS-02",
+          "os": "windows",
+          "osVersion": "Windows 11",
+          "state": "trusted",
+          "address": "192.168.1.31",
+          "lastSeenAt": "2026-12-12T09:41:00Z",
+          "fingerprint": "8B20 E4F1 0A9C 5E33"
+        },
+        {
+          "deviceId": "dev-c7d5a019",
+          "name": "Naman's ThinkPad",
+          "os": "windows",
+          "osVersion": "Windows 11",
+          "state": "new",
+          "address": "192.168.1.40",
+          "lastSeenAt": "2026-12-12T09:40:00Z",
+          "fingerprint": "C7D5 A019 B3E2 6F80"
+        },
+        {
+          "deviceId": "dev-41e9b7d2",
+          "name": "Studio iMac",
+          "os": "macos",
+          "osVersion": "macOS 14",
+          "state": "new",
+          "address": "192.168.1.52",
+          "lastSeenAt": "2026-12-12T09:41:00Z",
+          "fingerprint": "41E9 B7D2 9C04 1A6E"
+        },
+        {
+          "deviceId": "dev-a0b1c2d3",
+          "name": "Meeting-Room-PC",
+          "os": "windows",
+          "osVersion": "Windows 10",
+          "state": "unavailable",
+          "lastSeenAt": "2026-12-09T15:20:00Z",
+          "fingerprint": "A0B1 C2D3 E4F5 0617"
+        }
+      ]
+    },
+    {
+      "name": "none_found",
+      "response": []
+    }
+  ]
+}

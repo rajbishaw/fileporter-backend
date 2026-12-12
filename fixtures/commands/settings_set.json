@@ -1,0 +1,29 @@
+{
+  "command": "settings_set",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "pathDisplayMode": "full"
+      },
+      "response": {
+        "pathDisplayMode": "full",
+        "defaultConflictPolicy": "keepBoth",
+        "defaultDuplicateAction": "trash",
+        "deviceName": "Alex's MacBook Air",
+        "discoverable": true
+      }
+    },
+    {
+      "name": "invalid_device_name",
+      "request": {
+        "deviceName": ""
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Device name must be 1–63 characters.",
+        "retryable": false
+      }
+    }
+  ]
+}

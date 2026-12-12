@@ -1,0 +1,50 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fp-core",
+    "crates/fp-store",
+    "crates/fp-fs",
+    "crates/fp-organize",
+    "crates/fp-net",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+fp-core = { path = "crates/fp-core" }
+fp-store = { path = "crates/fp-store" }
+fp-fs = { path = "crates/fp-fs" }
+fp-organize = { path = "crates/fp-organize" }
+fp-net = { path = "crates/fp-net" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+ts-rs = { version = "12", features = ["serde-json-impl"] }
+uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+tempfile = "3"
+walkdir = "2"
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+unicode-normalization = "0.1"
+tauri-plugin-dialog = "2"
+
+# Sharing (fp-net). aws-lc-rs: includes post-quantum hybrid key exchange.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs"] }
+mdns-sd = "0.22"
+blake3 = "1"
+postcard = { version = "1", features = ["use-std"] }
+trash = "5"

@@ -1,0 +1,96 @@
+{
+  "command": "history_list",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "limit": 5
+      },
+      "response": {
+        "items": [
+          {
+            "operationId": "op-7f21",
+            "kind": "rule",
+            "title": "Screenshots to Pictures",
+            "status": "completed",
+            "itemCount": 6,
+            "succeeded": 6,
+            "failed": 0,
+            "skipped": 0,
+            "startedAt": "2026-12-12T11:42:00Z",
+            "finishedAt": "2026-12-12T11:42:30Z",
+            "undoable": true,
+            "detail": "6 files moved from Desktop to Pictures › Screenshots."
+          },
+          {
+            "operationId": "op-7e90",
+            "kind": "duplicates",
+            "title": "Removed duplicate photos",
+            "status": "partial",
+            "itemCount": 14,
+            "succeeded": 12,
+            "failed": 0,
+            "skipped": 2,
+            "startedAt": "2026-12-11T17:05:00Z",
+            "finishedAt": "2026-12-11T17:05:30Z",
+            "undoable": true,
+            "detail": "12 moved to Trash. 2 skipped: file in use by another app."
+          },
+          {
+            "operationId": "op-7d11",
+            "kind": "categorize",
+            "title": "Organized Downloads by type",
+            "status": "completed",
+            "itemCount": 212,
+            "succeeded": 212,
+            "failed": 0,
+            "skipped": 0,
+            "startedAt": "2026-12-08T09:30:00Z",
+            "finishedAt": "2026-12-08T09:30:30Z",
+            "undoable": false,
+            "undoUnavailableReason": "34 files have since been changed by other apps. Undo is only offered when every file is still where FilePorter left it.",
+            "detail": "212 files moved into category folders."
+          },
+          {
+            "operationId": "op-7c02",
+            "kind": "rule",
+            "title": "Batch rename “IMG_” → “Trip_”",
+            "status": "undone",
+            "itemCount": 40,
+            "succeeded": 40,
+            "failed": 0,
+            "skipped": 0,
+            "startedAt": "2026-12-06T14:11:00Z",
+            "finishedAt": "2026-12-06T14:11:30Z",
+            "undoable": false,
+            "undoUnavailableReason": "This operation was already undone.",
+            "detail": "Undone on 6 Dec, 14:15. All 40 names restored."
+          },
+          {
+            "operationId": "op-7b55",
+            "kind": "categorize",
+            "title": "Copy Projects to external drive",
+            "status": "failed",
+            "itemCount": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "skipped": 0,
+            "startedAt": "2026-12-05T10:00:00Z",
+            "finishedAt": "2026-12-05T10:00:30Z",
+            "undoable": false,
+            "undoUnavailableReason": "Nothing was changed, so there is nothing to undo.",
+            "detail": "Failed: destination drive was disconnected. Nothing was changed."
+          }
+        ],
+        "nextCursor": "c-5"
+      }
+    },
+    {
+      "name": "empty",
+      "request": {},
+      "response": {
+        "items": []
+      }
+    }
+  ]
+}

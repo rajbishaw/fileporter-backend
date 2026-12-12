@@ -1,0 +1,19 @@
+{
+  "event": "op://progress",
+  "examples": [
+    {
+      "operationId": "op-7f21a9c0",
+      "phase": "moving",
+      "completed": 87,
+      "total": 212,
+      "bytesDone": 1200000000,
+      "bytesTotal": 3400000000
+    },
+    {
+      "operationId": "op-7f21a9c0",
+      "phase": "hashing",
+      "completed": 40,
+      "total": 118
+    }
+  ]
+}

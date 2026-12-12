@@ -1,0 +1,9 @@
+{
+  "command": "devices_discover_stop",
+  "cases": [
+    {
+      "name": "success",
+      "response": null
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "command": "dev_simulate_job",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "steps": 40,
+        "stepMs": 75
+      },
+      "response": {
+        "operationId": "op-7f21a9c0"
+      }
+    },
+    {
+      "name": "partial_failure",
+      "request": {
+        "steps": 14,
+        "stepMs": 50,
+        "failAt": 7
+      },
+      "response": {
+        "operationId": "op-7f21a9c0"
+      }
+    },
+    {
+      "name": "invalid_steps",
+      "request": {
+        "steps": 0,
+        "stepMs": 50
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "steps must be 1–1000 and stepMs at most 5000.",
+        "retryable": false
+      }
+    }
+  ]
+}

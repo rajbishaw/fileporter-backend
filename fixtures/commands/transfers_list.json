@@ -1,0 +1,79 @@
+{
+  "command": "transfers_list",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "limit": 20
+      },
+      "response": {
+        "items": [
+          {
+            "transferId": "tx-1a2",
+            "direction": "sent",
+            "deviceId": "dev-3f9a1c2b",
+            "deviceName": "Pavan's MacBook Pro",
+            "title": "Q3 Board Deck.pptx",
+            "fileCount": 1,
+            "totalBytes": 8400000,
+            "state": "completed",
+            "verified": true,
+            "startedAt": "2026-12-12T10:12:00Z",
+            "finishedAt": "2026-12-12T10:12:45Z"
+          },
+          {
+            "transferId": "tx-19f",
+            "direction": "received",
+            "deviceId": "dev-8b20e4f1",
+            "deviceName": "DESKTOP-OPS-02",
+            "title": "Design assets (folder, 48 files)",
+            "fileCount": 48,
+            "totalBytes": 310000000,
+            "state": "completed",
+            "verified": true,
+            "startedAt": "2026-12-11T16:40:00Z",
+            "finishedAt": "2026-12-11T16:40:45Z"
+          },
+          {
+            "transferId": "tx-18c",
+            "direction": "sent",
+            "deviceId": "dev-8b20e4f1",
+            "deviceName": "DESKTOP-OPS-02",
+            "title": "team-offsite.mp4",
+            "fileCount": 1,
+            "totalBytes": 412000000,
+            "state": "cancelled",
+            "verified": false,
+            "startedAt": "2026-12-11T12:03:00Z",
+            "finishedAt": "2026-12-11T12:03:45Z"
+          },
+          {
+            "transferId": "tx-17b",
+            "direction": "received",
+            "deviceId": "dev-3f9a1c2b",
+            "deviceName": "Pavan's MacBook Pro",
+            "title": "logs.zip",
+            "fileCount": 1,
+            "totalBytes": 22000000,
+            "state": "failed",
+            "verified": false,
+            "startedAt": "2026-12-09T18:22:00Z",
+            "finishedAt": "2026-12-09T18:22:45Z",
+            "error": {
+              "code": "E_INTEGRITY_FAILED",
+              "message": "The file didn't match after arrival and was removed.",
+              "retryable": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty",
+      "request": {},
+      "response": {
+        "items": []
+      }
+    }
+  ]
+}

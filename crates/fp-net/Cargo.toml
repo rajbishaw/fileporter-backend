@@ -1,0 +1,30 @@
+[package]
+name = "fp-net"
+description = "FilePorter Sharing: device identity, discovery, pairing, wire protocol, transfer engine."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+fp-fs.workspace = true
+fp-core.workspace = true
+fp-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+walkdir.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+mdns-sd.workspace = true
+blake3.workspace = true
+postcard.workspace = true
+trash.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

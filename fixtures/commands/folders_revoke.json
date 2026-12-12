@@ -1,0 +1,23 @@
+{
+  "command": "folders_revoke",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "id": "fld-ext"
+      },
+      "response": null
+    },
+    {
+      "name": "not_found",
+      "request": {
+        "id": "fld-gone"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That folder is no longer in FilePorter.",
+        "retryable": false
+      }
+    }
+  ]
+}

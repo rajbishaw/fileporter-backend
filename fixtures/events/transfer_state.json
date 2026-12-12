@@ -1,0 +1,39 @@
+{
+  "event": "transfer://state",
+  "examples": [
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "awaitingApproval"
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "transferring"
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "verifying"
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "completed"
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "declined",
+      "error": {
+        "code": "E_TRANSFER_DECLINED",
+        "message": "The other computer declined the transfer.",
+        "retryable": false
+      }
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "failed",
+      "error": {
+        "code": "E_PEER_DISCONNECTED",
+        "message": "The connection to DESKTOP-OPS-02 was lost. The partial file was removed on their side.",
+        "retryable": true
+      }
+    }
+  ]
+}

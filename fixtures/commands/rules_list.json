@@ -1,0 +1,82 @@
+{
+  "command": "rules_list",
+  "cases": [
+    {
+      "name": "success",
+      "response": [
+        {
+          "id": "rule-2",
+          "name": "Screenshots to Pictures",
+          "enabled": true,
+          "conditions": [
+            {
+              "type": "nameStartsWith",
+              "values": [
+                "Screenshot"
+              ]
+            }
+          ],
+          "action": {
+            "type": "move",
+            "destFolderId": "fld-pictures",
+            "destination": [
+              "Screenshots"
+            ]
+          }
+        },
+        {
+          "id": "rule-3",
+          "name": "Archive old installers",
+          "enabled": false,
+          "conditions": [
+            {
+              "type": "extension",
+              "values": [
+                "dmg",
+                "pkg",
+                "exe",
+                "msi"
+              ]
+            },
+            {
+              "type": "olderThan",
+              "days": 30
+            }
+          ],
+          "action": {
+            "type": "move",
+            "destFolderId": "fld-downloads",
+            "destination": [
+              "Old installers"
+            ]
+          }
+        },
+        {
+          "id": "rule-4",
+          "name": "Date-stamp large videos",
+          "enabled": true,
+          "conditions": [
+            {
+              "type": "kind",
+              "values": [
+                "video"
+              ]
+            },
+            {
+              "type": "largerThan",
+              "bytes": 100000000
+            }
+          ],
+          "action": {
+            "type": "rename",
+            "pattern": "{date} {name}.{ext}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "no_rules",
+      "response": []
+    }
+  ]
+}

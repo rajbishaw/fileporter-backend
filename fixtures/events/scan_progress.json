@@ -1,0 +1,11 @@
+{
+  "event": "scan://progress",
+  "examples": [
+    {
+      "operationId": "op-7f21a9c0",
+      "scanId": "scan-5b10e2d4",
+      "filesScanned": 512,
+      "foldersScanned": 14
+    }
+  ]
+}

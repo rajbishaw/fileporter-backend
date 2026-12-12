@@ -1,0 +1,23 @@
+{
+  "command": "settings_get",
+  "cases": [
+    {
+      "name": "success",
+      "response": {
+        "pathDisplayMode": "friendly",
+        "defaultConflictPolicy": "keepBoth",
+        "defaultDuplicateAction": "trash",
+        "deviceName": "Alex's MacBook Air",
+        "discoverable": true
+      }
+    },
+    {
+      "name": "database_error",
+      "error": {
+        "code": "E_INTERNAL",
+        "message": "FilePorter couldn't read or update its local database.",
+        "retryable": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>FilePorter – backend harness</title>
+  <link rel="stylesheet" href="harness.css">
+</head>
+<body>
+  <header>
+    <h1>FilePorter backend harness</h1>
+    <p><a href="index.html">← Back to the prototype</a></p>
+    <p>Developer tool for calling commands and watching events. The product UI is built separately (Developer 2) and replaces this folder as <code>frontendDist</code>.</p>
+  </header>
+  <section class="row">
+    <button data-cmd="app_ping">app_ping</button>
+    <button data-cmd="platform_capabilities">platform_capabilities</button>
+    <button data-cmd="settings_get">settings_get</button>
+    <button id="toggle-path">settings_set (cycle pathDisplayMode)</button>
+  </section>
+  <section class="row">
+    <label>steps <input id="steps" type="number" value="40" min="1" max="1000"></label>
+    <label>stepMs <input id="stepMs" type="number" value="75" min="0" max="5000"></label>
+    <label>failAt <input id="failAt" type="number" placeholder="none" min="1"></label>
+    <button id="sim">dev_simulate_job</button>
+    <button id="cancel" disabled>operation_cancel</button>
+    <progress id="bar" max="1" value="0"></progress>
+  </section>
+  <h2>Scan (Milestone 2)</h2>
+  <section class="row">
+    <button id="grant">folders_grant…</button>
+    <select id="folder"><option value="">— no folders —</option></select>
+    <label><input id="hidden" type="checkbox" style="width:auto"> include hidden</label>
+    <button id="scan">files_scan</button>
+    <button id="scanCancel" disabled>files_cancel</button>
+    <span id="scanStatus" class="muted"></span>
+  </section>
+  <section class="row">
+    <input id="q" placeholder="search name" style="width:180px">
+    <select id="kind"><option value="">all kinds</option><option>document</option><option>image</option><option>video</option><option>audio</option><option>archive</option><option>code</option><option>other</option></select>
+    <select id="sort"><option>name</option><option>kind</option><option>size</option><option>modified</option><option>location</option></select>
+    <select id="dir"><option>asc</option><option>desc</option></select>
+    <button id="list">files_list</button>
+    <button id="more" disabled>next page</button>
+    <span id="count" class="muted"></span>
+  </section>
+  <table id="files"><thead><tr><th>Name</th><th>Kind</th><th>Size</th><th>Modified</th><th>Location</th><th></th></tr></thead><tbody></tbody></table>
+  <div class="cols">
+    <div><h2>Last response</h2><pre id="out">—</pre></div>
+    <div><h2>Events</h2><pre id="events"></pre></div>
+  </div>
+  <script src="harness.js"></script>
+</body>
+</html>

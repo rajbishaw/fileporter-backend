@@ -1,0 +1,35 @@
+{
+  "command": "folders_list",
+  "cases": [
+    {
+      "name": "success",
+      "response": [
+        {
+          "id": "fld-downloads",
+          "displayName": "Downloads",
+          "path": "/Users/alex/Downloads",
+          "grantedAt": "2026-12-12T09:30:00Z",
+          "available": true
+        },
+        {
+          "id": "fld-pictures",
+          "displayName": "Pictures",
+          "path": "/Users/alex/Pictures",
+          "grantedAt": "2026-12-12T09:31:00Z",
+          "available": true
+        },
+        {
+          "id": "fld-ext",
+          "displayName": "Backup (external drive)",
+          "path": "/Volumes/Backup/Projects",
+          "grantedAt": "2026-12-05T10:00:00Z",
+          "available": false
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "response": []
+    }
+  ]
+}
