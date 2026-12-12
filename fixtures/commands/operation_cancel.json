@@ -1,0 +1,12 @@
+{
+  "command": "operation_cancel",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "operationId": "op-7f21a9c0"
+      },
+      "response": null
+    }
+  ]
+}

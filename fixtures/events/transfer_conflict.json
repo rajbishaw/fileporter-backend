@@ -1,0 +1,13 @@
+{
+  "event": "transfer://conflict",
+  "examples": [
+    {
+      "transferId": "tx-1a2b3c4d",
+      "itemId": "item-03",
+      "name": "Design assets/logo.svg",
+      "incomingSizeBytes": 24000,
+      "existingSizeBytes": 23100,
+      "existingModifiedAt": "2026-11-30T12:00:00Z"
+    }
+  ]
+}

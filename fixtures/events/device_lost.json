@@ -1,0 +1,8 @@
+{
+  "event": "device://lost",
+  "examples": [
+    {
+      "deviceId": "dev-a0b1c2d3"
+    }
+  ]
+}

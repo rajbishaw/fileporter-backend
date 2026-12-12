@@ -1,0 +1,33 @@
+{
+  "command": "devices_add_manual",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "host": "192.168.1.40"
+      },
+      "response": {
+        "deviceId": "dev-c7d5a019",
+        "name": "Naman's ThinkPad",
+        "os": "windows",
+        "osVersion": "Windows 11",
+        "state": "new",
+        "address": "192.168.1.40",
+        "lastSeenAt": "2026-12-12T09:40:00Z",
+        "fingerprint": "C7D5 A019 B3E2 6F80"
+      }
+    },
+    {
+      "name": "unreachable",
+      "request": {
+        "host": "192.168.1.99",
+        "port": 47821
+      },
+      "error": {
+        "code": "E_PEER_DISCONNECTED",
+        "message": "Couldn't reach that computer. Check that FilePorter is open on it.",
+        "retryable": true
+      }
+    }
+  ]
+}

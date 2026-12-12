@@ -1,0 +1,27 @@
+{
+  "command": "transfer_send",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "deviceId": "dev-8b20e4f1",
+        "selectionId": "sel-77aa"
+      },
+      "response": {
+        "transferId": "tx-1a2b3c4d"
+      }
+    },
+    {
+      "name": "not_paired",
+      "request": {
+        "deviceId": "dev-c7d5a019",
+        "selectionId": "sel-77aa"
+      },
+      "error": {
+        "code": "E_NOT_PAIRED",
+        "message": "Pair with this computer before sending files.",
+        "retryable": false
+      }
+    }
+  ]
+}

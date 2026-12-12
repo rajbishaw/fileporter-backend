@@ -1,0 +1,16 @@
+{
+  "command": "app_ping",
+  "cases": [
+    {
+      "name": "success",
+      "response": {
+        "appVersion": "0.1.0",
+        "contractVersion": "0.1.0",
+        "protocolVersion": 1,
+        "os": "macos",
+        "osVersion": "Mac OS 15.2.0",
+        "dbReady": true
+      }
+    }
+  ]
+}

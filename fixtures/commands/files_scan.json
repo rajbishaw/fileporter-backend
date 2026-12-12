@@ -1,0 +1,43 @@
+{
+  "command": "files_scan",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "folderId": "fld-downloads",
+        "includeHidden": false
+      },
+      "response": {
+        "scanId": "scan-5b10e2d4",
+        "operationId": "op-7f21a9c0"
+      }
+    },
+    {
+      "name": "permission_denied",
+      "request": {
+        "folderId": "fld-downloads",
+        "includeHidden": false
+      },
+      "error": {
+        "code": "E_PERMISSION_DENIED",
+        "message": "FilePorter doesn't have permission to access this location.",
+        "retryable": true,
+        "details": {
+          "folderId": "fld-downloads"
+        }
+      }
+    },
+    {
+      "name": "folder_missing",
+      "request": {
+        "folderId": "fld-ext",
+        "includeHidden": false
+      },
+      "error": {
+        "code": "E_PATH_NOT_FOUND",
+        "message": "The file or folder no longer exists.",
+        "retryable": false
+      }
+    }
+  ]
+}

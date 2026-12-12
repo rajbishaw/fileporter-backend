@@ -1,0 +1,33 @@
+{
+  "command": "pair_respond",
+  "cases": [
+    {
+      "name": "accept",
+      "request": {
+        "pairingId": "pair-90e1d2c3",
+        "accept": true
+      },
+      "response": null
+    },
+    {
+      "name": "reject",
+      "request": {
+        "pairingId": "pair-90e1d2c3",
+        "accept": false
+      },
+      "response": null
+    },
+    {
+      "name": "expired",
+      "request": {
+        "pairingId": "pair-90e1d2c3",
+        "accept": true
+      },
+      "error": {
+        "code": "E_PAIRING_FAILED",
+        "message": "This pairing request expired. Start pairing again.",
+        "retryable": true
+      }
+    }
+  ]
+}

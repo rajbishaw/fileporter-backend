@@ -1,0 +1,57 @@
+{
+  "command": "operation_detail",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "id": "op-7e90"
+      },
+      "response": {
+        "summary": {
+          "operationId": "op-7e90",
+          "kind": "duplicates",
+          "title": "Removed duplicate photos",
+          "status": "partial",
+          "itemCount": 14,
+          "succeeded": 12,
+          "failed": 0,
+          "skipped": 2,
+          "startedAt": "2026-12-11T17:05:00Z",
+          "finishedAt": "2026-12-11T17:05:30Z",
+          "undoable": true,
+          "detail": "12 moved to Trash. 2 skipped: file in use by another app."
+        },
+        "items": [
+          {
+            "action": "trash",
+            "name": "IMG_4021 (1).HEIC",
+            "from": "/Users/alex/Pictures/IMG_4021 (1).HEIC",
+            "outcome": "done"
+          },
+          {
+            "action": "trash",
+            "name": "IMG_4188 (1).HEIC",
+            "from": "/Users/alex/Pictures/IMG_4188 (1).HEIC",
+            "outcome": "skipped",
+            "error": {
+              "code": "E_FILE_IN_USE",
+              "message": "Another app is using this file.",
+              "retryable": true
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "not_found",
+      "request": {
+        "id": "op-0000"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That operation isn't in the history.",
+        "retryable": false
+      }
+    }
+  ]
+}

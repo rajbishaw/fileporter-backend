@@ -1,0 +1,17 @@
+{
+  "command": "devices_discover_start",
+  "cases": [
+    {
+      "name": "success",
+      "response": null
+    },
+    {
+      "name": "firewall_blocked",
+      "error": {
+        "code": "E_DISCOVERY_BLOCKED",
+        "message": "Your firewall is blocking FilePorter, so other computers can't see this one.",
+        "retryable": true
+      }
+    }
+  ]
+}

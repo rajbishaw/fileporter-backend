@@ -1,0 +1,28 @@
+{
+  "command": "pair_request",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "deviceId": "dev-41e9b7d2"
+      },
+      "response": {
+        "pairingId": "pair-90e1d2c3",
+        "deviceId": "dev-41e9b7d2",
+        "code": "482913",
+        "expiresAt": "2026-12-12T09:42:00Z"
+      }
+    },
+    {
+      "name": "unreachable",
+      "request": {
+        "deviceId": "dev-a0b1c2d3"
+      },
+      "error": {
+        "code": "E_PAIRING_FAILED",
+        "message": "Couldn't start pairing with that computer.",
+        "retryable": true
+      }
+    }
+  ]
+}

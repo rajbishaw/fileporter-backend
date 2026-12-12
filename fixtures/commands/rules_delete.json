@@ -1,0 +1,12 @@
+{
+  "command": "rules_delete",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "id": "rule-3"
+      },
+      "response": null
+    }
+  ]
+}

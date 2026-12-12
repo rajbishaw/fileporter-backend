@@ -1,0 +1,42 @@
+{
+  "command": "operation_apply",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "planId": "plan-c41f0a77",
+        "confirmReplace": false
+      },
+      "response": {
+        "operationId": "op-7f21a9c0"
+      }
+    },
+    {
+      "name": "plan_stale",
+      "request": {
+        "planId": "plan-c41f0a77",
+        "confirmReplace": false
+      },
+      "error": {
+        "code": "E_PLAN_STALE",
+        "message": "Some files changed after the preview. Preview again before applying.",
+        "retryable": false,
+        "details": {
+          "changedItems": 3
+        }
+      }
+    },
+    {
+      "name": "replace_not_confirmed",
+      "request": {
+        "planId": "plan-c41f0a77",
+        "confirmReplace": false
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "This plan replaces existing files and needs confirmation.",
+        "retryable": false
+      }
+    }
+  ]
+}

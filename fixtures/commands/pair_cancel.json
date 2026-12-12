@@ -1,0 +1,12 @@
+{
+  "command": "pair_cancel",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "pairingId": "pair-90e1d2c3"
+      },
+      "response": null
+    }
+  ]
+}

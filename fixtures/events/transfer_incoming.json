@@ -1,0 +1,35 @@
+{
+  "event": "transfer://incoming",
+  "examples": [
+    {
+      "transferId": "tx-1a2b3c4d",
+      "device": {
+        "deviceId": "dev-8b20e4f1",
+        "name": "DESKTOP-OPS-02",
+        "os": "windows",
+        "osVersion": "Windows 11",
+        "state": "trusted",
+        "address": "192.168.1.31",
+        "lastSeenAt": "2026-12-12T09:41:00Z",
+        "fingerprint": "8B20 E4F1 0A9C 5E33"
+      },
+      "items": [
+        {
+          "name": "Q3 Board Deck.pptx",
+          "isFolder": false,
+          "fileCount": 1,
+          "sizeBytes": 8400000
+        },
+        {
+          "name": "Design assets",
+          "isFolder": true,
+          "fileCount": 48,
+          "sizeBytes": 310000000
+        }
+      ],
+      "fileCount": 49,
+      "totalBytes": 318400000,
+      "defaultDest": "/Users/alex/Downloads"
+    }
+  ]
+}

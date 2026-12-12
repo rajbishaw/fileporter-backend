@@ -1,0 +1,70 @@
+{
+  "command": "rules_save",
+  "cases": [
+    {
+      "name": "create",
+      "request": {
+        "name": "Screenshots to Pictures",
+        "enabled": true,
+        "conditions": [
+          {
+            "type": "nameStartsWith",
+            "values": [
+              "Screenshot"
+            ]
+          }
+        ],
+        "action": {
+          "type": "move",
+          "destFolderId": "fld-pictures",
+          "destination": [
+            "Screenshots"
+          ]
+        }
+      },
+      "response": {
+        "id": "rule-2",
+        "name": "Screenshots to Pictures",
+        "enabled": true,
+        "conditions": [
+          {
+            "type": "nameStartsWith",
+            "values": [
+              "Screenshot"
+            ]
+          }
+        ],
+        "action": {
+          "type": "move",
+          "destFolderId": "fld-pictures",
+          "destination": [
+            "Screenshots"
+          ]
+        }
+      }
+    },
+    {
+      "name": "invalid_rule",
+      "request": {
+        "name": "Screenshots to Pictures",
+        "enabled": true,
+        "conditions": [],
+        "action": {
+          "type": "move",
+          "destFolderId": "fld-pictures",
+          "destination": [
+            "Screenshots"
+          ]
+        }
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "A rule needs at least one condition.",
+        "retryable": false,
+        "details": {
+          "field": "conditions"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "command": "files_reveal",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "id": "file-01"
+      },
+      "response": null
+    },
+    {
+      "name": "moved_since_scan",
+      "request": {
+        "id": "file-05"
+      },
+      "error": {
+        "code": "E_PATH_NOT_FOUND",
+        "message": "The file or folder no longer exists.",
+        "retryable": false
+      }
+    }
+  ]
+}

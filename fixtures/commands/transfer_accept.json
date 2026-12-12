@@ -1,0 +1,34 @@
+{
+  "command": "transfer_accept",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "transferId": "tx-1a2b3c4d",
+        "destFolderId": "fld-downloads"
+      },
+      "response": null
+    },
+    {
+      "name": "default_location",
+      "request": {
+        "transferId": "tx-1a2b3c4d"
+      },
+      "response": null
+    },
+    {
+      "name": "disk_full",
+      "request": {
+        "transferId": "tx-1a2b3c4d"
+      },
+      "error": {
+        "code": "E_DISK_FULL",
+        "message": "There isn't enough free space.",
+        "retryable": true,
+        "details": {
+          "neededBytes": 318400000
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "command": "devices_forget",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "deviceId": "dev-3f9a1c2b"
+      },
+      "response": null
+    }
+  ]
+}

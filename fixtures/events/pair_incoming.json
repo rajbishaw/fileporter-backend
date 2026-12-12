@@ -1,0 +1,20 @@
+{
+  "event": "pair://incoming",
+  "examples": [
+    {
+      "pairingId": "pair-90e1d2c3",
+      "device": {
+        "deviceId": "dev-41e9b7d2",
+        "name": "Studio iMac",
+        "os": "macos",
+        "osVersion": "macOS 14",
+        "state": "new",
+        "address": "192.168.1.52",
+        "lastSeenAt": "2026-12-12T09:41:00Z",
+        "fingerprint": "41E9 B7D2 9C04 1A6E"
+      },
+      "code": "482913",
+      "expiresAt": "2026-12-12T09:42:00Z"
+    }
+  ]
+}

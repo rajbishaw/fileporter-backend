@@ -1,0 +1,39 @@
+{
+  "command": "files_get_metadata",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "id": "file-02"
+      },
+      "response": {
+        "file": {
+          "id": "file-02",
+          "name": "IMG_4021.HEIC",
+          "path": "/Users/alex/Downloads/IMG_4021.HEIC",
+          "location": [],
+          "extension": "heic",
+          "sizeBytes": 3100000,
+          "modifiedAt": "2026-11-28T17:40:00Z",
+          "fileKind": "image",
+          "isPlaceholder": false,
+          "isSymlink": false
+        },
+        "isHidden": false,
+        "isReadOnly": false,
+        "contentHash": "9f2c4e1ab07d3c58e6b2d40f8a1c9e7b5d3f2a1c0e9b8d7f6a5c4b3a2e1d0f9c"
+      }
+    },
+    {
+      "name": "not_found",
+      "request": {
+        "id": "file-99"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That file is no longer in the scan results.",
+        "retryable": false
+      }
+    }
+  ]
+}

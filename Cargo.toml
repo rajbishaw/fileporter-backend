@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/fp-core",
+    "crates/fp-store",
+    "crates/fp-fs",
+    "crates/fp-organize",
+    "crates/fp-net",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+fp-core = { path = "crates/fp-core" }
+fp-store = { path = "crates/fp-store" }
+# fp-fs = { path = "crates/fp-fs" }  (uncomment when a crate depends on it)
+# fp-organize = { path = "crates/fp-organize" }  (uncomment when a crate depends on it)
+# fp-net = { path = "crates/fp-net" }  (uncomment when a crate depends on it)
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+ts-rs = { version = "12", features = ["serde-json-impl"] }
+uuid = { version = "1", features = ["v4"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+tempfile = "3"

@@ -1,0 +1,15 @@
+{
+  "event": "transfer://progress",
+  "examples": [
+    {
+      "transferId": "tx-1a2b3c4d",
+      "deviceId": "dev-8b20e4f1",
+      "bytesDone": 197400000,
+      "totalBytes": 318400000,
+      "filesDone": 30,
+      "fileCount": 49,
+      "bytesPerSecond": 48200000,
+      "currentItem": "Design assets/hero@2x.png"
+    }
+  ]
+}

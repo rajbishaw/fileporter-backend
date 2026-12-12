@@ -1,0 +1,48 @@
+{
+  "command": "categories_summary",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "scanId": "scan-5b10e2d4"
+      },
+      "response": [
+        {
+          "kind": "document",
+          "fileCount": 412,
+          "totalBytes": 2100000000
+        },
+        {
+          "kind": "image",
+          "fileCount": 538,
+          "totalBytes": 4300000000
+        },
+        {
+          "kind": "video",
+          "fileCount": 41,
+          "totalBytes": 9800000000
+        },
+        {
+          "kind": "audio",
+          "fileCount": 22,
+          "totalBytes": 310000000
+        },
+        {
+          "kind": "archive",
+          "fileCount": 63,
+          "totalBytes": 1500000000
+        },
+        {
+          "kind": "code",
+          "fileCount": 120,
+          "totalBytes": 12000000
+        },
+        {
+          "kind": "other",
+          "fileCount": 88,
+          "totalBytes": 378000000
+        }
+      ]
+    }
+  ]
+}

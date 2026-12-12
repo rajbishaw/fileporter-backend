@@ -1,0 +1,25 @@
+{
+  "command": "transfer_resolve_conflict",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "transferId": "tx-1a2b3c4d",
+        "itemId": "item-03",
+        "choice": "keepBoth",
+        "applyToAll": true
+      },
+      "response": null
+    },
+    {
+      "name": "replace_one",
+      "request": {
+        "transferId": "tx-1a2b3c4d",
+        "itemId": "item-03",
+        "choice": "replace",
+        "applyToAll": false
+      },
+      "response": null
+    }
+  ]
+}

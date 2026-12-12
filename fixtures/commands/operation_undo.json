@@ -1,0 +1,28 @@
+{
+  "command": "operation_undo",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "id": "op-7f21"
+      },
+      "response": {
+        "operationId": "op-8a01"
+      }
+    },
+    {
+      "name": "undo_unavailable",
+      "request": {
+        "id": "op-7d11"
+      },
+      "error": {
+        "code": "E_UNDO_UNAVAILABLE",
+        "message": "34 files have since been changed by other apps, so this can't be undone safely.",
+        "retryable": false,
+        "details": {
+          "changedItems": 34
+        }
+      }
+    }
+  ]
+}

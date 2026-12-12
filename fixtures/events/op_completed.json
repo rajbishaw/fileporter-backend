@@ -1,0 +1,47 @@
+{
+  "event": "op://completed",
+  "examples": [
+    {
+      "operationId": "op-7f21a9c0",
+      "status": "completed",
+      "succeeded": 212,
+      "failed": 0,
+      "skipped": 0,
+      "detail": "212 files changed."
+    },
+    {
+      "operationId": "op-7e90",
+      "status": "partial",
+      "succeeded": 12,
+      "failed": 0,
+      "skipped": 2,
+      "detail": "12 moved to Trash. 2 skipped: file in use by another app.",
+      "error": {
+        "code": "E_FILE_IN_USE",
+        "message": "Another app is using this file.",
+        "retryable": true
+      }
+    },
+    {
+      "operationId": "op-7f21a9c0",
+      "status": "cancelled",
+      "succeeded": 40,
+      "failed": 0,
+      "skipped": 0,
+      "detail": "Cancelled after 40 of 212. Files already moved can be undone."
+    },
+    {
+      "operationId": "op-7f21a9c0",
+      "status": "failed",
+      "succeeded": 0,
+      "failed": 0,
+      "skipped": 0,
+      "detail": "Destination drive was disconnected. Nothing was changed.",
+      "error": {
+        "code": "E_DEST_UNAVAILABLE",
+        "message": "The destination drive is not connected.",
+        "retryable": true
+      }
+    }
+  ]
+}

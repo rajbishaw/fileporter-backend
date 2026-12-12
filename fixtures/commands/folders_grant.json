@@ -1,0 +1,25 @@
+{
+  "command": "folders_grant",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "title": "Choose a folder to scan"
+      },
+      "response": {
+        "folder": {
+          "id": "fld-downloads",
+          "displayName": "Downloads",
+          "path": "/Users/alex/Downloads",
+          "grantedAt": "2026-12-12T09:30:00Z",
+          "available": true
+        }
+      }
+    },
+    {
+      "name": "picker_closed",
+      "request": {},
+      "response": {}
+    }
+  ]
+}

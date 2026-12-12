@@ -1,0 +1,33 @@
+{
+  "command": "platform_capabilities",
+  "cases": [
+    {
+      "name": "macos",
+      "response": {
+        "os": "macos",
+        "trash": true,
+        "trashUndo": false,
+        "lanDiscovery": true,
+        "folderMonitoring": false,
+        "resumableTransfers": false,
+        "longPaths": true,
+        "trashLabel": "Trash",
+        "fileManagerLabel": "Finder"
+      }
+    },
+    {
+      "name": "windows",
+      "response": {
+        "os": "windows",
+        "trash": true,
+        "trashUndo": true,
+        "lanDiscovery": true,
+        "folderMonitoring": false,
+        "resumableTransfers": false,
+        "longPaths": true,
+        "trashLabel": "Recycle Bin",
+        "fileManagerLabel": "File Explorer"
+      }
+    }
+  ]
+}
