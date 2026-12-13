@@ -386,7 +386,14 @@ fn keep_policies_pick_the_copy_and_order() {
         .page_ex(
             |r| {
                 r.keep_policy = Some(KeepPolicy::InFolder);
-                r.keep_folder_path = Some("/somewhere/else".into());
+                // Absolute on every OS ("/somewhere" is relative on Windows),
+                // and outside the scanned folder.
+                r.keep_folder_path = Some(
+                    std::env::temp_dir()
+                        .join("fp-not-scanned-elsewhere")
+                        .to_string_lossy()
+                        .into_owned(),
+                );
             },
             &Default::default(),
         )

@@ -38,7 +38,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test (also regenerates /bindings)
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
       # Not a pass/fail gate: prints scan speed, database size and query times
       # for 50,000 files on each OS (filesystems differ: APFS, NTFS, ext4).
