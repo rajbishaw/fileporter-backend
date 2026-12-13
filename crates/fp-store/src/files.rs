@@ -62,7 +62,7 @@ pub(crate) const SELECT: &str =
         fl.modified_at, fl.file_kind, fl.is_placeholder, fl.is_symlink, fl.is_hidden,
         fl.content_hash, g.id, g.path, fl.partial_hash
     FROM files fl
-    JOIN scans s ON s.id = fl.scan_id
+    JOIN scans s ON s.id = fl.scan_id AND s.status NOT IN ('replaced', 'cancelled', 'failed')
     JOIN granted_folders g ON g.id = s.folder_id";
 
 pub(crate) fn file_from_row(r: &Row<'_>) -> rusqlite::Result<FileRecord> {
@@ -182,6 +182,15 @@ fn list_filter(req: &FileListRequest) -> Result<(String, SqlArgs), AppError> {
     Ok((sql, args))
 }
 
+/// A category tab sorted by size or date: have SQLite walk the sort
+/// column's index (`files_live_size` / `files_live_modified`, which hold the
+/// kind, so other kinds are skipped in the index) rather than sort the whole
+/// category from `files_live_kind`. `+` keeps a term from being used to pick
+/// an index.
+fn steer_kind(cond: &str) -> String {
+    cond.replace("fl.file_kind = ?", "+fl.file_kind = ?")
+}
+
 /// Cursors are opaque to the UI; internally `o<offset>`. Scan results don't
 /// change after completion, so offsets are stable.
 pub fn parse_cursor(c: Option<&str>) -> Result<u32, AppError> {
@@ -233,6 +242,14 @@ impl Store {
     /// The first page (no cursor) also carries `total`: how many files match
     /// the filters. It's one `COUNT(*)` with the same conditions, answered
     /// from the scan's indexes; later pages leave it out to stay fast.
+    ///
+    /// Every sort reads the page from an index instead of sorting the whole
+    /// scan (measured on a 194K-file scan with SQLite 3.46):
+    /// - name and location: the planner walks `files_live_name` /
+    ///   `files_scan_path` by itself;
+    /// - size and modified: see [`Store::sort_bound`] (60-200 ms -> <1 ms);
+    /// - kind: `files_live_kind` ascending; descending, kind by kind
+    ///   (see [`Store::files_page_by_kind`]).
     pub fn files_list(
         &self,
         req: &FileListRequest,
@@ -242,47 +259,67 @@ impl Store {
             Err(e) => return Ok(Err(e)),
         };
         let limit = req.page.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-        let (cond, mut args) = match list_filter(req) {
+        let (cond, args) = match list_filter(req) {
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-
-        let dir = match req.direction.unwrap_or(SortDirection::Asc) {
-            SortDirection::Asc => "ASC",
-            SortDirection::Desc => "DESC",
+        let sort = req.sort.unwrap_or(FileSortKey::Name);
+        let desc = match sort {
+            FileSortKey::Largest => true,
+            _ => req.direction.unwrap_or(SortDirection::Asc) == SortDirection::Desc,
         };
-        let order = match req.sort.unwrap_or(FileSortKey::Name) {
-            FileSortKey::Name => format!("fl.name_key {dir}"),
-            FileSortKey::Kind => format!("fl.file_kind {dir}, fl.name_key ASC"),
-            FileSortKey::Size => format!("fl.size_bytes {dir}, fl.name_key ASC"),
-            FileSortKey::Largest => "fl.size_bytes DESC, fl.name_key ASC".to_string(),
-            // Files without a timestamp sort last either way. Written as
-            // NULLS LAST (not `modified_at IS NULL, …`) so the index is used.
-            FileSortKey::Modified => format!("fl.modified_at {dir} NULLS LAST, fl.name_key ASC"),
-            FileSortKey::Location => format!("fl.rel_path {dir}"),
-        };
-        let conn = self.conn();
-        let total = if req.page.cursor.is_none() {
-            let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
-            let n: i64 = conn.query_row(
-                &format!("SELECT COUNT(*) FROM files fl WHERE {cond}"),
-                refs.as_slice(),
-                |r| r.get(0),
-            )?;
-            Some(n as u64)
-        } else {
-            None
-        };
+        let dir = if desc { "DESC" } else { "ASC" };
         // Fetch one extra row to know whether there is a next page.
-        let sql = format!("{SELECT} WHERE {cond} ORDER BY {order}, fl.id ASC LIMIT ? OFFSET ?");
-        args.push(Box::new(limit + 1));
-        args.push(Box::new(offset));
-        let mut stmt = conn.prepare(&sql)?;
-        let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
-        let mut items: Vec<FileItem> = stmt
-            .query_map(refs.as_slice(), file_from_row)?
-            .map(|r| r.map(|f| f.item))
-            .collect::<Result<_, _>>()?;
+        let want = limit + 1;
+        let (mut items, total) = if sort == FileSortKey::Kind && desc {
+            self.files_page_by_kind(&cond, &args, desc, offset, want, req.page.cursor.is_none())?
+        } else {
+            let total = if req.page.cursor.is_none() {
+                let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
+                let n: i64 = self.read().query_row(
+                    &format!("SELECT COUNT(*) FROM files fl WHERE {cond}"),
+                    refs.as_slice(),
+                    |r| r.get(0),
+                )?;
+                Some(n as u64)
+            } else {
+                None
+            };
+            let (order, bound_col) = match sort {
+                FileSortKey::Size | FileSortKey::Largest => (
+                    format!("fl.size_bytes {dir}, fl.name_key ASC"),
+                    Some("fl.size_bytes"),
+                ),
+                // Files without a timestamp sort last either way.
+                FileSortKey::Modified => (
+                    format!("fl.modified_at {dir} NULLS LAST, fl.name_key ASC"),
+                    Some("fl.modified_at"),
+                ),
+                FileSortKey::Location => (format!("fl.rel_path {dir}"), None),
+                FileSortKey::Kind => ("fl.file_kind ASC, fl.name_key ASC".to_string(), None),
+                FileSortKey::Name => (format!("fl.name_key {dir}"), None),
+            };
+            let mut cond = cond;
+            let mut args = args;
+            if let Some(col) = bound_col {
+                if let Some(b) = self.sort_bound(&cond, &args, col, desc, offset + limit)? {
+                    cond = steer_kind(&cond);
+                    cond.push_str(&format!(" AND {col} {} ?", if desc { ">=" } else { "<=" }));
+                    args.push(Box::new(b));
+                }
+            }
+            let sql = format!("{SELECT} WHERE {cond} ORDER BY {order}, fl.id ASC LIMIT ? OFFSET ?");
+            args.push(Box::new(want));
+            args.push(Box::new(offset));
+            let conn = self.read();
+            let mut stmt = conn.prepare(&sql)?;
+            let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
+            let items: Vec<FileItem> = stmt
+                .query_map(refs.as_slice(), file_from_row)?
+                .map(|r| r.map(|f| f.item))
+                .collect::<Result<_, _>>()?;
+            (items, total)
+        };
         let next_cursor = (items.len() > limit as usize).then(|| {
             items.truncate(limit as usize);
             format!("o{}", offset + limit)
@@ -294,10 +331,107 @@ impl Store {
         }))
     }
 
+    /// For a sort on one column (size, modified): that column's value in the
+    /// row at position `last` (0-based) of the sorted list, which the page
+    /// (rows `last - limit ..= last`, ties broken by name) can't go past.
+    /// Found by walking the column's index (a single-column order SQLite
+    /// reads straight from the index), then the page is read with
+    /// `col >= value` (`<=` ascending): a range of that index, sorted by
+    /// name only within it. SQLite 3.46 otherwise sorts every row of the
+    /// scan for `ORDER BY col, name_key, id`, even with the index there.
+    ///
+    /// `None` when there's no such row (the list ends sooner) or it has no
+    /// value (a missing timestamp: those sort last): the page then needs no
+    /// bound.
+    fn sort_bound(
+        &self,
+        cond: &str,
+        args: &SqlArgs,
+        col: &str,
+        desc: bool,
+        last: u32,
+    ) -> StoreResult<Option<rusqlite::types::Value>> {
+        let dir = if desc { "DESC" } else { "ASC" };
+        let cond = steer_kind(cond);
+        let sql = format!(
+            "SELECT {col} FROM files fl WHERE {cond} AND {col} IS NOT NULL
+             ORDER BY {col} {dir} LIMIT 1 OFFSET ?"
+        );
+        let mut refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
+        refs.push(&last);
+        Ok(self
+            .read()
+            .query_row(&sql, refs.as_slice(), |r| r.get(0))
+            .optional()?)
+    }
+
+    /// A page sorted by kind (then name), read kind by kind: how many rows
+    /// each kind has (from the kind indexes), then only the kinds the page
+    /// reaches, each in name order from `files_live_kind`. A plain
+    /// `ORDER BY file_kind DESC, name_key` sorted the whole scan (220 ms;
+    /// now ~12 ms, the counts).
+    /// Also returns the total (the sum of the counts) when asked.
+    fn files_page_by_kind(
+        &self,
+        cond: &str,
+        args: &SqlArgs,
+        desc: bool,
+        offset: u32,
+        want: u32,
+        with_total: bool,
+    ) -> StoreResult<(Vec<FileItem>, Option<u64>)> {
+        let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
+        let mut counts: Vec<(String, u64)> = {
+            let conn = self.read();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT fl.file_kind, COUNT(*) FROM files fl WHERE {cond}
+                 GROUP BY fl.file_kind ORDER BY fl.file_kind"
+            ))?;
+            let rows = stmt
+                .query_map(refs.as_slice(), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        if desc {
+            counts.reverse();
+        }
+        let total = with_total.then(|| counts.iter().map(|c| c.1).sum());
+        let sql = format!(
+            "{SELECT} WHERE {cond} AND fl.file_kind = ?
+             ORDER BY fl.name_key ASC, fl.id ASC LIMIT ? OFFSET ?"
+        );
+        let mut skip = u64::from(offset);
+        let mut items = Vec::new();
+        let conn = self.read();
+        let mut stmt = conn.prepare(&sql)?;
+        for (kind, n) in counts {
+            if skip >= n {
+                skip -= n;
+                continue;
+            }
+            let left = i64::from(want) - items.len() as i64;
+            if left <= 0 {
+                break;
+            }
+            let mut r = refs.clone();
+            let skip_now = skip as i64;
+            r.push(&kind);
+            r.push(&left);
+            r.push(&skip_now);
+            for f in stmt.query_map(r.as_slice(), file_from_row)? {
+                items.push(f?.item);
+            }
+            skip = 0;
+        }
+        Ok((items, total))
+    }
+
     /// A file by ID, only if its folder is still granted.
     /// Every file in a scan, by relative path.
     pub fn files_for_scan(&self, scan_id: &str) -> StoreResult<Vec<FileRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "{SELECT} WHERE fl.scan_id = ?1 AND fl.removed_at IS NULL ORDER BY fl.rel_path"
         ))?;
@@ -326,7 +460,7 @@ impl Store {
         after: Option<&str>,
         limit: u32,
     ) -> StoreResult<Vec<FileRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare_cached(&format!(
             "{SELECT} WHERE fl.scan_id = ?1 AND fl.removed_at IS NULL AND fl.rel_path > ?2
              ORDER BY fl.rel_path LIMIT ?3"
@@ -339,39 +473,28 @@ impl Store {
 
     /// A file moved within the scanned folder (by relative path).
     pub fn file_move_rel(&self, scan_id: &str, from: &str, to: &str) -> StoreResult<()> {
-        let name = to.rsplit('/').next().unwrap_or(to);
-        self.conn().execute(
-            "UPDATE files SET rel_path = ?3, name = ?4, name_key = ?5
-             WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NULL",
-            params![scan_id, from, to, name, fp_core::text::name_key(name)],
-        )?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        row_move(&tx, scan_id, from, to)?;
+        tx.commit()?;
         Ok(())
     }
 
     /// Mark a file gone from (or back in) the scanned folder.
     pub fn file_set_removed(&self, scan_id: &str, rel: &str, removed: bool) -> StoreResult<()> {
-        let sql = if removed {
-            "UPDATE files SET removed_at = ?3 WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NULL"
-        } else {
-            // ?3 unused when restoring; keep the parameter count fixed.
-            "UPDATE files SET removed_at = NULL WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NOT NULL AND ?3 IS NOT NULL"
-        };
-        self.conn()
-            .execute(sql, params![scan_id, rel, fp_core::time::now()])?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        row_set_removed(&tx, scan_id, rel, removed, &fp_core::time::now())?;
+        tx.commit()?;
         Ok(())
     }
 
     /// A copy of `from` now exists at `to` in the same folder.
     pub fn file_copy_rel(&self, scan_id: &str, from: &str, to: &str) -> StoreResult<()> {
-        let name = to.rsplit('/').next().unwrap_or(to);
-        self.conn().execute(
-            "INSERT INTO files(id, scan_id, rel_path, name, name_key, extension, size_bytes, created_at,
-                modified_at, file_kind, is_hidden, is_symlink, is_placeholder, content_hash, hashed_at)
-             SELECT ?4, scan_id, ?3, ?5, ?6, extension, size_bytes, created_at, modified_at, file_kind,
-                is_hidden, is_symlink, is_placeholder, content_hash, hashed_at
-             FROM files WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NULL",
-            params![scan_id, from, to, ids::new_id(ids::FILE), name, fp_core::text::name_key(name)],
-        )?;
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        row_copy(&tx, scan_id, from, scan_id, to)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -382,7 +505,7 @@ impl Store {
     /// placeholders. Small (one pair per size), so callers can then load the
     /// files a few sizes at a time with [`Store::dup_candidates_between`].
     pub fn dup_sizes(&self, scan_id: &str) -> StoreResult<Vec<(u64, u32)>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(
             "SELECT size_bytes, COUNT(*) FROM files WHERE scan_id = ?1 AND removed_at IS NULL
                AND size_bytes > 0 AND is_symlink = 0 AND is_placeholder = 0
@@ -404,7 +527,7 @@ impl Store {
         lo: u64,
         hi: u64,
     ) -> StoreResult<Vec<FileRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare_cached(&format!(
             "{SELECT} WHERE fl.scan_id = ?1 AND fl.removed_at IS NULL
                AND fl.size_bytes BETWEEN ?2 AND ?3
@@ -443,7 +566,7 @@ impl Store {
     /// Duplicate groups (files sharing size and full hash): how many groups,
     /// files in them, and bytes freed by keeping one copy of each.
     pub fn dup_totals(&self, scan_id: &str) -> StoreResult<(u32, u32, u64)> {
-        Ok(self.conn().query_row(
+        Ok(self.read().query_row(
             &format!(
                 "SELECT COUNT(*), COALESCE(SUM(n), 0), COALESCE(SUM(size_bytes * (n - 1)), 0)
                  FROM ({DUP_KEYS})"
@@ -461,7 +584,7 @@ impl Store {
         offset: u32,
         limit: u32,
     ) -> StoreResult<Vec<(u64, String, u32)>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT size_bytes, content_hash, n FROM ({DUP_KEYS})
              ORDER BY size_bytes * (n - 1) DESC, size_bytes DESC, content_hash
@@ -485,7 +608,7 @@ impl Store {
         hash: &str,
         limit: Option<u32>,
     ) -> StoreResult<Vec<FileRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let base = format!(
             "{SELECT} WHERE fl.scan_id = ?1 AND fl.size_bytes = ?2 AND fl.content_hash = ?3
                AND fl.removed_at IS NULL"
@@ -522,7 +645,7 @@ impl Store {
     ) -> StoreResult<Vec<Vec<FileRecord>>> {
         let mut keys: Vec<(u64, String)> = Vec::new();
         {
-            let conn = self.conn();
+            let conn = self.read();
             let mut stmt = conn.prepare_cached(
                 "SELECT size_bytes, content_hash FROM files
                  WHERE id = ?1 AND scan_id = ?2 AND removed_at IS NULL AND content_hash IS NOT NULL",
@@ -560,7 +683,7 @@ impl Store {
 
     pub fn scan_dupes_checked(&self, scan_id: &str) -> StoreResult<bool> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 "SELECT dupes_checked_at IS NOT NULL FROM scans WHERE id = ?1",
                 params![scan_id],
@@ -572,7 +695,7 @@ impl Store {
 
     /// File count and bytes per kind for a scan.
     pub fn kind_totals(&self, scan_id: &str) -> StoreResult<Vec<(FileKind, u32, u64)>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(
             "SELECT file_kind, COUNT(*), COALESCE(SUM(size_bytes), 0) FROM files WHERE scan_id = ?1 AND removed_at IS NULL GROUP BY file_kind",
         )?;
@@ -590,7 +713,7 @@ impl Store {
 
     pub fn file_get(&self, file_id: &str) -> StoreResult<Option<FileRecord>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!(
                     "{SELECT} WHERE fl.id = ?1 AND fl.removed_at IS NULL AND g.revoked_at IS NULL"
@@ -608,7 +731,7 @@ impl Store {
         scan_id: &str,
         file_ids: &[String],
     ) -> StoreResult<Vec<Option<FileRecord>>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare_cached(&format!(
             "{SELECT} WHERE fl.id = ?1 AND fl.scan_id = ?2 AND fl.removed_at IS NULL AND g.revoked_at IS NULL"
         ))?;
@@ -623,7 +746,7 @@ impl Store {
     }
 
     pub fn files_count(&self, scan_id: &str) -> StoreResult<u32> {
-        Ok(self.conn().query_row(
+        Ok(self.read().query_row(
             "SELECT COUNT(*) FROM files WHERE scan_id = ?1 AND removed_at IS NULL",
             params![scan_id],
             |r| r.get(0),
@@ -666,6 +789,153 @@ impl Iterator for ScanFiles<'_> {
             }
         }
     }
+}
+
+// ------------------------------------------------- single-row edits
+//
+// `(scan_id, rel_path)` is unique over live *and* removed rows. When a file
+// lands on a path that already has a row (a Replace: the file that was there
+// went to the Trash, its row only marked removed), that row is parked first:
+// renamed to [`parked_rel`] and marked removed. It then can't be revived
+// with stale size/hash in place of the new file, nor block the move, and an
+// undo that restores the replaced file finds it again (see
+// [`row_set_removed`]). A path holds at most one parked row; a newer replace
+// drops the older one.
+
+/// Where the removed row of a replaced file at `rel` is kept. Real relative
+/// paths never start with `/`, so this can't clash with a file, and it falls
+/// outside every folder range (`rel >= 'p/' AND rel < 'p0'`).
+pub fn parked_rel(rel: &str) -> String {
+    format!("/{rel}")
+}
+
+fn live_row(conn: &rusqlite::Connection, scan_id: &str, rel: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT 1 FROM files WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NULL",
+    )?
+    .exists(params![scan_id, rel])
+}
+
+/// Park whatever row holds `rel` (see above).
+fn park(conn: &rusqlite::Connection, scan_id: &str, rel: &str) -> rusqlite::Result<()> {
+    let parked = parked_rel(rel);
+    let held = conn
+        .prepare_cached("SELECT 1 FROM files WHERE scan_id = ?1 AND rel_path = ?2")?
+        .exists(params![scan_id, rel])?;
+    if !held {
+        return Ok(());
+    }
+    conn.prepare_cached("DELETE FROM files WHERE scan_id = ?1 AND rel_path = ?2")?
+        .execute(params![scan_id, parked])?;
+    conn.prepare_cached(
+        "UPDATE files SET rel_path = ?3, removed_at = COALESCE(removed_at, ?4)
+         WHERE scan_id = ?1 AND rel_path = ?2",
+    )?
+    .execute(params![scan_id, rel, parked, fp_core::time::now()])?;
+    Ok(())
+}
+
+/// The live row at `from` now sits at `to`; a row already at `to` (the
+/// replaced file) is parked.
+pub(crate) fn row_move(
+    conn: &rusqlite::Connection,
+    scan_id: &str,
+    from: &str,
+    to: &str,
+) -> rusqlite::Result<usize> {
+    if from == to || !live_row(conn, scan_id, from)? {
+        return Ok(0);
+    }
+    park(conn, scan_id, to)?;
+    let name = to.rsplit('/').next().unwrap_or(to);
+    conn.prepare_cached(
+        "UPDATE files SET rel_path = ?3, name = ?4, name_key = ?5
+         WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NULL",
+    )?
+    .execute(params![
+        scan_id,
+        from,
+        to,
+        name,
+        fp_core::text::name_key(name)
+    ])
+}
+
+/// A file now at `to` in `to_scan` is a copy of `from` in `from_scan` (the
+/// same scan for a copy, another for a move between folders, whose source
+/// row may already be marked removed). A row already at `to` is parked.
+pub(crate) fn row_copy(
+    conn: &rusqlite::Connection,
+    from_scan: &str,
+    from: &str,
+    to_scan: &str,
+    to: &str,
+) -> rusqlite::Result<usize> {
+    let src_id: Option<String> = conn
+        .prepare_cached(
+            "SELECT id FROM files WHERE scan_id = ?1 AND rel_path = ?2
+             ORDER BY removed_at IS NOT NULL LIMIT 1",
+        )?
+        .query_row(params![from_scan, from], |r| r.get(0))
+        .optional()?;
+    let Some(src_id) = src_id else { return Ok(0) };
+    if from_scan == to_scan && from == to {
+        return Ok(0);
+    }
+    park(conn, to_scan, to)?;
+    let name = to.rsplit('/').next().unwrap_or(to);
+    conn.prepare_cached(
+        "INSERT INTO files(id, scan_id, rel_path, name, name_key, extension, size_bytes, created_at,
+            modified_at, file_kind, is_hidden, is_symlink, is_placeholder, content_hash, hashed_at,
+            partial_hash)
+         SELECT ?3, ?4, ?5, ?6, ?7, extension, size_bytes, created_at, modified_at, file_kind,
+            is_hidden, is_symlink, is_placeholder, content_hash, hashed_at, partial_hash
+         FROM files WHERE id = ?1 AND scan_id = ?2",
+    )?
+    .execute(params![
+        src_id,
+        from_scan,
+        ids::new_id(ids::FILE),
+        to_scan,
+        to,
+        name,
+        fp_core::text::name_key(name)
+    ])
+}
+
+/// Mark the file at `rel` removed, or back. Back with no row at `rel` takes
+/// the parked row of a file replaced there (an undo restoring it).
+pub(crate) fn row_set_removed(
+    conn: &rusqlite::Connection,
+    scan_id: &str,
+    rel: &str,
+    removed: bool,
+    now: &str,
+) -> rusqlite::Result<usize> {
+    if removed {
+        return conn
+            .prepare_cached(
+                "UPDATE files SET removed_at = ?3
+                 WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NULL",
+            )?
+            .execute(params![scan_id, rel, now]);
+    }
+    let n = conn
+        .prepare_cached(
+            "UPDATE files SET removed_at = NULL
+             WHERE scan_id = ?1 AND rel_path = ?2 AND removed_at IS NOT NULL",
+        )?
+        .execute(params![scan_id, rel])?;
+    let held = conn
+        .prepare_cached("SELECT 1 FROM files WHERE scan_id = ?1 AND rel_path = ?2")?
+        .exists(params![scan_id, rel])?;
+    if n > 0 || held {
+        return Ok(n);
+    }
+    conn.prepare_cached(
+        "UPDATE files SET rel_path = ?2, removed_at = NULL WHERE scan_id = ?1 AND rel_path = ?3",
+    )?
+    .execute(params![scan_id, rel, parked_rel(rel)])
 }
 
 #[cfg(test)]
@@ -1023,6 +1293,10 @@ mod tests {
         s.files_insert("scan-9", &[file("x.txt", 1, FileKind::Document, None)])
             .unwrap();
         assert_eq!(s.scans_reconcile_interrupted().unwrap(), 1);
+        // Marking is all startup does; the rows go with the next purge
+        // (background maintenance).
+        assert_eq!(s.scan_get("scan-9").unwrap().unwrap().status, "failed");
+        assert!(s.scans_purge().unwrap() > 0);
         assert_eq!(s.files_count("scan-9").unwrap(), 0);
         assert_eq!(s.scan_get("scan-9").unwrap().unwrap().status, "failed");
     }
@@ -1037,5 +1311,110 @@ mod tests {
         s.folder_revoke(&folder).unwrap();
         assert!(s.file_get(&id).unwrap().is_none());
         assert!(s.scan_latest().unwrap().is_none());
+    }
+
+    /// Every sort, read a few rows at a time, gives the same order as
+    /// sorting everything, including ties (equal sizes and dates), missing
+    /// dates (always last) and a category filter: the page bounds of
+    /// `sort_bound` and the kind-by-kind pages don't skip or repeat rows.
+    #[test]
+    fn paged_sorts_match_a_full_sort() {
+        let s = Store::open_in_memory().unwrap();
+        let f = s.folder_grant(Path::new("/x"), "x").unwrap();
+        let kinds = [
+            FileKind::Document,
+            FileKind::Image,
+            FileKind::Video,
+            FileKind::Code,
+        ];
+        let rows: Vec<ScannedFile> = (0..240u64)
+            .map(|i| {
+                let mtime = (i % 7 != 0).then_some(1_000 + (i * 13) % 9);
+                let kind = kinds[(i * 7 % 11 % 4) as usize];
+                file(
+                    &format!("d{}/f{:03}.bin", i % 5, (i * 37) % 240),
+                    (i * 11) % 6,
+                    kind,
+                    mtime,
+                )
+            })
+            .collect();
+        s.scan_create("scan-1", "op-1", &f.id, false).unwrap();
+        s.files_insert("scan-1", &rows).unwrap();
+        s.scan_complete("scan-1", ScanCounts::default()).unwrap();
+
+        let kind_of = |k: FileKind| super::kind_str(k);
+        let expected = |sort: FileSortKey, desc: bool, only: Option<FileKind>| -> Vec<String> {
+            let mut v: Vec<&ScannedFile> = rows
+                .iter()
+                .filter(|r| only.is_none_or(|k| r.kind == k))
+                .collect();
+            let name = |r: &ScannedFile| r.name.to_lowercase();
+            v.sort_by(|a, b| {
+                use std::cmp::Ordering;
+                let dir = |o: Ordering| if desc { o.reverse() } else { o };
+                let key = match sort {
+                    FileSortKey::Name => dir(name(a).cmp(&name(b))),
+                    FileSortKey::Location => dir(a.rel_path.cmp(&b.rel_path)),
+                    FileSortKey::Size => dir(a.size_bytes.cmp(&b.size_bytes)),
+                    FileSortKey::Largest => b.size_bytes.cmp(&a.size_bytes),
+                    FileSortKey::Kind => dir(kind_of(a.kind).cmp(kind_of(b.kind))),
+                    FileSortKey::Modified => match (a.modified, b.modified) {
+                        (Some(x), Some(y)) => dir(x.cmp(&y)),
+                        (x, y) => x.is_none().cmp(&y.is_none()),
+                    },
+                };
+                key.then_with(|| name(a).cmp(&name(b)))
+            });
+            v.into_iter().map(|r| r.name.clone()).collect()
+        };
+        let paged = |sort: FileSortKey, desc: bool, only: Option<FileKind>| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = s
+                    .files_list(&req(|r| {
+                        r.sort = Some(sort);
+                        r.direction = Some(if desc {
+                            SortDirection::Desc
+                        } else {
+                            SortDirection::Asc
+                        });
+                        r.kind = only;
+                        r.page = PageRequest {
+                            cursor: cursor.clone(),
+                            limit: Some(7),
+                        };
+                    }))
+                    .unwrap()
+                    .unwrap();
+                if cursor.is_none() {
+                    assert_eq!(page.total, Some(expected(sort, desc, only).len() as u64));
+                }
+                out.extend(page.items.into_iter().map(|i| i.name));
+                match page.next_cursor {
+                    Some(c) => cursor = Some(c),
+                    None => return out,
+                }
+            }
+        };
+        for sort in [
+            FileSortKey::Name,
+            FileSortKey::Location,
+            FileSortKey::Size,
+            FileSortKey::Largest,
+            FileSortKey::Kind,
+            FileSortKey::Modified,
+        ] {
+            for desc in [false, true] {
+                for only in [None, Some(FileKind::Image), Some(FileKind::Video)] {
+                    assert_eq!(
+                        paged(sort, desc, only),
+                        expected(sort, desc, only),
+                        "{sort:?} desc={desc} kind={only:?}"
+                    );
+                }
+            }
+        }
     }
 }

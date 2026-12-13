@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- MSI: inbound firewall rule for FilePorter's sharing (see hooks.nsh for
+     why). Included through bundle > windows > wix > fragmentPaths and pulled
+     in by the empty FilePorterFirewall component group (componentGroupRefs).
+     The MSI installs per machine, so these deferred actions run elevated, as
+     the system account (no window). netsh failures are ignored: a missing
+     rule only means Windows asks on first use. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <ComponentGroup Id="FilePorterFirewall" />
+
+    <CustomAction Id="FpFirewallClear" Directory="INSTALLDIR" Execute="deferred" Impersonate="no" Return="ignore"
+      ExeCommand="&quot;[SystemFolder]netsh.exe&quot; advfirewall firewall delete rule name=all program=&quot;[INSTALLDIR]FilePorter.exe&quot;" />
+    <CustomAction Id="FpFirewallAdd" Directory="INSTALLDIR" Execute="deferred" Impersonate="no" Return="ignore"
+      ExeCommand="&quot;[SystemFolder]netsh.exe&quot; advfirewall firewall add rule name=&quot;FilePorter (sharing)&quot; dir=in action=allow program=&quot;[INSTALLDIR]FilePorter.exe&quot; enable=yes profile=private,domain" />
+    <CustomAction Id="FpFirewallRemove" Directory="INSTALLDIR" Execute="deferred" Impersonate="no" Return="ignore"
+      ExeCommand="&quot;[SystemFolder]netsh.exe&quot; advfirewall firewall delete rule name=&quot;FilePorter (sharing)&quot;" />
+
+    <InstallExecuteSequence>
+      <Custom Action="FpFirewallClear" After="InstallFiles">NOT REMOVE</Custom>
+      <Custom Action="FpFirewallAdd" After="FpFirewallClear">NOT REMOVE</Custom>
+      <Custom Action="FpFirewallRemove" Before="RemoveFiles">REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

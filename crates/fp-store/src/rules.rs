@@ -50,7 +50,7 @@ const COLS: &str = "id, name, enabled, conditions, action, match_mode, trigger_s
 impl Store {
     /// Rules in the order they were created.
     pub fn rules_list(&self) -> StoreResult<Vec<Rule>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLS} FROM rules ORDER BY position, created_at, id"
         ))?;
@@ -62,7 +62,7 @@ impl Store {
 
     pub fn rule_get(&self, id: &str) -> StoreResult<Option<Rule>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!("SELECT {COLS} FROM rules WHERE id = ?1"),
                 params![id],

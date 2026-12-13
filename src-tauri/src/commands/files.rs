@@ -19,6 +19,27 @@ fn folder_not_found() -> AppError {
 
 // -------------------------------------------------------------- folders
 
+/// Why a picked folder can't be granted. Missing and permission problems
+/// get their usual messages; anything else is the drive itself (some RAM
+/// disks, virtual, network and cloud drives can't report the real path of
+/// a folder; `fp_fs::paths::canonicalize` already works around that for
+/// folders that are there and readable).
+fn grant_error(e: &std::io::Error) -> AppError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => AppError::new(
+            ErrorCode::PathNotFound,
+            "That folder doesn't exist any more, or its drive is disconnected.",
+        )
+        .with_details(serde_json::json!({ "os": e.to_string() })),
+        std::io::ErrorKind::PermissionDenied => root_error(e),
+        _ => AppError::new(
+            ErrorCode::DestUnavailable,
+            "FilePorter can't use a folder on this drive. If it's a network, cloud or virtual drive, check that it's connected and open in File Explorer or Finder, then try again.",
+        )
+        .with_details(serde_json::json!({ "os": e.to_string() })),
+    }
+}
+
 /// Open the native folder picker and grant the chosen folder. The UI never
 /// supplies a path.
 #[tauri::command]
@@ -54,7 +75,7 @@ pub async fn folders_grant<R: Runtime>(
     let store = state.store.clone();
     let watch = state.watch.clone();
     blocking(move || {
-        let canonical = std::fs::canonicalize(&path).map_err(|e| root_error(&e))?;
+        let canonical = fp_fs::paths::canonicalize(&path).map_err(|e| grant_error(&e))?;
         if !canonical.is_dir() {
             return Err(AppError::invalid_input("Choose a folder, not a file."));
         }
@@ -213,24 +234,26 @@ pub async fn files_get_metadata(
     .await
 }
 
-/// Return a bounded PNG thumbnail for a locally available scanned file.
+/// Return a bounded PNG thumbnail for a locally available scanned file
+/// (from the thumbnail cache when the file hasn't changed since).
 #[tauri::command]
 pub async fn files_thumbnail(
     state: State<'_, AppState>,
     req: IdRequest,
 ) -> AppResult<Option<String>> {
     let store = state.store.clone();
+    let cache = state.thumbnails();
     blocking(move || {
         let rec = store.file_get(&req.id)?.ok_or_else(file_not_found)?;
         if rec.item.is_placeholder || rec.item.is_symlink {
             return Ok(None);
         }
-        if rec.item.file_kind == FileKind::Image {
-            if let Some(image) = fp_fs::thumbnail::image(&rec.root, &rec.rel_path)? {
-                return Ok(Some(image));
-            }
-        }
-        fp_fs::thumbnail::native(&rec.root, &rec.rel_path)
+        fp_fs::thumbnail::cached(
+            cache.as_ref(),
+            &rec.root,
+            &rec.rel_path,
+            rec.item.file_kind == FileKind::Image,
+        )
     })
     .await
 }

@@ -10,24 +10,31 @@
 //!   suggestion and announced with `rule://suggested`.
 //! - FilePorter's own applies and undos pause the watcher (see
 //!   [`WatchService::pause`]) so they don't count as outside changes.
+//! - When the OS reports that it dropped changes (its event buffer
+//!   overflowed: FSEvents "must scan subdirs", inotify queue overflow) or
+//!   the watcher reports an error, the folder is marked stale and rescanned.
+//!   Events are batched here rather than by `notify-debouncer-mini`, which
+//!   drops those "rescan needed" events.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use fp_core::dto::{Rule, RuleTrigger};
 use fp_core::events::{self, FolderChanged, RuleSuggested, FOLDER_CHANGED_PATHS};
 use fp_store::Store;
-use notify_debouncer_mini::notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{new_debouncer, DebounceEventResult, Debouncer};
+use notify_debouncer_mini::notify::{self, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::events::{emit, EventSink};
 use crate::jobs::JobRegistry;
 
 /// Changes closer together than this arrive as one batch.
 const DEBOUNCE: Duration = Duration::from_secs(2);
+/// A batch is handled after this long even while changes keep coming.
+const MAX_BATCH_AGE: Duration = Duration::from_secs(20);
 /// After an apply or undo ends, events this long after are still ours.
 const QUIET_AFTER_PAUSE: Duration = Duration::from_secs(3);
 /// At most one `onChange` run per folder this often.
@@ -54,6 +61,80 @@ fn is_triggered(r: &Rule) -> bool {
 struct FolderRun {
     running: bool,
     dirty: bool,
+    /// The next run rescans even without `onChange` rules (changes lost).
+    rescan: bool,
+}
+
+/// Raw watcher events gathered over one debounce period.
+#[derive(Default)]
+struct Batch {
+    paths: Vec<PathBuf>,
+    /// Folders whose changes the OS couldn't all report.
+    lost: Vec<PathBuf>,
+    /// Lost changes without a path: every watched folder.
+    lost_all: bool,
+}
+
+impl Batch {
+    fn add(&mut self, res: notify::Result<notify::Event>) {
+        match res {
+            Ok(ev) if ev.need_rescan() => {
+                tracing::warn!(info = ?ev.info(), "folder watch dropped changes");
+                if ev.paths.is_empty() {
+                    self.lost_all = true;
+                } else {
+                    self.lost.extend(ev.paths);
+                }
+            }
+            Ok(ev) => self.paths.extend(ev.paths),
+            Err(e) => {
+                tracing::warn!(error = %e, "folder watch error; changes may have been missed");
+                if e.paths.is_empty() {
+                    self.lost_all = true;
+                } else {
+                    self.lost.extend(e.paths);
+                }
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.lost.is_empty() && !self.lost_all
+    }
+}
+
+/// Collect events until none came for [`DEBOUNCE`] (or the batch is
+/// [`MAX_BATCH_AGE`] old), then hand the batch over. Ends with the watcher.
+fn batch_events(ctx: Arc<Ctx>, rx: mpsc::Receiver<notify::Result<notify::Event>>) {
+    let mut batch = Batch::default();
+    let mut started: Option<Instant> = None;
+    let mut last = Instant::now();
+    loop {
+        let next = match started {
+            None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(t0) if t0.elapsed() >= MAX_BATCH_AGE => Err(RecvTimeoutError::Timeout),
+            Some(t0) => rx.recv_timeout(
+                DEBOUNCE
+                    .saturating_sub(last.elapsed())
+                    .min(MAX_BATCH_AGE.saturating_sub(t0.elapsed())),
+            ),
+        };
+        match next {
+            Ok(res) => {
+                batch.add(res);
+                last = Instant::now();
+                started.get_or_insert(last);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                started = None;
+                ctx.on_batch(std::mem::take(&mut batch));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                ctx.on_batch(batch);
+                return;
+            }
+        }
+    }
 }
 
 struct Ctx {
@@ -78,38 +159,64 @@ impl Ctx {
     }
 
     /// A debounced batch from the OS.
-    fn on_events(self: &Arc<Self>, res: DebounceEventResult) {
-        let paths: Vec<PathBuf> = match res {
-            Ok(evs) => evs.into_iter().map(|e| e.path).collect(),
-            Err(e) => {
-                tracing::warn!(error = %e, "folder watch error");
-                return;
-            }
-        };
-        if paths.is_empty() || self.ignoring() {
+    fn on_batch(self: &Arc<Self>, batch: Batch) {
+        if batch.is_empty() || self.ignoring() {
             return;
         }
         let roots = lock(&self.roots).clone();
-        let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
-        for p in &paths {
-            // Longest root first, so a folder granted inside another wins.
-            let best = roots
+        // Longest root first, so a folder granted inside another wins.
+        let best = |p: &Path| {
+            roots
                 .iter()
                 .filter(|(_, r)| p.starts_with(r))
-                .max_by_key(|(_, r)| r.as_os_str().len());
-            if let Some((id, root)) = best {
-                by_folder.entry(id.clone()).or_default().push(rel(root, p));
+                .max_by_key(|(_, r)| r.as_os_str().len())
+        };
+        let mut lost: HashSet<String> = HashSet::new();
+        if batch.lost_all {
+            lost.extend(roots.iter().map(|(id, _)| id.clone()));
+        }
+        for p in &batch.lost {
+            match best(p) {
+                Some((id, _)) => {
+                    lost.insert(id.clone());
+                }
+                // Reported for a folder above the granted ones.
+                None => lost.extend(
+                    roots
+                        .iter()
+                        .filter(|(_, r)| r.starts_with(p))
+                        .map(|(id, _)| id.clone()),
+                ),
+            }
+        }
+        let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
+        for p in &batch.paths {
+            if let Some((id, root)) = best(p) {
+                let rel = rel(root, p);
+                if is_temporary(&rel) {
+                    continue;
+                }
+                by_folder.entry(id.clone()).or_default().push(rel);
             }
         }
         for (folder_id, mut rels) in by_folder {
+            if lost.contains(&folder_id) {
+                continue;
+            }
             rels.sort();
             rels.dedup();
             rels.retain(|r| !r.is_empty());
-            self.folder_changed(&folder_id, rels);
+            self.folder_changed(&folder_id, rels, false);
+        }
+        for folder_id in lost {
+            tracing::warn!(folder_id = %folder_id, "not every change was reported: rescanning the folder");
+            self.folder_changed(&folder_id, Vec::new(), true);
         }
     }
 
-    fn folder_changed(self: &Arc<Self>, folder_id: &str, rels: Vec<String>) {
+    /// `rescan`: changes were lost, so rescan even without `onChange` rules
+    /// (only a folder that has been scanned before).
+    fn folder_changed(self: &Arc<Self>, folder_id: &str, rels: Vec<String>, rescan: bool) {
         let count = rels.len().max(1) as u32;
         if let Err(e) = self.store.scans_mark_changed(folder_id, count) {
             tracing::warn!(error = %e, "couldn't mark the scan stale");
@@ -133,17 +240,23 @@ impl Ctx {
                 .iter()
                 .any(|r| r.enabled && r.trigger == RuleTrigger::OnChange)
         });
-        if wanted {
-            self.schedule_on_change(folder_id);
+        let rescan = rescan
+            && self
+                .store
+                .scan_latest_for(folder_id)
+                .is_ok_and(|s| s.is_some());
+        if wanted || rescan {
+            self.schedule_on_change(folder_id, rescan);
         }
     }
 
     /// One `onChange` run per folder at a time; changes during a run cause
     /// one more run after it.
-    fn schedule_on_change(self: &Arc<Self>, folder_id: &str) {
+    fn schedule_on_change(self: &Arc<Self>, folder_id: &str, rescan: bool) {
         {
             let mut runs = lock(&self.runs);
             let st = runs.entry(folder_id.to_string()).or_default();
+            st.rescan |= rescan;
             if st.running {
                 st.dirty = true;
                 return;
@@ -153,7 +266,8 @@ impl Ctx {
         let (ctx, id) = (self.clone(), folder_id.to_string());
         std::thread::spawn(move || loop {
             let started = Instant::now();
-            ctx.run_rules(&id, TriggerKind::OnChange, None);
+            let rescan = std::mem::take(&mut lock(&ctx.runs).entry(id.clone()).or_default().rescan);
+            ctx.run_rules(&id, TriggerKind::OnChange, None, rescan);
             let again = {
                 let mut runs = lock(&ctx.runs);
                 let st = runs.entry(id.clone()).or_default();
@@ -171,8 +285,15 @@ impl Ctx {
     }
 
     /// Rescan a folder and preview its triggered rules of `kind` (only
-    /// `only` if given). Blocking.
-    fn run_rules(&self, folder_id: &str, kind: TriggerKind, only: Option<&HashSet<String>>) {
+    /// `only` if given). With `rescan`, rescans even if no rule applies.
+    /// Blocking.
+    fn run_rules(
+        &self,
+        folder_id: &str,
+        kind: TriggerKind,
+        only: Option<&HashSet<String>>,
+        rescan: bool,
+    ) {
         let Some(sink) = self.sink() else { return };
         let rules = match self.store.rules_list() {
             Ok(r) => r,
@@ -193,7 +314,7 @@ impl Ctx {
             })
             .filter(|r| only.is_none_or(|o| r.id.as_ref().is_some_and(|id| o.contains(id))))
             .collect();
-        if picked.is_empty() {
+        if picked.is_empty() && !rescan {
             return;
         }
         let scan_id = match super::scan::rescan_blocking(&self.store, &*sink, &self.jobs, folder_id)
@@ -205,7 +326,9 @@ impl Ctx {
                 return;
             }
         };
-        suggest(&self.store, &*sink, folder_id, &scan_id, &rules, &picked);
+        if !picked.is_empty() {
+            suggest(&self.store, &*sink, folder_id, &scan_id, &rules, &picked);
+        }
     }
 }
 
@@ -262,6 +385,34 @@ pub(crate) fn suggest(
     }
 }
 
+/// File names that are being written or are system clutter: a browser's
+/// partial download, our own temporary copies, editor lock files. Changes to
+/// them alone don't count (a download in progress would otherwise mark the
+/// folder changed and trigger rescans every few seconds). The finished file
+/// appears under its real name, which does count.
+const TEMP_SUFFIXES: &[&str] = &[
+    ".crdownload",
+    ".part",
+    ".partial",
+    ".download",
+    ".tmp",
+    ".fporter-part",
+    ".fporter-tmp",
+];
+const TEMP_NAMES: &[&str] = &[".ds_store", "thumbs.db", "desktop.ini"];
+const TEMP_PREFIXES: &[&str] = &["~$", ".~lock."];
+
+/// Is this path (relative to its root, `/`-separated) a temporary file or
+/// inside one (Safari's `.download` bundles are folders)?
+pub(crate) fn is_temporary(rel: &str) -> bool {
+    rel.split('/').filter(|c| !c.is_empty()).any(|name| {
+        let lower = name.to_lowercase();
+        TEMP_NAMES.contains(&lower.as_str())
+            || TEMP_SUFFIXES.iter().any(|s| lower.ends_with(s))
+            || TEMP_PREFIXES.iter().any(|p| name.starts_with(p))
+    })
+}
+
 fn rel(root: &Path, p: &Path) -> String {
     p.strip_prefix(root)
         .map(|r| {
@@ -285,7 +436,7 @@ impl Drop for PauseGuard {
 
 pub struct WatchService {
     ctx: Arc<Ctx>,
-    debouncer: Mutex<Option<Debouncer<RecommendedWatcher>>>,
+    watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
 impl WatchService {
@@ -300,17 +451,29 @@ impl WatchService {
                 quiet_until: Mutex::new(None),
                 runs: Mutex::new(HashMap::new()),
             }),
-            debouncer: Mutex::new(None),
+            watcher: Mutex::new(None),
         }
     }
 
     /// Start watching and the daily-rule clock. Until then (tests) nothing
     /// is watched and no rule runs on its own.
     pub fn start(&self, sink: Arc<dyn EventSink>) {
+        super::scan::enable_auto_duplicate_check(
+            self.ctx.store.clone(),
+            self.ctx.jobs.clone(),
+            sink.clone(),
+        );
         *lock(&self.ctx.sink) = Some(sink);
-        let ctx = self.ctx.clone();
-        match new_debouncer(DEBOUNCE, move |res| ctx.on_events(res)) {
-            Ok(d) => *lock(&self.debouncer) = Some(d),
+        let (tx, rx) = mpsc::channel();
+        match RecommendedWatcher::new(tx, notify::Config::default()) {
+            Ok(w) => {
+                let ctx = self.ctx.clone();
+                std::thread::Builder::new()
+                    .name("folder-watch".into())
+                    .spawn(move || batch_events(ctx, rx))
+                    .map(|_| *lock(&self.watcher) = Some(w))
+                    .unwrap_or_else(|e| tracing::warn!(error = %e, "folder watching unavailable"));
+            }
             Err(e) => tracing::warn!(error = %e, "folder watching unavailable"),
         }
         self.refresh();
@@ -321,8 +484,10 @@ impl WatchService {
     /// Watch exactly the granted folders (none while `watchFolders` is
     /// off). Call after granting, revoking or changing settings.
     pub fn refresh(&self) {
-        let mut guard = lock(&self.debouncer);
-        let Some(deb) = guard.as_mut() else { return };
+        let mut guard = lock(&self.watcher);
+        let Some(watcher) = guard.as_mut() else {
+            return;
+        };
         let store = &self.ctx.store;
         let on = store
             .settings_get(&fp_core::dto::Settings::defaults(""))
@@ -333,7 +498,7 @@ impl WatchService {
                 .folders_list()
                 .unwrap_or_default()
                 .into_iter()
-                .filter_map(|f| Some((f.id, std::fs::canonicalize(&f.path).ok()?)))
+                .filter_map(|f| Some((f.id, fp_fs::paths::canonicalize(&f.path).ok()?)))
                 .collect()
         } else {
             Vec::new()
@@ -341,13 +506,13 @@ impl WatchService {
         let mut roots = lock(&self.ctx.roots);
         for (id, path) in roots.iter() {
             if !wanted.iter().any(|(w, p)| w == id && p == path) {
-                let _ = deb.watcher().unwatch(path);
+                let _ = watcher.unwatch(path);
             }
         }
         let mut now_watched = Vec::new();
         for (id, path) in wanted {
             let already = roots.iter().any(|(w, p)| *w == id && *p == path);
-            if already || deb.watcher().watch(&path, RecursiveMode::Recursive).is_ok() {
+            if already || watcher.watch(&path, RecursiveMode::Recursive).is_ok() {
                 now_watched.push((id, path));
             } else {
                 tracing::warn!(folder_id = %id, "folder can't be watched");
@@ -404,7 +569,7 @@ fn daily_clock(ctx: Arc<Ctx>) {
                 last.insert(id.clone(), today);
             }
             for f in ctx.store.folders_list().unwrap_or_default() {
-                ctx.run_rules(&f.id, TriggerKind::Daily, Some(&due));
+                ctx.run_rules(&f.id, TriggerKind::Daily, Some(&due), false);
             }
         }
         std::thread::sleep(DAILY_TICK);
@@ -456,9 +621,111 @@ mod tests {
     }
 
     #[test]
+    fn temporary_and_partial_files_are_ignored() {
+        for p in [
+            "video.mp4.crdownload",
+            "Big.ISO.PART",
+            "a/b/file.partial",
+            "song.mp3.download",
+            "photo.jpg.download/photo.jpg",
+            "x.tmp",
+            "sub/copy.fporter-part",
+            "copy.fporter-tmp",
+            ".DS_Store",
+            "pics/Thumbs.db",
+            "desktop.ini",
+            "~$report.docx",
+            "docs/.~lock.sheet.ods#",
+        ] {
+            assert!(is_temporary(p), "{p} should be ignored");
+        }
+        for p in [
+            "video.mp4",
+            "partial notes.txt",
+            "Downloads/report.pdf",
+            "template.dotx",
+            "a~$b.txt",
+            "my.download.folder/x.txt",
+            "",
+        ] {
+            assert!(!is_temporary(p), "{p} should count");
+        }
+    }
+
+    fn paths(paths: Vec<PathBuf>) -> Batch {
+        Batch {
+            paths,
+            ..Batch::default()
+        }
+    }
+
+    #[test]
+    fn dropped_changes_mark_the_folder_stale_and_rescan_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let folder = store.folder_grant(&root, "Docs").unwrap();
+        let other = store
+            .folder_grant(&root.join("never-scanned"), "Other")
+            .unwrap();
+        store
+            .scan_create("scan-1", "op", &folder.id, false)
+            .unwrap();
+        store
+            .scan_complete("scan-1", fp_store::scans::ScanCounts::default())
+            .unwrap();
+        let svc = WatchService::new(store.clone(), Arc::new(JobRegistry::default()));
+        let rec = Arc::new(fp_core::events::Recorder::default());
+        *lock(&svc.ctx.sink) = Some(rec.clone());
+        *lock(&svc.ctx.roots) = vec![
+            (folder.id.clone(), root.clone()),
+            (other.id.clone(), root.join("never-scanned")),
+        ];
+
+        // What FSEvents / inotify send on overflow: no path, "rescan".
+        let mut batch = Batch::default();
+        batch.add(Ok(
+            notify::Event::new(notify::EventKind::Other).set_flag(notify::event::Flag::Rescan)
+        ));
+        batch.add(Ok(
+            notify::Event::new(notify::EventKind::Any).add_path(root.join("b.txt"))
+        ));
+        assert!(batch.lost_all);
+        svc.ctx.on_batch(batch);
+
+        assert!(store.scan_latest_for(&folder.id).unwrap().unwrap().stale);
+        let sent = rec.all(events::FOLDER_CHANGED);
+        assert_eq!(sent.len(), 2, "both watched folders reported changed");
+        // No rules, but the scanned folder is rescanned anyway.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let rescanned = loop {
+            let latest = store.scan_latest_for(&folder.id).unwrap().unwrap();
+            if latest.scan_id != "scan-1" {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(rescanned, "a new scan replaced the stale one");
+        // The never-scanned folder isn't scanned on its own.
+        assert!(store.scan_latest_for(&other.id).unwrap().is_none());
+
+        // A watcher error naming a path counts for that folder only.
+        let mut batch = Batch::default();
+        batch.add(Err(
+            notify::Error::generic("overflow").add_path(root.join("x"))
+        ));
+        assert_eq!(batch.lost, vec![root.join("x")]);
+        assert!(!batch.lost_all);
+    }
+
+    #[test]
     fn changes_inside_watched_folders_mark_scans_stale_and_emit() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
         std::fs::create_dir(root.join("inner")).unwrap();
         let store = Arc::new(Store::open_in_memory().unwrap());
         let outer = store.folder_grant(&root, "Outer").unwrap();
@@ -476,17 +743,11 @@ mod tests {
             (outer.id.clone(), root.clone()),
             (inner.id.clone(), root.join("inner")),
         ];
-        let ev = |p: PathBuf| {
-            notify_debouncer_mini::DebouncedEvent::new(
-                p,
-                notify_debouncer_mini::DebouncedEventKind::Any,
-            )
-        };
-        svc.ctx.on_events(Ok(vec![
-            ev(root.join("inner/a.txt")),
-            ev(root.join("inner/b.txt")),
-            ev(root.join("inner/a.txt")),
-            ev(PathBuf::from("/elsewhere/x")),
+        svc.ctx.on_batch(paths(vec![
+            root.join("inner/a.txt"),
+            root.join("inner/b.txt"),
+            root.join("inner/a.txt"),
+            PathBuf::from("/elsewhere/x"),
         ]));
         let i = store.scan_latest_for(&inner.id).unwrap().unwrap();
         assert!(i.stale);
@@ -498,11 +759,20 @@ mod tests {
         assert_eq!(sent[0]["count"], 2);
         assert_eq!(sent[0]["paths"], serde_json::json!(["a.txt", "b.txt"]));
 
+        // A batch of only temporary files (a download in progress) does nothing.
+        svc.ctx.on_batch(paths(vec![
+            root.join("report.pdf.crdownload"),
+            root.join(".DS_Store"),
+            root.join("inner/~$budget.xlsx"),
+        ]));
+        assert!(!store.scan_latest_for(&outer.id).unwrap().unwrap().stale);
+        assert_eq!(rec.all(events::FOLDER_CHANGED).len(), 1);
+
         // Our own changes are ignored while paused and just after.
         let guard = svc.pause();
-        svc.ctx.on_events(Ok(vec![ev(root.join("c.txt"))]));
+        svc.ctx.on_batch(paths(vec![root.join("c.txt")]));
         drop(guard);
-        svc.ctx.on_events(Ok(vec![ev(root.join("d.txt"))]));
+        svc.ctx.on_batch(paths(vec![root.join("d.txt")]));
         assert!(!store.scan_latest_for(&outer.id).unwrap().unwrap().stale);
         assert_eq!(rec.all(events::FOLDER_CHANGED).len(), 1);
     }
@@ -516,7 +786,7 @@ mod suggest_tests {
     #[test]
     fn triggered_rules_store_suggestions_in_order_and_replace_old_ones() {
         let dir = tempfile::tempdir().unwrap();
-        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("a.pdf"), b"a").unwrap();
         std::fs::write(root.join("b.txt"), b"b").unwrap();
         let store = Store::open_in_memory().unwrap();

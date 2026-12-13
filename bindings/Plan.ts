@@ -24,4 +24,10 @@ needsReplaceConfirmation: boolean, createdAt: string, expiresAt: string,
  * `categorize_preview` only: code projects left out (see
  * `includeProjects`).
  */
-skippedProjects?: number, };
+skippedProjects?: number, 
+/**
+ * Online-only files (iCloud / OneDrive placeholders) left out because
+ * the change would download them: copies, and moves to another drive.
+ * Absent when none were.
+ */
+skippedOnlineOnly?: number, };

@@ -9,7 +9,9 @@ use std::path::PathBuf;
 
 use fp_core::dto::{CopyContext, DuplicateExclusions, DuplicateScope};
 use fp_core::AppError;
-use fp_store::dupes::{folder_set_key, DupGroupRow, DupMember, FolderSetRow, ALL_SET};
+use fp_store::dupes::{
+    folder_set_key, DupFileRow, DupGroupRow, DupKey, DupMember, FolderSetRow, ALL_SET, DIRTY_MAX,
+};
 use fp_store::scans::ScanRecord;
 use fp_store::Store;
 
@@ -105,10 +107,22 @@ pub fn ensure_groups(
     // Two screens asking at once must not both build (seconds on a big
     // scan): the second waits, then finds the groups current.
     let _one = BUILD.lock().unwrap_or_else(|p| p.into_inner());
-    if matches!(store.dup_set_state(&spec.key)?, Some((f, false)) if f == fp) {
+    let state = store.dup_set_state(&spec.key)?;
+    if matches!(&state, Some((f, false)) if *f == fp) {
         return Ok(());
     }
-    build_groups(store, spec, ex, &fp)
+    // Same inputs, only files changed by an applied plan: rebuild just the
+    // groups holding those files when they are known and few.
+    let res = match (&state, store.dup_dirty_take(&spec.key)) {
+        (Some((f, true)), Some(keys)) if *f == fp && keys.len() <= DIRTY_MAX => {
+            update_groups(store, spec, ex, &fp, keys)
+        }
+        _ => build_groups(store, spec, ex, &fp),
+    };
+    if res.is_err() {
+        store.dup_dirty_forget(&spec.key);
+    }
+    res
 }
 
 /// One build at a time (see `ensure_groups`, `ensure_folders`).
@@ -126,25 +140,52 @@ pub(crate) fn group_id(hash: &str) -> String {
     format!("dup-{}", &hash[..hash.len().min(16)])
 }
 
-fn build_groups(
-    store: &Store,
-    spec: &SetSpec,
-    ex: &DuplicateExclusions,
-    fp: &str,
-) -> Result<(), AppError> {
-    let t = std::time::Instant::now();
-    let rows = store.dup_file_rows(&spec.scan_ids())?;
-    let excluder = Excluder::new(ex);
-    let kept = if rows.is_empty() {
-        HashSet::new()
-    } else {
-        store.dup_kept_all()?
-    };
-    // Per scan: root, display name and project folders (loaded lazily).
-    let mut projects: HashMap<String, Projects> = HashMap::new();
-    let mut groups: Vec<DupGroupRow> = Vec::new();
-    let mut members: Vec<DupMember> = Vec::new();
-    for same in rows.chunk_by(|a, b| a.size == b.size && a.hash == b.hash) {
+/// Builds groups from the hashed files of a set.
+struct GroupBuilder<'a> {
+    store: &'a Store,
+    spec: &'a SetSpec,
+    excluder: Excluder,
+    kept: HashSet<(String, u64)>,
+    /// Project folders per scan, loaded when first needed.
+    projects: HashMap<String, Projects>,
+    groups: Vec<DupGroupRow>,
+    members: Vec<DupMember>,
+}
+
+impl<'a> GroupBuilder<'a> {
+    fn new(
+        store: &'a Store,
+        spec: &'a SetSpec,
+        ex: &DuplicateExclusions,
+        rows: &[DupFileRow],
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            store,
+            spec,
+            excluder: Excluder::new(ex),
+            kept: if rows.is_empty() {
+                HashSet::new()
+            } else {
+                store.dup_kept_all()?
+            },
+            projects: HashMap::new(),
+            groups: Vec::new(),
+            members: Vec::new(),
+        })
+    }
+
+    /// Every group in `rows` (sorted by size, hash, then file id).
+    fn add_all(&mut self, rows: &[DupFileRow]) -> Result<(), AppError> {
+        for same in rows.chunk_by(|a, b| a.size == b.size && a.hash == b.hash) {
+            self.add(same)?;
+        }
+        Ok(())
+    }
+
+    /// The group of `same` (files of one content), unless fewer than two
+    /// are left after exclusions.
+    fn add(&mut self, same: &[DupFileRow]) -> Result<(), AppError> {
+        let (spec, excluder) = (self.spec, &self.excluder);
         let live: Vec<_> = same
             .iter()
             .filter(|r| {
@@ -155,17 +196,18 @@ fn build_groups(
             })
             .collect();
         if live.len() < 2 {
-            continue;
+            return Ok(());
         }
         for r in &live {
-            if !projects.contains_key(&r.scan_id) {
-                projects.insert(r.scan_id.clone(), projects_of(store, &r.scan_id)?);
+            if !self.projects.contains_key(&r.scan_id) {
+                let p = projects_of(self.store, &r.scan_id)?;
+                self.projects.insert(r.scan_id.clone(), p);
             }
         }
         let copies: Vec<Copy> = live
             .iter()
             .map(|r| {
-                let p = &projects[&r.scan_id];
+                let p = &self.projects[&r.scan_id];
                 let root_name = spec
                     .scans
                     .iter()
@@ -186,10 +228,11 @@ fn build_groups(
         let first = live[0];
         let id = group_id(&first.hash);
         for (r, c) in live.iter().zip(&copies) {
-            members.push((id.clone(), r.file_id.clone(), context_str(c.context)));
+            self.members
+                .push((id.clone(), r.file_id.clone(), context_str(c.context)));
         }
         let n = live.len() as u32;
-        groups.push(DupGroupRow {
+        self.groups.push(DupGroupRow {
             group_id: id,
             size: first.size,
             hash: first.hash.clone(),
@@ -198,10 +241,25 @@ fn build_groups(
             context: context_str(ctx).into(),
             confidence: confidence_str(conf).into(),
             reason: reason(ctx, &copies),
-            kept: kept.contains(&(first.hash.clone(), first.size)),
+            kept: self.kept.contains(&(first.hash.clone(), first.size)),
             rank: 0,
         });
+        Ok(())
     }
+}
+
+fn build_groups(
+    store: &Store,
+    spec: &SetSpec,
+    ex: &DuplicateExclusions,
+    fp: &str,
+) -> Result<(), AppError> {
+    let t = std::time::Instant::now();
+    let rows = store.dup_file_rows(&spec.scan_ids())?;
+    let mut b = GroupBuilder::new(store, spec, ex, &rows)?;
+    b.add_all(&rows)?;
+    drop(rows);
+    let (mut groups, members) = (b.groups, b.members);
     groups.sort_by(|a, b| {
         b.recoverable
             .cmp(&a.recoverable)
@@ -218,6 +276,31 @@ fn build_groups(
         files = members.len(),
         ms = t.elapsed().as_millis() as u64,
         "duplicate groups built"
+    );
+    Ok(())
+}
+
+/// Rebuild only the groups of `keys` (contents whose files changed); the
+/// store ranks the set again. Gives the same rows as a full build.
+fn update_groups(
+    store: &Store,
+    spec: &SetSpec,
+    ex: &DuplicateExclusions,
+    fp: &str,
+    keys: HashSet<DupKey>,
+) -> Result<(), AppError> {
+    let t = std::time::Instant::now();
+    let keys: Vec<DupKey> = keys.into_iter().collect();
+    let rows = store.dup_file_rows_for(&spec.scan_ids(), &keys)?;
+    let mut b = GroupBuilder::new(store, spec, ex, &rows)?;
+    b.add_all(&rows)?;
+    store.dup_set_update_groups(&spec.key, fp, &keys, &b.groups, &b.members)?;
+    tracing::info!(
+        set = %spec.key,
+        changed = keys.len(),
+        groups = b.groups.len(),
+        ms = t.elapsed().as_millis() as u64,
+        "duplicate groups updated"
     );
     Ok(())
 }

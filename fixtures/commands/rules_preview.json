@@ -31,6 +31,36 @@
       }
     },
     {
+      "name": "online_only_left_out",
+      "request": {
+        "ruleId": "rule-4",
+        "scanId": "scan-5b10e2d4"
+      },
+      "response": {
+        "planId": "plan-c41f0a78",
+        "kind": "rule",
+        "title": "Back up PDFs",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "copy",
+            "fileId": "file-07",
+            "name": "Invoice.pdf",
+            "from": "/Users/alex/Downloads/Invoice.pdf",
+            "to": "/Volumes/Backup/PDFs/Invoice.pdf",
+            "sizeBytes": 88000
+          }
+        ],
+        "actionCount": 1,
+        "conflictCount": 0,
+        "totalBytes": 88000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-12T09:40:00Z",
+        "expiresAt": "2026-12-12T10:10:00Z",
+        "skippedOnlineOnly": 2
+      }
+    },
+    {
       "name": "no_matches",
       "request": {
         "ruleId": "rule-3",

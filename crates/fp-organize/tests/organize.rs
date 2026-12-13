@@ -41,7 +41,7 @@ fn write(root: &Path, rel: &str, body: &[u8]) {
 
 fn fixture(files: &[(&str, &[u8])]) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     for (rel, body) in files {
         write(&root, rel, body);
     }
@@ -60,6 +60,12 @@ fn fixture(files: &[(&str, &[u8])]) -> Fixture {
 }
 
 fn rescan(store: &Store, root: &Path) -> String {
+    rescan_marking(store, root, &[])
+}
+
+/// [`rescan`], recording the files at `online_only` as cloud placeholders
+/// (iCloud / OneDrive files not downloaded), as the scanner would.
+fn rescan_marking(store: &Store, root: &Path, online_only: &[&str]) -> String {
     let folder = match store.folders_list().unwrap().into_iter().next() {
         Some(f) => f,
         None => store.folder_grant(root, "Downloads").unwrap(),
@@ -77,6 +83,9 @@ fn rescan(store: &Store, root: &Path) -> String {
         &mut |_| {},
     )
     .unwrap();
+    for f in &mut found {
+        f.is_placeholder = online_only.contains(&f.rel_path.as_str());
+    }
     store.files_insert(&scan_id, &found).unwrap();
     store
         .scan_complete(
@@ -440,7 +449,7 @@ fn kinds_filter_and_dest_folder() {
     let other = tempfile::tempdir().unwrap();
     let dest = fx
         .store
-        .folder_grant(&fs::canonicalize(other.path()).unwrap(), "Sorted")
+        .folder_grant(&fp_fs::paths::canonicalize(other.path()).unwrap(), "Sorted")
         .unwrap();
     let sp = plan::categorize(
         &fx.store,
@@ -469,15 +478,46 @@ fn undo_refused_when_a_file_changed() {
     write(&fx.root, "Images/b.jpg", b"edited later on");
     let err = undo::check(&fx.store, "op-1").unwrap_err();
     assert_eq!(err.code, ErrorCode::UndoUnavailable);
+    // The History list only runs the quick check (no disk access), so it
+    // still offers Undo; opening the operation runs the full check.
     let row = &history::list(&fx.store, &HistoryListRequest::default())
         .unwrap()
         .items[0];
-    assert!(!row.undoable);
-    assert!(row
+    assert!(row.undoable, "{row:?}");
+    let det = history::detail(&fx.store, &detail_req("op-1")).unwrap();
+    assert!(!det.summary.undoable);
+    assert!(det
+        .summary
         .undo_unavailable_reason
         .as_deref()
         .unwrap()
         .contains("1 file has been"));
+}
+
+#[test]
+fn history_list_quick_check_uses_journal_state_only() {
+    let fx = fixture(&[("a.pdf", b"a"), ("b.jpg", b"b")]);
+    let sp = fx.preview(ConflictPolicy::KeepBoth);
+    fx.apply(&sp.plan.plan_id, false).unwrap();
+    // Every moved file deleted since: the list still offers Undo (it never
+    // looks at the disk), but the full check, detail and Undo refuse.
+    fs::remove_dir_all(fx.root.join("Images")).unwrap();
+    fs::remove_dir_all(fx.root.join("Documents")).unwrap();
+    let row = &history::list(&fx.store, &HistoryListRequest::default())
+        .unwrap()
+        .items[0];
+    assert!(row.undoable && row.undo_unavailable_reason.is_none());
+    let det = history::detail(&fx.store, &detail_req("op-1")).unwrap();
+    assert!(!det.summary.undoable);
+    assert_eq!(
+        undo::check(&fx.store, "op-1").unwrap_err().code,
+        ErrorCode::UndoUnavailable
+    );
+    // Later detail pages reuse the quick check.
+    let mut later = detail_req("op-1");
+    later.page.cursor = Some("o1".into());
+    later.page.limit = Some(1);
+    assert!(history::detail(&fx.store, &later).unwrap().summary.undoable);
 }
 
 #[test]
@@ -601,7 +641,7 @@ fn dup_fixture() -> Fixture {
     let mut near = big.clone();
     near[99_999] = 8; // same size and first 64 KB, different content
     let dir = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     write(&root, "IMG.jpg", &big);
     write(&root, "copies/IMG copy.jpg", &big);
     write(&root, "IMG (1).jpg", &big);
@@ -724,7 +764,7 @@ fn rescan_reuses_hashes_of_unchanged_files_only() {
 #[test]
 fn duplicate_groups_are_paged_and_large_groups_capped() {
     let dir = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     for i in 0..60 {
         write(&root, &format!("many/copy {i:02}.bin"), &[1u8; 1000]);
     }
@@ -1081,6 +1121,83 @@ fn rule_validation() {
             values: vec!["pdf".into()]
         }
     );
+
+    // Names Windows can't open or delete are refused with a reason.
+    for seg in ["CON", "aux.txt", "Lpt1", "nul.tar.gz", "Shots.", "a<b"] {
+        let e = check(rule(starts.clone(), mv(&folder, seg)));
+        assert_eq!(e.code, ErrorCode::InvalidInput, "{seg}");
+        assert!(e.message.starts_with("Check the folder names."), "{seg}");
+    }
+    let e = check(rule(starts.clone(), mv(&folder, "aux")));
+    assert!(e.message.contains("reserved by Windows"), "{}", e.message);
+    for pattern in ["{name}.", "{n}:{name}", "con.{n}"] {
+        let e = check(rule(
+            starts.clone(),
+            RuleAction::Rename {
+                pattern: pattern.into(),
+            },
+        ));
+        assert_eq!(e.code, ErrorCode::InvalidInput, "{pattern}");
+    }
+}
+
+#[test]
+fn rule_results_are_safe_names_everywhere() {
+    // A file a Mac allows, which Windows would refuse to open or delete.
+    let fx = fixture(&[("aux.c", b"1"), ("nul", b"2"), ("ok.txt", b"3")]);
+    let id = save(
+        &fx,
+        &rule(
+            vec![RuleCondition::NameContains {
+                values: vec!["u".into()],
+            }],
+            RuleAction::Rename {
+                pattern: "{name}".into(),
+            },
+        ),
+    );
+    let sp = rule_plan(&fx, &id);
+    let mut to: Vec<String> = sp
+        .plan
+        .actions
+        .iter()
+        .map(|a| {
+            Path::new(a.to.as_deref().unwrap())
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    to.sort();
+    assert_eq!(to, ["aux_.c", "nul_"]);
+    // A rule saved before names were checked is refused with the reason.
+    let folder = fx.store.folders_list().unwrap()[0].id.clone();
+    let mut r = rules::validate(
+        &fx.store,
+        &rule(
+            vec![RuleCondition::Extension {
+                values: vec!["txt".into()],
+            }],
+            RuleAction::Move {
+                dest_folder_id: folder.clone(),
+                destination: vec!["Docs".into()],
+            },
+        ),
+    )
+    .unwrap();
+    r.action = RuleAction::Move {
+        dest_folder_id: folder,
+        destination: vec!["CON".into()],
+    };
+    let id = fx.store.rule_save(&r).unwrap().unwrap().id.unwrap();
+    let req = RulePreviewRequest {
+        rule_id: id,
+        scan_id: fx.scan_id.clone(),
+        conflict_policy: None,
+    };
+    let e = rules::preview(&fx.store, &req).unwrap_err();
+    assert!(e.message.contains("reserved by Windows"), "{}", e.message);
 }
 
 #[test]
@@ -1163,8 +1280,9 @@ fn rule_matching_conditions() {
         rules::render_name("{date} {name}", f("Notes.TXT"), 1),
         format!(
             "{} Notes.TXT",
-            &f("Notes.TXT").item.modified_at.clone().unwrap()[..10]
-        )
+            plan::local_date(f("Notes.TXT").item.modified_at.as_deref().unwrap()).unwrap()
+        ),
+        "local date, like the date folders"
     );
     assert_eq!(
         rules::render_name("Trip_{n}", f("Screenshot 1.png"), 7),
@@ -1184,7 +1302,7 @@ fn move_rule_to_another_folder_then_undo() {
         ("notes.txt", b"3"),
     ]);
     let pics = tempfile::tempdir().unwrap();
-    let pics_root = fs::canonicalize(pics.path()).unwrap();
+    let pics_root = fp_fs::paths::canonicalize(pics.path()).unwrap();
     let dest = fx.store.folder_grant(&pics_root, "Pictures").unwrap();
     write(&pics_root, "Screenshots/Screenshot 2.png", b"existing");
     let id = save(
@@ -1327,7 +1445,7 @@ fn deleted_rule_and_revoked_destination() {
     let other = tempfile::tempdir().unwrap();
     let dest = fx
         .store
-        .folder_grant(&fs::canonicalize(other.path()).unwrap(), "Other")
+        .folder_grant(&fp_fs::paths::canonicalize(other.path()).unwrap(), "Other")
         .unwrap();
     let id = save(
         &fx,
@@ -1990,7 +2108,15 @@ fn cleanup_validates_input_and_keeps_a_duplicate() {
         ErrorCode::NotFound
     );
     let mut bad = cleanup_req(&fx, &["a.txt"], CleanupAction::Archive);
-    for name in ["", "a/b", "..", &"x".repeat(121)] {
+    for name in [
+        "",
+        "a/b",
+        "..",
+        &"x".repeat(121),
+        "CON",
+        "aux.zip",
+        "nul.tar",
+    ] {
         bad.archive_name = Some(name.into());
         let e = file_cleanup::preview(&fx.store, &bad).unwrap_err();
         assert_eq!(e.details.unwrap()["field"], "archiveName", "{name:?}");
@@ -2540,4 +2666,113 @@ fn duplicate_suggestions_follow_groups_and_never_list_the_kept_copy() {
         .items
         .iter()
         .all(|i| i.suggestion_id != all.items[0].suggestion_id));
+}
+
+#[test]
+fn online_only_files_are_never_downloaded_by_a_plan() {
+    let mut fx = fixture(&[
+        ("cloud.pdf", b"stub"),
+        ("local.pdf", b"here"),
+        ("cloud.png", b"stub"),
+    ]);
+    fx.scan_id = rescan_marking(&fx.store, &fx.root, &["cloud.pdf", "cloud.png"]);
+    let folder = fx.store.folders_list().unwrap()[0].id.clone();
+    let pdfs = vec![RuleCondition::Extension {
+        values: vec!["pdf".into()],
+    }];
+    let froms = |sp: &plan::StoredPlan| -> Vec<String> {
+        let mut v: Vec<String> = sp.plan.actions.iter().map(|a| a.name.clone()).collect();
+        v.sort();
+        v
+    };
+
+    // A copy would download it: left out, and the preview says so.
+    let copy = save(
+        &fx,
+        &rule(
+            pdfs.clone(),
+            RuleAction::Copy {
+                dest_folder_id: folder.clone(),
+                destination: vec!["Backup".into()],
+            },
+        ),
+    );
+    let sp = rule_plan(&fx, &copy);
+    assert_eq!(froms(&sp), ["local.pdf"]);
+    assert_eq!(sp.plan.skipped_online_only, Some(1));
+
+    // A move on the same drive is a rename: kept.
+    let mv = save(
+        &fx,
+        &rule(
+            pdfs.clone(),
+            RuleAction::Move {
+                dest_folder_id: folder,
+                destination: vec!["PDFs".into()],
+            },
+        ),
+    );
+    let sp = rule_plan(&fx, &mv);
+    assert_eq!(froms(&sp), ["cloud.pdf", "local.pdf"]);
+    assert_eq!(sp.plan.skipped_online_only, None);
+    let rn = save(
+        &fx,
+        &rule(
+            pdfs,
+            RuleAction::Rename {
+                pattern: "{name}-{n}".into(),
+            },
+        ),
+    );
+    assert_eq!(rule_plan(&fx, &rn).plan.action_count, 2);
+
+    // Organising on the same drive keeps them too.
+    let sp = fx.preview(ConflictPolicy::KeepBoth);
+    assert_eq!(sp.plan.action_count, 3);
+    assert_eq!(sp.plan.skipped_online_only, None);
+}
+
+/// Shift a file's modified time by `secs` (negative: earlier).
+fn shift_mtime(p: &Path, secs: i64) {
+    let m = fs::metadata(p).unwrap().modified().unwrap();
+    let d = std::time::Duration::from_secs(secs.unsigned_abs());
+    let t = if secs < 0 { m - d } else { m + d };
+    fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+#[test]
+fn daylight_saving_on_fat_drives_does_not_make_a_plan_stale() {
+    // FAT/exFAT keep local time: a clock change between preview and apply
+    // moves every file by exactly an hour; 2-second steps round too.
+    let fx = fixture(&[("a.pdf", b"one"), ("b.jpg", b"two"), ("c.mp3", b"3")]);
+    let sp = fx.preview(ConflictPolicy::KeepBoth);
+    shift_mtime(&fx.root.join("a.pdf"), 3600);
+    shift_mtime(&fx.root.join("b.jpg"), -3600);
+    shift_mtime(&fx.root.join("c.mp3"), 2);
+    let done = fx.apply(&sp.plan.plan_id, false).unwrap();
+    assert_eq!(done.succeeded, 3, "{done:?}");
+    // Undo tolerates the same (the files moved back).
+    shift_mtime(&fx.root.join("Documents/a.pdf"), -3600);
+    assert!(undo::check(&fx.store, "op-1").is_ok());
+
+    // Any other difference is a change.
+    let fx = fixture(&[("a.pdf", b"one")]);
+    let sp = fx.preview(ConflictPolicy::KeepBoth);
+    shift_mtime(&fx.root.join("a.pdf"), 3601);
+    assert_eq!(
+        fx.apply(&sp.plan.plan_id, false).unwrap_err().code,
+        ErrorCode::PlanStale
+    );
+    let fx = fixture(&[("a.pdf", b"one")]);
+    let sp = fx.preview(ConflictPolicy::KeepBoth);
+    shift_mtime(&fx.root.join("a.pdf"), 5);
+    assert_eq!(
+        fx.apply(&sp.plan.plan_id, false).unwrap_err().code,
+        ErrorCode::PlanStale
+    );
 }

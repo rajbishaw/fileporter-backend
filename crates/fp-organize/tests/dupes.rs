@@ -10,7 +10,7 @@ use fp_core::dto::*;
 use fp_core::events::Recorder;
 use fp_core::ErrorCode;
 use fp_organize::apply::{self, Env};
-use fp_organize::{cleanup, duplicates, history, plan, undo};
+use fp_organize::{cleanup, duplicates, file_cleanup, history, plan, undo};
 use fp_store::scans::ScanCounts;
 use fp_store::Store;
 use tokio_util::sync::CancellationToken;
@@ -82,13 +82,23 @@ fn scan(store: &Store, root: &Path) -> String {
 
 /// One folder per entry of `trees`, each scanned.
 fn fx(trees: &[&[(&str, Vec<u8>)]]) -> Fx {
-    let store = Store::open_in_memory().unwrap();
-    let mut dirs = vec![];
+    fx_with(Store::open_in_memory().unwrap(), vec![], trees)
+}
+
+/// [`fx`] with the database in a file, so reads use the read-only
+/// connections as in the app.
+fn fx_disk(trees: &[&[(&str, Vec<u8>)]]) -> Fx {
+    let d = tempfile::tempdir().unwrap();
+    let store = Store::open(&d.path().join("fileporter.db")).unwrap();
+    fx_with(store, vec![d], trees)
+}
+
+fn fx_with(store: Store, mut dirs: Vec<tempfile::TempDir>, trees: &[&[(&str, Vec<u8>)]]) -> Fx {
     let mut roots = vec![];
     let mut scans = vec![];
     for files in trees {
         let d = tempfile::tempdir().unwrap();
-        let root = fs::canonicalize(d.path()).unwrap();
+        let root = fp_fs::paths::canonicalize(d.path()).unwrap();
         for (rel, body) in files.iter() {
             write(&root, rel, body);
         }
@@ -332,6 +342,126 @@ fn applied_changes_rebuild_the_groups() {
     assert_eq!(f.page(|_| {}).group_count, 2, "the photo group is gone");
     f.undo(&op);
     assert_eq!(f.page(|_| {}).group_count, 3, "and back after undo");
+}
+
+/// Every group of the set with its files, and the totals, as JSON.
+fn snapshot(f: &Fx, scope: DuplicateScope) -> String {
+    let p = f.page(|r| {
+        r.scope = Some(scope);
+        r.contexts = all_contexts();
+        r.min_size_bytes = Some(0);
+        r.include_kept = Some(true);
+        r.page.limit = Some(200);
+    });
+    serde_json::to_string(&p).unwrap()
+}
+
+/// After a plan, only the changed groups are built again, and the set is
+/// the same as one built from scratch; so is it after undo.
+#[test]
+fn applied_changes_update_their_groups_like_a_full_build() {
+    let mut tree = project_tree();
+    tree.push(("c/photo copy.jpg", bytes(100_000, 1)));
+    tree.push(("d/report.pdf", bytes(90_000, 2)));
+    tree.push(("e/report.pdf", bytes(90_000, 2)));
+    let other = [("photo.jpg", bytes(100_000, 1)), ("z.txt", bytes(10, 6))];
+    let f = fx_disk(&[&tree, &other]);
+    for scope in [DuplicateScope::Scan, DuplicateScope::AllFolders] {
+        f.find(scope, &Default::default());
+    }
+    let full = |scope| {
+        f.store.dup_sets_mark_stale(f.scan_id()).unwrap();
+        snapshot(&f, scope)
+    };
+    let before = [
+        snapshot(&f, DuplicateScope::Scan),
+        snapshot(&f, DuplicateScope::AllFolders),
+    ];
+
+    // Trash a copy from the two biggest groups.
+    let p = f.page(|r| r.contexts = all_contexts());
+    let ids: Vec<String> = p.items[..2].iter().map(|g| g.files[1].id.clone()).collect();
+    let sp = duplicates::preview(
+        &f.store,
+        &DuplicatesPreviewRequest {
+            scan_id: f.scan_id().into(),
+            file_ids: ids,
+            action: DuplicateAction::Trash,
+            scope: None,
+        },
+    )
+    .unwrap();
+    let (op, _) = f.apply(&sp).unwrap();
+    for scope in [DuplicateScope::Scan, DuplicateScope::AllFolders] {
+        assert_eq!(
+            f.store
+                .dup_set_state(if scope == DuplicateScope::Scan {
+                    f.scan_id()
+                } else {
+                    "all"
+                })
+                .unwrap()
+                .map(|s| s.1),
+            Some(true)
+        );
+        let updated = snapshot(&f, scope);
+        assert_eq!(updated, full(scope), "{scope:?}: same as a full build");
+    }
+    assert_ne!(snapshot(&f, DuplicateScope::Scan), before[0]);
+
+    f.undo(&op);
+    assert_eq!(
+        snapshot(&f, DuplicateScope::Scan),
+        before[0],
+        "undo brings it back"
+    );
+    assert_eq!(snapshot(&f, DuplicateScope::AllFolders), before[1]);
+    assert_eq!(full(DuplicateScope::Scan), before[0]);
+}
+
+/// Removing a project's marker file changes other groups' context, so
+/// the groups are built again whole.
+#[test]
+fn removing_a_project_marker_rebuilds_every_group() {
+    let f = fx_disk(&[&project_tree()]);
+    f.find(DuplicateScope::Scan, &Default::default());
+    let logo = |f: &Fx| {
+        f.page(|r| r.contexts = Some(vec![CopyContext::Project, CopyContext::User]))
+            .items
+            .into_iter()
+            .find(|g| g.files[0].name == "logo.png")
+            .unwrap()
+            .reason
+    };
+    assert_eq!(
+        logo(&f),
+        "2 copies of logo.png in 2 different code projects"
+    );
+    let marker = f
+        .store
+        .files_for_scan(f.scan_id())
+        .unwrap()
+        .into_iter()
+        .find(|x| x.rel_path == "web/package.json")
+        .unwrap();
+    let sp = file_cleanup::preview(
+        &f.store,
+        &CleanupPreviewRequest {
+            scan_id: f.scan_id().into(),
+            file_ids: vec![marker.item.id],
+            action: CleanupAction::Trash,
+            dest_folder_id: None,
+            archive_name: None,
+        },
+    )
+    .unwrap();
+    f.apply(&sp).unwrap();
+    assert!(!f.exists("web/package.json"));
+    let after = logo(&f);
+    assert_ne!(after, "2 copies of logo.png in 2 different code projects");
+    let now = snapshot(&f, DuplicateScope::Scan);
+    f.store.dup_sets_mark_stale(f.scan_id()).unwrap();
+    assert_eq!(now, snapshot(&f, DuplicateScope::Scan));
 }
 
 // --------------------------------------------------------- keep policy
@@ -622,6 +752,24 @@ fn regenerable_folders_list_preview_apply_and_undo() {
         3,
         "records follow the restore"
     );
+    // History shows the folder clean-up as undone, not "moved, changed or
+    // replaced since".
+    let orig = history::list(&f.store, &Default::default())
+        .unwrap()
+        .items
+        .into_iter()
+        .find(|o| o.operation_id == op)
+        .unwrap();
+    assert_eq!(orig.status, OperationStatus::Undone, "{orig:?}");
+    assert!(!orig.undoable);
+    assert!(f
+        .store
+        .journal_rows(&op)
+        .unwrap()
+        .iter()
+        .all(|r| r.status == ItemOutcome::Undone));
+    let e = undo::check(&f.store, &op).unwrap_err();
+    assert_eq!(e.message, "This was already undone.");
 }
 
 #[test]
@@ -809,4 +957,100 @@ fn cross_folder_scope_finds_and_removes_safely() {
     f.undo(&op);
     assert!(f.roots[1].join("Saved/photo.jpg").exists());
     assert_eq!(f.page(all).group_count, 1);
+}
+
+// ------------------------------------------------- replace keeps rows right
+
+/// Group membership as sorted path lists, for comparing two builds.
+fn group_paths(p: &DuplicatesPage) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = p
+        .items
+        .iter()
+        .map(|g| {
+            let mut v: Vec<String> = g.files.iter().map(|f| f.path.clone()).collect();
+            v.sort();
+            v
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn replace_moves_the_row_and_duplicate_groups_follow() {
+    let tree: Vec<(&str, Vec<u8>)> = vec![
+        ("photo.jpg", bytes(100_000, 1)),
+        ("Images/photo.jpg", bytes(100_000, 2)),
+        ("keep/new.bin", bytes(100_000, 1)),
+        ("keep/old.bin", bytes(100_000, 2)),
+    ];
+    let mut f = fx_disk(&[&tree]);
+    f.find(DuplicateScope::Scan, &Default::default());
+    assert_eq!(f.page(|_| {}).group_count, 2);
+
+    let sp = plan::categorize(
+        &f.store,
+        &CategorizePreviewRequest {
+            scan_id: f.scan_id().into(),
+            kinds: Some(vec![FileKind::Image]),
+            conflict_policy: Some(ConflictPolicy::Replace),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(sp.plan.needs_replace_confirmation);
+    let sp = plan::StoredPlan::load(&f.store, &sp.plan.plan_id).unwrap();
+    apply::check_ready(&f.store, &sp, true).unwrap();
+    assert!(f.store.plan_take(&sp.plan.plan_id).unwrap());
+    let done = f.run(|env| apply::apply(env, "op-r", &sp, &CancellationToken::new()));
+    assert_eq!(done.succeeded, 1, "{done:?}");
+    assert_eq!(fs::read(f.root().join("Images/photo.jpg")).unwrap()[0], 1);
+
+    let rows = f.store.files_for_scan(f.scan_id()).unwrap();
+    let at = |rel: &str| {
+        rows.iter()
+            .filter(|r| r.rel_path == rel)
+            .collect::<Vec<_>>()
+    };
+    assert!(at("photo.jpg").is_empty(), "no ghost at the old path");
+    let dst = at("Images/photo.jpg");
+    assert_eq!(dst.len(), 1);
+    let new_hash = &at("keep/new.bin")[0].content_hash;
+    assert!(new_hash.is_some());
+    assert_eq!(dst[0].item.size_bytes, 100_000);
+    assert_eq!(&dst[0].content_hash, new_hash, "the moved file's hash");
+
+    // The incrementally rebuilt groups are what a whole rebuild finds.
+    let after = group_paths(&f.page(|_| {}));
+    let want = vec![vec![
+        f.root()
+            .join("Images/photo.jpg")
+            .to_string_lossy()
+            .into_owned(),
+        f.root().join("keep/new.bin").to_string_lossy().into_owned(),
+    ]];
+    assert_eq!(after, want);
+    f.store.dup_sets_mark_stale(f.scan_id()).unwrap();
+    assert_eq!(group_paths(&f.page(|_| {})), want, "a whole rebuild agrees");
+    let undo_store_rows = f.store.files_for_scan(f.scan_id()).unwrap().len();
+
+    // Undo restores the replaced file's row (parked, not lost).
+    let u = f.undo("op-r");
+    assert_eq!(u.status, OperationStatus::Completed, "{u:?}");
+    let rows = f.store.files_for_scan(f.scan_id()).unwrap();
+    assert_eq!(rows.len(), undo_store_rows + 1);
+    let at = |rel: &str| {
+        rows.iter()
+            .filter(|r| r.rel_path == rel)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at("photo.jpg").len(), 1);
+    let back = at("Images/photo.jpg");
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].content_hash, at("keep/old.bin")[0].content_hash);
+    assert_eq!(f.page(|_| {}).group_count, 2);
+
+    f.rescan();
+    f.find(DuplicateScope::Scan, &Default::default());
+    assert_eq!(f.page(|_| {}).group_count, 2);
 }

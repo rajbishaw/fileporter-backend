@@ -220,10 +220,8 @@ pub fn regenerable_list(store: &Store, scan_id: &str) -> Result<RegenerableFolde
 fn rel_of(root: &Path, raw: &str) -> Option<String> {
     let p = Path::new(raw.trim());
     let rel = if p.is_absolute() {
-        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        canon
-            .strip_prefix(root)
-            .ok()?
+        let canon = fp_fs::paths::resolve_lenient(p);
+        fp_fs::paths::strip_root(&canon, root)?
             .components()
             .map(|c| c.as_os_str().to_string_lossy().into_owned())
             .collect::<Vec<_>>()

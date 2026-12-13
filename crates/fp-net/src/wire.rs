@@ -21,6 +21,16 @@
 //! - `ResumeRequest` instead of `Offer` (receiver to sender): please resume
 //!   now; answered with `OfferReply { accept: true }` or `Reject`.
 //!
+//! Protocol 3 adds:
+//! - `OfferPart` before `Offer`: an offer too big for one frame (tens of
+//!   thousands of files) is sent in parts; the receiver joins them. A peer
+//!   older than 3 can't take such an offer, so the sender stops with "update
+//!   the other computer" instead of sending a frame it would refuse.
+//! - `FileProblem`: the sender couldn't send a file as offered (it changed
+//!   while being sent, it's open in another app, ...). Sent instead of
+//!   `FileFailed`, or in place of `FileEnd` part-way through a file; the
+//!   receiver drops that file and carries on with the rest.
+//!
 //! New messages are only ever appended to `Msg`, so older variants keep
 //! their encoding.
 
@@ -32,6 +42,12 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const CHUNK: usize = 256 * 1024;
 /// Largest frame accepted (a chunk plus framing; offers are bounded too).
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+/// Target size of one part of a split offer (well under [`MAX_FRAME`]).
+pub const OFFER_PART_BYTES: usize = 2 * 1024 * 1024;
+/// Most offer data (all parts together) a receiver accepts.
+pub const MAX_OFFER_BYTES: usize = 128 * 1024 * 1024;
+/// First protocol version that understands `OfferPart` and `FileProblem`.
+pub const PROTOCOL_PARTS: u32 = 3;
 
 /// Where an interrupted file can continue: the receiver has `offset` bytes
 /// of file `id`, and `blake3` is the hash of exactly those bytes.
@@ -82,6 +98,20 @@ pub struct Offer {
     pub title: String,
     pub items: Vec<WireItem>,
     pub files: Vec<WireFile>,
+}
+
+/// Why the sender couldn't send a file as offered (protocol 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileProblem {
+    /// It changed (size or content) after it was offered or while it was
+    /// being sent.
+    Changed,
+    /// It's open in another app that doesn't let others read it.
+    Locked,
+    /// It was moved or deleted.
+    Missing,
+    /// Any other read error.
+    Unreadable,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,6 +178,72 @@ pub enum Msg {
     ResumeRequest {
         transfer_id: String,
     },
+    // ---- protocol 3 (append only) ----
+    /// Sender: more items and files of the `Offer` that follows.
+    OfferPart {
+        items: Vec<WireItem>,
+        files: Vec<WireFile>,
+    },
+    /// Sender: file `id` can't be sent as offered; the receiver drops it
+    /// (including any part already received) and carries on.
+    FileProblem {
+        id: u32,
+        problem: FileProblem,
+    },
+}
+
+/// Bytes `v` takes in postcard, if it can be encoded.
+pub fn encoded_len<T: Serialize>(v: &T) -> Option<usize> {
+    postcard::experimental::serialized_size(v).ok()
+}
+
+/// Split an offer into `OfferPart` messages followed by the final `Offer`,
+/// each about `budget` bytes at most. A small offer comes back as just the
+/// `Offer`.
+pub fn split_offer(offer: Offer, budget: usize) -> Vec<Msg> {
+    fn chunks<T: Serialize>(all: Vec<T>, budget: usize) -> Vec<Vec<T>> {
+        let mut out = vec![Vec::new()];
+        let mut used = 0;
+        for v in all {
+            // Varint length prefixes add a few bytes per entry.
+            let n = encoded_len(&v).unwrap_or(budget) + 8;
+            if used + n > budget && !out.last().is_some_and(Vec::is_empty) {
+                out.push(Vec::new());
+                used = 0;
+            }
+            used += n;
+            out.last_mut().expect("never empty").push(v);
+        }
+        out
+    }
+    let Offer {
+        transfer_id,
+        title,
+        items,
+        files,
+    } = offer;
+    let mut item_parts = chunks(items, budget);
+    let mut file_parts = chunks(files, budget);
+    let last_items = item_parts.pop().unwrap_or_default();
+    let last_files = file_parts.pop().unwrap_or_default();
+    let mut msgs: Vec<Msg> = item_parts
+        .into_iter()
+        .map(|items| Msg::OfferPart {
+            items,
+            files: Vec::new(),
+        })
+        .collect();
+    msgs.extend(file_parts.into_iter().map(|files| Msg::OfferPart {
+        items: Vec::new(),
+        files,
+    }));
+    msgs.push(Msg::Offer(Offer {
+        transfer_id,
+        title,
+        items: last_items,
+        files: last_files,
+    }));
+    msgs
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -327,6 +423,86 @@ mod v2_tests {
             [6, 5]
         );
         assert_eq!(postcard::to_stdvec(&Msg::Ping).unwrap(), [13]);
+        // Protocol 3 appended after protocol 2's last message.
+        assert_eq!(
+            postcard::to_stdvec(&Msg::ResumeRequest {
+                transfer_id: String::new()
+            })
+            .unwrap(),
+            [18, 0]
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Msg::FileProblem {
+                id: 1,
+                problem: FileProblem::Locked
+            })
+            .unwrap(),
+            [20, 1, 1]
+        );
+    }
+
+    /// A 120,000-file offer (far over one frame) splits into parts that each
+    /// fit, and joins back into the same offer.
+    #[tokio::test]
+    async fn huge_offers_split_into_frames_and_join_back() {
+        let files: Vec<WireFile> = (0..120_000u32)
+            .map(|i| WireFile {
+                id: i,
+                rel_path: format!(
+                    "Photos/Holiday 2024 in the mountains/Day {}/IMG_{i:06}-a-fairly-long-name.jpeg",
+                    i % 30
+                ),
+                size_bytes: 3_000_000 + u64::from(i),
+            })
+            .collect();
+        let items = vec![WireItem {
+            name: "Photos".into(),
+            is_folder: true,
+            file_count: 120_000,
+            size_bytes: 1 << 40,
+        }];
+        let offer = Offer {
+            transfer_id: "tx-big".into(),
+            title: "Photos".into(),
+            items: items.clone(),
+            files: files.clone(),
+        };
+        assert!(encoded_len(&Msg::Offer(offer.clone())).unwrap() > MAX_FRAME);
+        let msgs = split_offer(offer.clone(), OFFER_PART_BYTES);
+        assert!(msgs.len() > 2, "{} parts", msgs.len());
+        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let writer = tokio::spawn(async move {
+            for m in &msgs {
+                write_msg(&mut a, m).await.unwrap();
+            }
+        });
+        let (mut got_items, mut got_files) = (Vec::new(), Vec::new());
+        let last = loop {
+            match read_msg(&mut b).await.unwrap() {
+                Msg::OfferPart { items, files } => {
+                    got_items.extend(items);
+                    got_files.extend(files);
+                }
+                Msg::Offer(o) => break o,
+                other => panic!("unexpected {other:?}"),
+            }
+        };
+        writer.await.unwrap();
+        got_items.extend(last.items);
+        got_files.extend(last.files);
+        assert_eq!(last.transfer_id, "tx-big");
+        assert_eq!(got_items, items);
+        assert_eq!(got_files, files);
+
+        // A small offer stays one message.
+        let small = Offer {
+            files: files[..3].to_vec(),
+            ..offer
+        };
+        assert_eq!(
+            split_offer(small.clone(), OFFER_PART_BYTES),
+            vec![Msg::Offer(small)]
+        );
     }
 
     #[tokio::test]

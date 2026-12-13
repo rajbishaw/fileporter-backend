@@ -12,7 +12,7 @@ impl Store {
     /// Current settings, or `defaults` if none were saved yet.
     pub fn settings_get(&self, defaults: &Settings) -> StoreResult<Settings> {
         let raw: Option<String> = self
-            .conn()
+            .read()
             .query_row(
                 "SELECT value FROM settings WHERE key = ?1",
                 params![KEY],

@@ -7,11 +7,11 @@ use fp_core::dto::{
     ActionKind, ConflictPolicy, PlanKind, Rule, RuleAction, RuleCondition, RuleMatch,
     RulePreviewRequest, RuleTrigger,
 };
-use fp_core::{time, AppError, ErrorCode};
+use fp_core::{names, time, AppError, ErrorCode};
 use fp_store::files::FileRecord;
 use fp_store::Store;
 
-use crate::plan::{completed_scan, dest_folder, key, Builder, StoredPlan, PLAN_TTL};
+use crate::plan::{completed_scan, dest_folder, key, local_date, Builder, StoredPlan, PLAN_TTL};
 
 /// How long an automatic suggestion (from a triggered rule) stays open.
 pub const SUGGESTION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -30,16 +30,14 @@ fn bad(field: &str, msg: &str) -> AppError {
     AppError::invalid_input(msg).with_details(serde_json::json!({ "field": field }))
 }
 
-/// A folder or file name segment a rule may create.
-fn safe_segment(s: &str) -> bool {
+/// What's wrong with a folder or file name segment a rule may create (see
+/// [`fp_core::names`]), or `None`.
+fn segment_problem(s: &str) -> Option<&'static str> {
     let t = s.trim();
-    !t.is_empty()
-        && t != "."
-        && t != ".."
-        && t.len() <= 255
-        && !t.chars().any(|c| {
-            matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
-        })
+    if t.len() > 255 {
+        return Some("A name can be at most 255 characters.");
+    }
+    names::problem(t)
 }
 
 /// Check a rule before saving or previewing; returns it tidied (trimmed
@@ -113,19 +111,13 @@ pub fn validate(store: &Store, rule: &Rule) -> Result<Rule, AppError> {
                 )
                 .with_details(serde_json::json!({ "field": "action" }))
             })?;
-            if !destination.iter().all(|s| safe_segment(s)) {
-                return Err(bad(
-                    "action",
-                    "Folder names can't be empty or contain / \\ : * ? \" < > |.",
-                ));
+            if let Some(msg) = destination.iter().find_map(|s| segment_problem(s)) {
+                return Err(bad("action", &format!("Check the folder names. {msg}")));
             }
         }
         RuleAction::Rename { pattern } => {
-            if !safe_segment(pattern) {
-                return Err(bad(
-                    "action",
-                    "The new name can't be empty or contain / \\ : * ? \" < > |.",
-                ));
+            if let Some(msg) = segment_problem(pattern) {
+                return Err(bad("action", &format!("Check the new name. {msg}")));
             }
             if !["{name}", "{n}", "{date}"]
                 .iter()
@@ -178,8 +170,10 @@ pub fn matches(rule: &Rule, f: &FileRecord, now: SystemTime) -> bool {
 }
 
 /// New name from a rename pattern: `{name}` (without extension), `{ext}`,
-/// `{date}` (modified, YYYY-MM-DD) and `{n}` (1, 2, …). The extension is
-/// kept when the pattern doesn't place `{ext}` itself.
+/// `{date}` (modified, YYYY-MM-DD in local time, like the date folders) and
+/// `{n}` (1, 2, …). The extension is kept when the pattern doesn't place
+/// `{ext}` itself. The result is made safe as a name on every system
+/// ([`names::sanitize`]): a file `aux.c` renamed `{name}` becomes `aux_.c`.
 pub fn render_name(pattern: &str, f: &FileRecord, n: u32) -> String {
     // Keep the extension as written ("TXT" stays "TXT").
     let known = f.item.extension.clone().unwrap_or_default();
@@ -193,7 +187,7 @@ pub fn render_name(pattern: &str, f: &FileRecord, n: u32) -> String {
         .item
         .modified_at
         .as_deref()
-        .map(|d| d[..d.len().min(10)].to_string())
+        .and_then(local_date)
         .unwrap_or_else(|| "undated".into());
     let mut out = pattern
         .replace("{name}", &stem)
@@ -203,7 +197,7 @@ pub fn render_name(pattern: &str, f: &FileRecord, n: u32) -> String {
     if !pattern.contains("{ext}") && !ext.is_empty() {
         out = format!("{out}.{ext}");
     }
-    out.trim().to_string()
+    names::sanitize(out.trim())
 }
 
 pub fn preview(store: &Store, req: &RulePreviewRequest) -> Result<StoredPlan, AppError> {
@@ -294,7 +288,7 @@ fn build(
             (RuleAction::Rename { pattern }, _) => {
                 n += 1;
                 let new = render_name(pattern, &f, n);
-                if new == f.item.name || !safe_segment(&new) {
+                if new == f.item.name || segment_problem(&new).is_some() {
                     continue;
                 }
                 src.with_file_name(new)
@@ -308,6 +302,9 @@ fn build(
             }
             _ => continue,
         };
+        if b.skip_online_only(&f, kind, &src, &dst) {
+            continue;
+        }
         b.add(&f, kind, src, Some(dst));
     }
     b.finish_with_ttl(

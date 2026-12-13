@@ -851,6 +851,11 @@ async fn send_accepted(a: &Side, b: &Side, paths: &[PathBuf]) -> String {
     tid
 }
 
+/// The hidden partial file a receiver writes `rel` (under `dir`) to.
+fn part_of(dir: &Path, rel: &str) -> PathBuf {
+    fp_net::paths::part_path(&std::fs::canonicalize(dir).unwrap().join(rel))
+}
+
 fn no_parts(dir: &Path) {
     let parts: Vec<_> = walk(dir)
         .into_iter()
@@ -986,7 +991,7 @@ async fn sender_restart_then_resume() {
     assert_eq!(st["reason"], "appClosed", "{st}");
     let st = wait_state(&b, &tid, "interrupted").await;
     assert_eq!(st["reason"], "peerQuit", "{st}");
-    assert!(b.downloads.join("movie.mov.fporter-part").exists());
+    assert!(part_of(&b.downloads, "movie.mov").exists());
 
     // Restarted: same identity, database and resume data.
     let a2 = Node::start(NodeConfig {
@@ -1065,7 +1070,7 @@ async fn tampered_partial_file_is_caught_and_restarts() {
     write(&dir.join("x.bin"), &pattern(6 * MB, 2));
     let tid = interrupted_in_second_file(&a, &b, &dir).await;
 
-    let part = b.downloads.join("d/x.bin.fporter-part");
+    let part = part_of(&b.downloads, "d/x.bin");
     let mut bytes = std::fs::read(&part).unwrap();
     assert!(bytes.len() > 1000, "partial data kept: {}", bytes.len());
     bytes[500] ^= 0xFF;
@@ -1130,7 +1135,7 @@ async fn cancel_or_expiry_while_interrupted_deletes_partials() {
 
     // The sender cancels: both sides end cancelled, the partial file goes.
     let tid = interrupted_in_second_file(&a, &b, &dir).await;
-    let part = b.downloads.join("d/x.bin.fporter-part");
+    let part = part_of(&b.downloads, "d/x.bin");
     assert!(part.exists());
     a.node.transfer_cancel(&tid);
     wait_state(&a, &tid, "cancelled").await;
@@ -1272,4 +1277,292 @@ async fn protocol_1_peer_still_sends_and_receives() {
         std::fs::read(a.downloads.join("from-old.bin")).unwrap(),
         b"hello"
     );
+}
+
+// ------------------------------------------------- per-file outcomes (S1, S6)
+
+/// The final error a side recorded for a transfer.
+fn final_error(s: &Side, tid: &str) -> fp_core::AppError {
+    s.store
+        .transfer_get(tid)
+        .unwrap()
+        .unwrap()
+        .error
+        .expect("an error")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_growing_while_sent_fails_alone() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("logs");
+    let grow = dir.join("a-growing.log");
+    write(&grow, &pattern(4 * MB, 1));
+    write(&dir.join("b-after.txt"), b"still arrives");
+    a.node.set_bandwidth_limit_kbps(16_000); // 2 MB/s, to append mid-way
+    let tid = send_accepted(&a, &b, std::slice::from_ref(&dir)).await;
+    wait_for(&b, ev::TRANSFER_PROGRESS, |v| {
+        v["transferId"] == tid.as_str() && v["bytesDone"].as_u64() > Some(MB as u64)
+    })
+    .await;
+    // A log being written to.
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&grow)
+            .unwrap();
+        f.write_all(&pattern(MB, 9)).unwrap();
+    }
+    let st = wait_state(&a, &tid, "failed").await;
+    assert_eq!(st["error"]["code"], "E_INTEGRITY_FAILED", "{st}");
+    let msg = st["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("changed while it was being sent"), "{msg}");
+    assert!(!msg.contains("different version"), "{msg}");
+    assert_eq!(
+        st["error"]["details"]["failedFiles"][0]["reason"],
+        "changed"
+    );
+    let st = wait_state(&b, &tid, "failed").await;
+    assert!(
+        st["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("changed while"),
+        "{st}"
+    );
+    // The connection carried on: the next file arrived; the changed one
+    // left nothing behind.
+    assert_eq!(
+        std::fs::read(b.downloads.join("logs/b-after.txt")).unwrap(),
+        b"still arrives"
+    );
+    assert!(!b.downloads.join("logs/a-growing.log").exists());
+    no_parts(&b.downloads);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_or_unreadable_files_before_sending_fail_alone() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("docs");
+    write(&dir.join("a-saved-again.txt"), b"version 1");
+    write(&dir.join("b-locked.txt"), b"secret");
+    write(&dir.join("c-fine.txt"), b"fine");
+    let sel = a
+        .node
+        .add_selection(Selection::build(std::slice::from_ref(&dir)).unwrap())
+        .selection_id
+        .unwrap();
+    // Saved again (longer) after it was picked, and one can't be read.
+    std::fs::write(dir.join("a-saved-again.txt"), b"version 2, longer").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("b-locked.txt"),
+            std::fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+    }
+    let tid = a
+        .node
+        .send(b.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    wait_for(&b, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == tid.as_str()
+    })
+    .await;
+    b.node.transfer_accept(&tid, b.downloads.clone()).unwrap();
+    let st = wait_state(&a, &tid, "failed").await;
+    wait_state(&b, &tid, "failed").await;
+    assert_eq!(
+        std::fs::read(b.downloads.join("docs/c-fine.txt")).unwrap(),
+        b"fine"
+    );
+    assert!(!b.downloads.join("docs/a-saved-again.txt").exists());
+    let e = final_error(&a, &tid);
+    assert!(e.message.contains("changed while"), "{}", e.message);
+    let reasons: Vec<String> = st["error"]["details"]["failedFiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["reason"].as_str().unwrap().to_string())
+        .collect();
+    assert!(reasons.contains(&"changed".to_string()), "{reasons:?}");
+    #[cfg(unix)]
+    if !b.downloads.join("docs/b-locked.txt").exists() {
+        // (Root can read anything; otherwise it's reported as unreadable.)
+        assert!(reasons.contains(&"unreadable".to_string()), "{reasons:?}");
+        assert!(e.message.contains("couldn't be read"), "{}", e.message);
+        let r = final_error(&b, &tid);
+        assert!(r.message.contains("on Studio Mac"), "{}", r.message);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(
+            dir.join("b-locked.txt"),
+            std::fs::Permissions::from_mode(0o644),
+        );
+    }
+    no_parts(&b.downloads);
+}
+
+// ------------------------------------------------------------ names (S4, W4, M2)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn awkward_names_arrive_cleaned_instead_of_refusing_the_offer() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("odd");
+    let long = format!("{}.jpg", "n".repeat(250)); // 254: no room for ".fporter-part"
+    for (name, body) in [
+        ("a:b.txt", "colon"),
+        ("a_b.txt", "underscore"),
+        ("con.txt", "device name"),
+        (long.as_str(), "long"),
+    ] {
+        write(&dir.join(name), body.as_bytes());
+    }
+    let tid = send_accepted(&a, &b, std::slice::from_ref(&dir)).await;
+    wait_state(&a, &tid, "completed").await;
+    wait_state(&b, &tid, "completed").await;
+    let got = |n: &str| std::fs::read_to_string(b.downloads.join("odd").join(n)).unwrap();
+    assert_eq!(got("a_b.txt"), "colon");
+    assert_eq!(got("a_b (2).txt"), "underscore");
+    assert_eq!(got("_con.txt"), "device name");
+    assert_eq!(got(&long), "long");
+    no_parts(&b.downloads);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn decomposed_names_arrive_composed() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let nfd = "Re\u{301}sume\u{301}.pdf";
+    write(&src.path().join(nfd), b"cv");
+    let tid = send_accepted(&a, &b, &[src.path().join(nfd)]).await;
+    wait_state(&b, &tid, "completed").await;
+    let names: Vec<String> = std::fs::read_dir(&b.downloads)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["Résumé.pdf"], "stored in NFC");
+    assert_eq!(names[0].chars().count(), 10);
+}
+
+// --------------------------------------------------------- big offers (S5)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn offers_in_parts_arrive_whole_and_old_peers_get_a_clear_error() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("many");
+    for i in 0..300 {
+        write(
+            &dir.join(format!("sub{}/file-{i:04}.txt", i % 7)),
+            format!("{i}").as_bytes(),
+        );
+    }
+    // Offers over 2 KB go in parts (about 20 here), as a 100,000-file one would.
+    a.node.set_offer_split_at(2048);
+    let tid = send_accepted(&a, &b, std::slice::from_ref(&dir)).await;
+    let incoming = b
+        .events
+        .all(ev::TRANSFER_INCOMING)
+        .into_iter()
+        .find(|v| v["transferId"] == tid.as_str())
+        .unwrap();
+    assert_eq!(incoming["fileCount"], 300);
+    wait_state(&a, &tid, "completed").await;
+    wait_state(&b, &tid, "completed").await;
+    assert_eq!(walk(&b.downloads.join("many")).len(), 300);
+    assert_eq!(
+        std::fs::read_to_string(b.downloads.join("many/sub3/file-0297.txt")).unwrap(),
+        "297"
+    );
+
+    // A receiver that only speaks protocol 1 can't take it: a clear
+    // "update" error, not a dropped connection.
+    b.node.set_legacy_protocol(true);
+    let sel = a
+        .node
+        .add_selection(Selection::build(std::slice::from_ref(&dir)).unwrap())
+        .selection_id
+        .unwrap();
+    let tid = a
+        .node
+        .send(b.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    let st = wait_state(&a, &tid, "failed").await;
+    assert_eq!(st["error"]["code"], "E_PROTOCOL_MISMATCH", "{st}");
+    assert!(
+        st["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Update FilePorter"),
+        "{st}"
+    );
+}
+
+// ------------------------------------------------------- graceful quit (S7)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn graceful_quit_saves_the_exact_place() {
+    let (a, b) = paired().await;
+    fast(&a, Duration::from_secs(3600));
+    let src = tempfile::tempdir().unwrap();
+    let big = pattern(6 * MB, 3);
+    write(&src.path().join("video.mov"), &big);
+    a.node.set_bandwidth_limit_kbps(16_000);
+    let tid = send_accepted(&a, &b, &[src.path().join("video.mov")]).await;
+    wait_for(&b, ev::TRANSFER_PROGRESS, |v| {
+        v["transferId"] == tid.as_str() && v["bytesDone"].as_u64() > Some(MB as u64)
+    })
+    .await;
+    // The receiving app quits.
+    let t0 = Instant::now();
+    b.node.shutdown_gracefully(Duration::from_secs(2)).await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "quitting never hangs"
+    );
+    let st = b.store.transfer_get(&tid).unwrap().unwrap();
+    assert_eq!(st.state, TransferState::Interrupted);
+    let rec = b.store.resume_get(&tid).unwrap().expect("resume data");
+    // Saved where it stopped, not at the last 64 MB checkpoint (0 here).
+    assert!(rec.current_offset >= MB as u64, "{}", rec.current_offset);
+    let part = part_of(&b.downloads, "video.mov");
+    assert_eq!(std::fs::metadata(&part).unwrap().len(), rec.current_offset);
+    let st = wait_state(&a, &tid, "interrupted").await;
+    assert_eq!(st["reason"], "peerQuit", "{st}");
+}
+
+// --------------------------------------------------- firewall hint (S3)
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn firewall_hint_after_finding_nobody() {
+    let a = side("Lonely PC").await;
+    // Off unless discovery runs (and, by default, only on Windows).
+    a.node.set_firewall_hint_after(Some(Duration::ZERO));
+    assert!(a.node.discovery_hint().is_none());
+    if a.node.discover_start().is_err() {
+        return; // no multicast here
+    }
+    match a.node.discover_start() {
+        Err(e) => {
+            assert_eq!(e.code, ErrorCode::DiscoveryBlocked);
+            assert!(e.message.contains("Firewall"), "{}", e.message);
+        }
+        // Another FilePorter is on this network: no hint, rightly.
+        Ok(()) => assert!(a.node.discovery_hint().is_none()),
+    }
+    a.node.set_firewall_hint_after(None);
+    assert!(a.node.discover_start().is_ok());
+    a.node.shutdown_gracefully(Duration::from_secs(1)).await;
 }

@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{params, Connection, Transaction};
 
 use crate::{StoreError, StoreResult};
 
@@ -15,6 +15,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_project_aware_duplicates.sql"),
     include_str!("../migrations/0010_tabs.sql"),
     include_str!("../migrations/0011_frontend_requests.sql"),
+    include_str!("../migrations/0012_live_indexes.sql"),
+    include_str!("../migrations/0013_plain_windows_paths.sql"),
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
@@ -39,11 +41,147 @@ pub(crate) fn run_with(conn: &mut Connection, migrations: &[&str]) -> StoreResul
         let version = i as i64 + 1;
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
+        rust_step(version, &tx)?;
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
         tracing::info!(version, "applied database migration");
     }
     Ok(())
+}
+
+/// Data rewrites that SQL can't express, run right after the script of
+/// the same version, in its transaction.
+fn rust_step(version: i64, tx: &Transaction<'_>) -> StoreResult<()> {
+    match version {
+        13 => plain_windows_paths(tx),
+        _ => Ok(()),
+    }
+}
+
+/// 0013: rewrite stored absolute paths from the Windows verbatim form
+/// (`\\?\C:\x`, `\\?\UNC\srv\share`) to the plain one wherever that
+/// means the same path ([`fp_fs::paths::simplify_verbatim_str`]): granted
+/// folders, journal and transfer item paths, and path strings inside the
+/// JSON columns (settings, rules, transfers' sources, plans). A no-op on
+/// databases that never held such paths (every Mac and Linux one).
+pub(crate) fn plain_windows_paths(tx: &Transaction<'_>) -> StoreResult<()> {
+    use fp_fs::paths::simplify_verbatim_str;
+    const PREFIX: &str = r"\\?\";
+
+    // Granted folders. A plain twin that is already granted wins; the
+    // verbatim duplicate is revoked (the unique index covers active rows).
+    let rows: Vec<(String, String, bool)> = {
+        let mut st = tx.prepare(
+            "SELECT id, path, revoked_at IS NULL FROM granted_folders WHERE substr(path, 1, 4) = ?1",
+        )?;
+        let rows = st
+            .query_map([PREFIX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        rows
+    };
+    for (id, old, active) in rows {
+        let new = simplify_verbatim_str(&old);
+        if new == old {
+            continue;
+        }
+        let twin = active
+            && tx
+                .query_row(
+                    "SELECT 1 FROM granted_folders WHERE path = ?1 AND revoked_at IS NULL AND id <> ?2",
+                    params![new.as_ref(), id],
+                    |_| Ok(()),
+                )
+                .is_ok();
+        if twin {
+            tx.execute(
+                "UPDATE granted_folders SET revoked_at = ?2 WHERE id = ?1",
+                params![id, fp_core::time::now()],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE granted_folders SET path = ?2 WHERE id = ?1",
+                params![id, new.as_ref()],
+            )?;
+        }
+    }
+
+    // Plain path columns.
+    for (table, key, col) in [
+        ("journal", "id", "src_path"),
+        ("journal", "id", "dst_path"),
+        ("transfer_items", "id", "local_path"),
+        ("transfer_items", "id", "base_dir"),
+    ] {
+        let rows: Vec<(rusqlite::types::Value, String)> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT {key}, {col} FROM {table} WHERE substr({col}, 1, 4) = ?1"
+            ))?;
+            let rows = st
+                .query_map([PREFIX], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            rows
+        };
+        let mut up = tx.prepare(&format!("UPDATE {table} SET {col} = ?2 WHERE {key} = ?1"))?;
+        for (k, old) in rows {
+            let new = simplify_verbatim_str(&old);
+            if new != old {
+                up.execute(params![k, new.as_ref()])?;
+            }
+        }
+    }
+
+    // JSON columns: any string value that is a verbatim path. In JSON text
+    // the prefix appears with its backslashes escaped.
+    let json_prefix = serde_json::to_string(PREFIX).unwrap_or_default();
+    let json_prefix = json_prefix.trim_matches('"');
+    for (table, key, col) in [
+        ("settings", "key", "value"),
+        ("rules", "id", "conditions"),
+        ("rules", "id", "action"),
+        ("transfers", "id", "source_paths"),
+        ("plans", "id", "payload"),
+    ] {
+        let rows: Vec<(String, String)> = {
+            let mut st = tx.prepare(&format!(
+                "SELECT {key}, {col} FROM {table} WHERE instr({col}, ?1) > 0"
+            ))?;
+            let rows = st
+                .query_map([json_prefix], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            rows
+        };
+        let mut up = tx.prepare(&format!("UPDATE {table} SET {col} = ?2 WHERE {key} = ?1"))?;
+        for (k, old) in rows {
+            let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&old) else {
+                continue;
+            };
+            if simplify_json(&mut v) {
+                up.execute(params![k, v.to_string()])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Simplify every verbatim path string in `v`. `true` if anything changed.
+fn simplify_json(v: &mut serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => match fp_fs::paths::simplify_verbatim_str(s) {
+            std::borrow::Cow::Owned(new) => {
+                *s = new;
+                true
+            }
+            std::borrow::Cow::Borrowed(new) if new.len() != s.len() => {
+                *s = new.to_string();
+                true
+            }
+            std::borrow::Cow::Borrowed(_) => false,
+        },
+        Value::Array(a) => a.iter_mut().fold(false, |acc, x| simplify_json(x) | acc),
+        Value::Object(o) => o.values_mut().fold(false, |acc, x| simplify_json(x) | acc),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -56,5 +194,113 @@ mod tests {
         conn.pragma_update(None, "user_version", LATEST + 1)
             .unwrap();
         assert!(matches!(run(&mut conn), Err(StoreError::TooNew { .. })));
+    }
+}
+
+#[cfg(test)]
+mod windows_paths_tests {
+    use super::*;
+
+    /// A database at version 12 holding paths the way older Windows builds
+    /// stored them, migrated to 13.
+    #[test]
+    fn verbatim_windows_paths_become_plain() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_with(&mut conn, &MIGRATIONS[..12]).unwrap();
+        let long = format!(r"\\?\C:\{}", "a".repeat(300));
+        conn.execute_batch(&format!(
+            r#"
+            INSERT INTO granted_folders(id, path, display_name, granted_at) VALUES
+                ('fld-1', '\\?\C:\Users\Your Name\Downloads', 'Downloads', 't'),
+                ('fld-2', '\\?\UNC\nas\share\Photos', 'Photos', 't'),
+                ('fld-3', '\\?\D:\Work', 'Work', 't'),
+                ('fld-4', 'D:\Work', 'Work', 't'),
+                ('fld-5', '{long}', 'Long', 't'),
+                ('fld-6', '/Users/you/Documents', 'Documents', 't');
+            INSERT INTO operations(id, kind, title, status, started_at) VALUES ('op-1', 'categorize', 'x', 'completed', 't');
+            INSERT INTO journal(operation_id, seq, action, src_path, dst_path, size_bytes, status) VALUES
+                ('op-1', 0, 'move', '\\?\C:\Users\Your Name\Downloads\a.pdf', '\\?\C:\Users\Your Name\Downloads\Documents\a.pdf', 1, 'done'),
+                ('op-1', 1, 'trash', '\\?\C:\Users\Your Name\Downloads\con\b.txt', NULL, 1, 'done');
+            INSERT INTO settings(key, value) VALUES
+                ('duplicateExclusions', '{{"folders":["\\\\?\\C:\\Users\\Your Name\\Downloads\\old","code/old"],"patterns":["*.tf"]}}'),
+                ('pathDisplayMode', '"full"');
+            "#
+        ))
+        .unwrap();
+        // Applying 0013 runs the rewrite.
+        run(&mut conn).unwrap();
+
+        let path = |id: &str| -> (String, bool) {
+            conn.query_row(
+                "SELECT path, revoked_at IS NULL FROM granted_folders WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0).unwrap(), r.get(1).unwrap())),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            path("fld-1"),
+            (r"C:\Users\Your Name\Downloads".into(), true)
+        );
+        assert_eq!(path("fld-2"), (r"\\nas\share\Photos".into(), true));
+        // Same folder granted twice (verbatim and plain): one grant stays.
+        assert!(!path("fld-3").1, "the verbatim duplicate is revoked");
+        assert_eq!(path("fld-4"), (r"D:\Work".into(), true));
+        // Too long for the plain form: kept.
+        assert_eq!(path("fld-5"), (long.clone(), true));
+        assert_eq!(path("fld-6"), ("/Users/you/Documents".into(), true));
+
+        let journal: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT src_path, dst_path FROM journal ORDER BY seq")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            journal[0],
+            (
+                r"C:\Users\Your Name\Downloads\a.pdf".into(),
+                Some(r"C:\Users\Your Name\Downloads\Documents\a.pdf".into())
+            )
+        );
+        // A reserved name (`con`) means something else without the prefix.
+        assert_eq!(journal[1].0, r"\\?\C:\Users\Your Name\Downloads\con\b.txt");
+
+        let ex: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'duplicateExclusions'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let ex: serde_json::Value = serde_json::from_str(&ex).unwrap();
+        assert_eq!(
+            ex["folders"],
+            serde_json::json!([r"C:\Users\Your Name\Downloads\old", "code/old"])
+        );
+        let mode: String = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = 'pathDisplayMode'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mode, r#""full""#);
+    }
+
+    #[test]
+    fn json_strings_are_simplified_recursively() {
+        let mut v = serde_json::json!({
+            "a": [r"\\?\C:\x", {"b": r"\\?\UNC\s\h\y"}],
+            "c": "plain",
+            "d": 3
+        });
+        assert!(simplify_json(&mut v));
+        assert_eq!(
+            v,
+            serde_json::json!({"a": [r"C:\x", {"b": r"\\s\h\y"}], "c": "plain", "d": 3})
+        );
+        assert!(!simplify_json(&mut v));
     }
 }

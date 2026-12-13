@@ -8,8 +8,8 @@
 //!   users must approve. Only then is the device ID stored as trusted.
 //! - Transfers are accepted only from trusted device IDs, only after the
 //!   receiving user approves, and only into the folder they chose. Paths in
-//!   an offer are sanitised; files are written to `.fporter-part` and renamed
-//!   only after their BLAKE3 hash matches.
+//!   an offer are sanitised; files are written to a hidden `.fporter-part`
+//!   file and renamed only after their BLAKE3 hash matches.
 //! - Resume (protocol 2): only the paired device that started a transfer can
 //!   continue it, by its transfer ID. The receiver hashes the partial file it
 //!   kept and the sender checks that hash against its own file before
@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -46,13 +46,17 @@ use tokio_util::sync::CancellationToken;
 
 use crate::awake::AwakeGuard;
 use crate::discovery::{Discovery, Found};
-use crate::identity::{device_id_of, fingerprint_of, Identity};
-use crate::paths::{keep_both_path, move_to_trash, part_path, sanitize_rel};
+use crate::identity::{device_id_of, fingerprint_of, Identity, IdentityError};
+use crate::paths::{
+    dedupe_rels, is_locked, is_transient_lock, keep_both_in, legacy_part_path, move_to_trash,
+    part_path, retry_io, sanitize_rel, ExistingNames, NameLimit, RENAME_WAITS,
+};
 use crate::selection::Selection;
 use crate::tls;
 use crate::wire::{
-    read_msg, spawn_reader, spawn_reader_with, write_msg, Hello, Msg, Offer, Purpose, ResumePoint,
-    WireError, WireFile, WireItem, CHUNK,
+    encoded_len, read_msg, spawn_reader, spawn_reader_with, split_offer, write_msg, FileProblem,
+    Hello, Msg, Offer, Purpose, ResumePoint, WireError, WireFile, WireItem, CHUNK, MAX_FRAME,
+    MAX_OFFER_BYTES, OFFER_PART_BYTES, PROTOCOL_PARTS,
 };
 
 pub const DEFAULT_PORT: u16 = 47800;
@@ -62,6 +66,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 const MAX_FILES: usize = 200_000;
+/// Per address when a device has several (the next one is tried after).
+const CONNECT_EACH_TIMEOUT: Duration = Duration::from_secs(2);
+/// On Windows, with nothing found on the network for this long, say the
+/// firewall may be in the way.
+const FIREWALL_HINT_AFTER: Duration = Duration::from_secs(45);
+/// A heartbeat tick this much later than due means the computer slept.
+const SLEEP_GAP: Duration = Duration::from_secs(10);
+
 /// The receiver flushes a partial file and records its length at least this
 /// often, so a crash loses at most this much of it.
 const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
@@ -164,7 +176,8 @@ struct Peer {
     name: String,
     os: Os,
     os_version: Option<String>,
-    addr: SocketAddr,
+    /// Where it can be reached, best first (never empty).
+    addrs: Vec<SocketAddr>,
     last_seen: String,
 }
 
@@ -236,6 +249,39 @@ struct Inner {
     bandwidth_kbps: AtomicU32,
     default_dest: Mutex<Option<PathBuf>>,
     free_space: Mutex<Arc<FreeSpaceFn>>,
+    /// Another FilePorter was seen (mDNS or an incoming connection).
+    seen_peer: AtomicBool,
+    /// When discovery started.
+    discovery_since: Mutex<Option<Instant>>,
+    /// After how long without any peer to suggest the firewall blocks us
+    /// (Windows only by default).
+    firewall_hint_after: Mutex<Option<Duration>>,
+    /// Offers bigger than this (encoded) are sent in parts (tests lower it).
+    offer_split_at: AtomicUsize,
+}
+
+/// Why sharing didn't start, for the commands to report.
+static START_ERROR: Mutex<Option<AppError>> = Mutex::new(None);
+
+fn identity_error(e: IdentityError) -> AppError {
+    match e {
+        IdentityError::KeychainDenied(_) => {
+            let store = if cfg!(windows) {
+                "Credential Manager"
+            } else {
+                "Keychain"
+            };
+            AppError::new(
+                ErrorCode::PermissionDenied,
+                format!("FilePorter needs {store} access to keep your pairings. Quit and reopen FilePorter, then choose Always Allow when asked."),
+            )
+            .with_details(serde_json::json!({ "reason": "keychainDenied" }))
+        }
+        IdentityError::Io(e) => {
+            tracing::error!(error = %e, "identity");
+            AppError::internal("FilePorter couldn't set up this computer's sharing identity.")
+        }
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -312,16 +358,48 @@ fn with_killer(tcp: TcpStream) -> std::io::Result<(TcpStream, Option<std::net::T
     Ok((TcpStream::from_std(std)?, killer))
 }
 
+/// Open a TCP connection to the first of `addrs` that answers.
+async fn tcp_any(addrs: &[SocketAddr], who: &str) -> Result<(TcpStream, SocketAddr), AppError> {
+    let each = if addrs.len() > 1 {
+        CONNECT_EACH_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
+    };
+    for &a in addrs {
+        match timeout(each, TcpStream::connect(a)).await {
+            Ok(Ok(t)) => return Ok((t, a)),
+            _ => tracing::debug!(addr = %a, "not reachable at this address"),
+        }
+    }
+    Err(unreachable_err(who))
+}
+
 /// A failure while receiving; `tell_peer` says whether the sender still
 /// needs to hear about it (not when the sender caused it).
 struct Fail(AppError, bool);
 
 impl Node {
+    /// Why the last [`Node::start`] failed, if it did (sharing commands
+    /// report it, e.g. that Keychain access is needed).
+    pub fn start_error() -> Option<AppError> {
+        lock(&START_ERROR).clone()
+    }
+
     pub async fn start(cfg: NodeConfig) -> Result<Node, AppError> {
-        let id = Identity::load(&cfg.data_dir, &cfg.key_store).map_err(|e| {
-            tracing::error!(error = %e, "identity");
-            AppError::internal("FilePorter couldn't set up this computer's sharing identity.")
-        })?;
+        let res = Self::start_inner(cfg).await;
+        *lock(&START_ERROR) = res.as_ref().err().cloned();
+        res
+    }
+
+    async fn start_inner(cfg: NodeConfig) -> Result<Node, AppError> {
+        let data_dir = cfg.data_dir.clone();
+        let key_store = cfg.key_store.clone();
+        let id = tokio::task::spawn_blocking(move || Identity::load(&data_dir, &key_store))
+            .await
+            .map_err(|_| {
+                AppError::internal("FilePorter couldn't set up this computer's sharing identity.")
+            })?
+            .map_err(identity_error)?;
         let listener = match TcpListener::bind(("0.0.0.0", cfg.port)).await {
             Ok(l) => Ok(l),
             Err(_) if cfg.port != 0 => TcpListener::bind(("0.0.0.0", 0)).await,
@@ -332,7 +410,10 @@ impl Node {
             AppError::internal("FilePorter couldn't start listening for other computers.")
         })?;
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-        let (acceptor, connector) = tls::endpoints(&id);
+        let (acceptor, connector) = tls::endpoints(&id).map_err(|e| {
+            tracing::error!(error = %e, "TLS setup");
+            AppError::internal("FilePorter couldn't set up this computer's sharing identity.")
+        })?;
         tracing::info!(port, device = %id.device_id, "sharing node listening");
 
         let node = Node(Arc::new(Inner {
@@ -363,6 +444,10 @@ impl Node {
             bandwidth_kbps: AtomicU32::new(0),
             default_dest: Mutex::new(None),
             free_space: Mutex::new(Arc::new(crate::sys::free_space)),
+            seen_peer: AtomicBool::new(false),
+            discovery_since: Mutex::new(None),
+            firewall_hint_after: Mutex::new(cfg!(windows).then_some(FIREWALL_HINT_AFTER)),
+            offer_split_at: AtomicUsize::new(MAX_FRAME - 1024),
         }));
 
         let weak = Arc::downgrade(&node.0);
@@ -520,9 +605,66 @@ impl Node {
         self.0.visible.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Stop at once: transfers are cut (as "FilePorter was closed") and
+    /// discovery stops. See [`Node::shutdown_gracefully`] for app exit.
     pub fn shutdown(&self) {
         self.0.shutdown.cancel();
         lock(&self.0.discovery).take();
+    }
+
+    /// App exit: say goodbye on the network so other computers drop this one
+    /// at once, cut running transfers so each records where it stopped (a
+    /// receiver flushes its partial file, so resuming loses nothing), and
+    /// wait for that, but never longer than `within`.
+    pub async fn shutdown_gracefully(&self, within: Duration) {
+        let deadline = Instant::now() + within;
+        self.0.shutdown.cancel();
+        let discovery = lock(&self.0.discovery).take();
+        let goodbye = tokio::task::spawn_blocking(move || {
+            if let Some(mut d) = discovery {
+                d.close(Duration::from_millis(500));
+            }
+        });
+        while !lock(&self.0.running).is_empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = timeout(left, goodbye).await;
+        let still = lock(&self.0.running).len();
+        if still > 0 {
+            tracing::warn!(
+                transfers = still,
+                "quit before every transfer saved its place"
+            );
+        }
+    }
+
+    /// Send offers bigger than `bytes` in parts (tests; normally just under
+    /// one frame).
+    #[doc(hidden)]
+    pub fn set_offer_split_at(&self, bytes: usize) {
+        self.0.offer_split_at.store(bytes.max(64), Ordering::SeqCst);
+    }
+
+    /// Change when the "firewall may be blocking" hint appears (`None` =
+    /// never). Windows only by default; tests set it anywhere.
+    #[doc(hidden)]
+    pub fn set_firewall_hint_after(&self, after: Option<Duration>) {
+        *lock(&self.0.firewall_hint_after) = after;
+    }
+
+    /// Discovery has run for a while on Windows and found nobody, not even
+    /// an incoming connection: the firewall is the likely cause.
+    pub fn discovery_hint(&self) -> Option<AppError> {
+        let after = (*lock(&self.0.firewall_hint_after))?;
+        let since = (*lock(&self.0.discovery_since))?;
+        if self.0.seen_peer.load(Ordering::SeqCst) || since.elapsed() < after {
+            return None;
+        }
+        Some(AppError::new(
+            ErrorCode::DiscoveryBlocked,
+            "No other computers have shown up yet. Windows Firewall may be blocking FilePorter: in Windows Security, open Firewall & network protection, choose “Allow an app through firewall” and allow FilePorter on Private networks. FilePorter keeps looking in the meantime.",
+        ))
     }
 
     fn emit<T: serde::Serialize>(&self, name: &str, payload: &T) {
@@ -542,9 +684,19 @@ impl Node {
 
     // ------------------------------------------------------------ devices
 
+    /// Start advertising and browsing (idempotent). Once it has run for a
+    /// while without finding anyone on Windows, this returns the firewall
+    /// hint as an `E_DISCOVERY_BLOCKED` error (discovery keeps running).
     pub fn discover_start(&self) -> Result<(), AppError> {
         let mut slot = lock(&self.0.discovery);
-        if slot.is_none() {
+        if slot.is_some() {
+            drop(slot);
+            return match self.discovery_hint() {
+                Some(e) => Err(e),
+                None => Ok(()),
+            };
+        }
+        {
             let weak = Arc::downgrade(&self.0);
             *slot = Some(Discovery::start(
                 &self.0.id.device_id,
@@ -558,6 +710,7 @@ impl Node {
                     }
                 },
             )?);
+            lock(&self.0.discovery_since).get_or_insert_with(Instant::now);
         }
         Ok(())
     }
@@ -568,13 +721,14 @@ impl Node {
                 device_id,
                 name,
                 os,
-                addr,
+                addrs,
             } => {
+                self.0.seen_peer.store(true, Ordering::SeqCst);
                 // Keep the OS version learned over TLS, if any.
                 let os_version = lock(&self.0.peers)
                     .get(&device_id)
                     .and_then(|p| p.os_version.clone());
-                self.remember(&device_id, &name, os, os_version, addr);
+                self.remember(&device_id, &name, os, os_version, addrs);
             }
             Found::Down { device_id } => {
                 if lock(&self.0.peers).remove(&device_id).is_none() {
@@ -588,11 +742,19 @@ impl Node {
         }
     }
 
-    /// Record a sighting and tell the UI.
-    fn remember(&self, id: &str, name: &str, os: Os, os_version: Option<String>, addr: SocketAddr) {
-        if id == self.0.id.device_id {
+    /// Record a sighting (addresses best first) and tell the UI.
+    fn remember(
+        &self,
+        id: &str,
+        name: &str,
+        os: Os,
+        os_version: Option<String>,
+        addrs: Vec<SocketAddr>,
+    ) {
+        if id == self.0.id.device_id || addrs.is_empty() {
             return;
         }
+        let addr = addrs[0];
         let name = clean_name(name);
         let now = time::now();
         let new = lock(&self.0.peers)
@@ -602,7 +764,7 @@ impl Node {
                     name: name.clone(),
                     os,
                     os_version,
-                    addr,
+                    addrs,
                     last_seen: now.clone(),
                 },
             )
@@ -624,13 +786,23 @@ impl Node {
         }
     }
 
+    /// A device that connected to us, or that we reached: put the address
+    /// that worked first, keeping the others.
+    fn remember_working(&self, id: &str, hello: &Hello, addr: SocketAddr) {
+        let mut addrs = vec![addr];
+        if let Some(p) = lock(&self.0.peers).get(id) {
+            addrs.extend(p.addrs.iter().filter(|a| **a != addr));
+        }
+        self.remember(id, &hello.name, hello.os, hello.os_version.clone(), addrs);
+    }
+
     fn device(&self, id: &str) -> Option<Device> {
         let peer = lock(&self.0.peers).get(id).map(|p| {
             (
                 p.name.clone(),
                 p.os,
                 p.os_version.clone(),
-                p.addr,
+                p.addrs[0],
                 p.last_seen.clone(),
             )
         });
@@ -698,17 +870,41 @@ impl Node {
             .unwrap_or_else(|| "the other computer".into())
     }
 
-    fn address_of(&self, id: &str) -> Option<SocketAddr> {
-        lock(&self.0.peers).get(id).map(|p| p.addr).or_else(|| {
-            self.0
-                .store
-                .device_get(id)
-                .ok()
-                .flatten()?
-                .last_address?
-                .parse()
-                .ok()
-        })
+    /// Where a device may be reached, best first: what discovery or the last
+    /// connection said, then the address stored when it was last seen.
+    fn addresses_of(&self, id: &str) -> Vec<SocketAddr> {
+        let mut out: Vec<SocketAddr> = lock(&self.0.peers)
+            .get(id)
+            .map(|p| p.addrs.clone())
+            .unwrap_or_default();
+        let stored: Option<SocketAddr> = self
+            .0
+            .store
+            .device_get(id)
+            .ok()
+            .flatten()
+            .and_then(|d| d.last_address?.parse().ok());
+        if let Some(a) = stored.filter(|a| !out.contains(a)) {
+            out.push(a);
+        }
+        out
+    }
+
+    /// A connection to `id` worked at `addr`: try it first next time.
+    fn promote(&self, id: &str, addr: SocketAddr) {
+        let mut peers = lock(&self.0.peers);
+        if let Some(p) = peers.get_mut(id) {
+            if p.addrs.first() != Some(&addr) {
+                p.addrs.retain(|a| *a != addr);
+                p.addrs.insert(0, addr);
+                let (name, now) = (p.name.clone(), time::now());
+                drop(peers);
+                let _ = self
+                    .0
+                    .store
+                    .device_seen(id, &name, Some(&addr.to_string()), &now);
+            }
+        }
     }
 
     /// Fallback when discovery is blocked: connect to an address directly.
@@ -737,17 +933,12 @@ impl Node {
             .or(addrs.first())
             .copied()
             .ok_or_else(not_found)?;
-        let sess = self.connect(addr, Purpose::Probe, host).await?;
+        let sess = self.connect(&[addr], Purpose::Probe, host).await?;
         if sess.peer_id == self.0.id.device_id {
             return Err(AppError::invalid_input("That address is this computer."));
         }
-        self.remember(
-            &sess.peer_id,
-            &sess.hello.name,
-            sess.hello.os,
-            sess.hello.os_version.clone(),
-            addr,
-        );
+        self.0.seen_peer.store(true, Ordering::SeqCst);
+        self.remember_working(&sess.peer_id, &sess.hello, addr);
         self.device(&sess.peer_id)
             .ok_or_else(|| AppError::internal("Device list update failed."))
     }
@@ -772,36 +963,40 @@ impl Node {
 
     // ---------------------------------------------------------- connections
 
-    /// Connect with the newest protocol; if an older build refuses it, try
-    /// again with the oldest one still supported.
+    /// Connect with the newest protocol, trying the addresses in order; if
+    /// an older build refuses the protocol, try again with the oldest one
+    /// still supported.
     async fn connect(
         &self,
-        addr: SocketAddr,
+        addrs: &[SocketAddr],
         purpose: Purpose,
         who: &str,
     ) -> Result<Session, AppError> {
         let mine = self.max_protocol();
-        match self.connect_v(addr, purpose, who, mine).await {
+        let (tcp, addr) = tcp_any(addrs, who).await?;
+        let sess = match self.connect_v(tcp, addr, purpose, who, mine).await {
             Err(e) if e.code == ErrorCode::ProtocolMismatch && mine > MIN_PROTOCOL_VERSION => {
                 tracing::info!(%addr, "older FilePorter on the other side; using protocol 1");
-                self.connect_v(addr, purpose, who, MIN_PROTOCOL_VERSION)
+                let (tcp, addr) = tcp_any(&[addr], who).await?;
+                self.connect_v(tcp, addr, purpose, who, MIN_PROTOCOL_VERSION)
                     .await
             }
             r => r,
+        }?;
+        if addrs.len() > 1 {
+            self.promote(&sess.peer_id, sess.addr);
         }
+        Ok(sess)
     }
 
     async fn connect_v(
         &self,
+        tcp: TcpStream,
         addr: SocketAddr,
         purpose: Purpose,
         who: &str,
         protocol: u32,
     ) -> Result<Session, AppError> {
-        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
-            .await
-            .map_err(|_| unreachable_err(who))?
-            .map_err(|_| unreachable_err(who))?;
         let _ = tcp.set_nodelay(true);
         let (tcp, killer) = with_killer(tcp).map_err(|_| unreachable_err(who))?;
         let tls = timeout(
@@ -898,15 +1093,10 @@ impl Node {
             return;
         }
         let addr = SocketAddr::new(remote.ip(), hello.port);
+        self.0.seen_peer.store(true, Ordering::SeqCst);
         match hello.purpose {
             Purpose::Probe => {
-                self.remember(
-                    &peer_id,
-                    &hello.name,
-                    hello.os,
-                    hello.os_version.clone(),
-                    addr,
-                );
+                self.remember_working(&peer_id, &hello, addr);
                 let _ = write_msg(&mut stream, &self.hello(Purpose::Probe, protocol)).await;
             }
             Purpose::Pair if !self.is_discoverable() => {
@@ -917,13 +1107,7 @@ impl Node {
                 let _ = write_msg(&mut stream, &reject_msg(&e)).await;
             }
             Purpose::Pair => {
-                self.remember(
-                    &peer_id,
-                    &hello.name,
-                    hello.os,
-                    hello.os_version.clone(),
-                    addr,
-                );
+                self.remember_working(&peer_id, &hello, addr);
                 if write_msg(&mut stream, &self.hello(Purpose::Pair, protocol))
                     .await
                     .is_err()
@@ -972,13 +1156,7 @@ impl Node {
                         .await
                         .is_ok()
                     {
-                        self.remember(
-                            &peer_id,
-                            &hello.name,
-                            hello.os,
-                            hello.os_version.clone(),
-                            addr,
-                        );
+                        self.remember_working(&peer_id, &hello, addr);
                         let sess = Session {
                             stream,
                             peer_id,
@@ -1026,11 +1204,14 @@ impl Node {
     /// ask the user to confirm it matches the other screen.
     pub async fn pair_request(&self, device_id: &str) -> Result<PairingStarted, AppError> {
         let who = self.display_name(device_id);
-        let addr = self
-            .address_of(device_id)
-            .ok_or_else(|| AppError::not_found("That computer isn't on the network any more."))?;
+        let addrs = self.addresses_of(device_id);
+        if addrs.is_empty() {
+            return Err(AppError::not_found(
+                "That computer isn't on the network any more.",
+            ));
+        }
         let sess = self
-            .connect(addr, Purpose::Pair, &who)
+            .connect(&addrs, Purpose::Pair, &who)
             .await
             .map_err(|e| match e.code {
                 ErrorCode::PeerDisconnected => AppError::new(ErrorCode::PairingFailed, e.message),
@@ -1288,8 +1469,10 @@ impl Node {
     /// Delete a transfer's resume data and the partial file it kept.
     fn forget_resume(&self, tid: &str) {
         if let Ok(Some(rec)) = self.0.store.resume_get(tid) {
-            if let Some(part) = kept_part(&rec) {
-                let _ = std::fs::remove_file(part);
+            if let Some(target) = kept_target(&rec) {
+                let _ = std::fs::remove_file(part_path(&target));
+                // Older builds named it "name.fporter-part".
+                let _ = std::fs::remove_file(legacy_part_path(&target));
             }
             let _ = self.0.store.resume_delete(tid);
         }
@@ -1326,11 +1509,12 @@ impl Node {
 
     /// Best effort: tell the other computer to drop an interrupted transfer.
     async fn tell_forget(&self, tid: &str, device_id: &str) {
-        let Some(addr) = self.address_of(device_id) else {
+        let addrs = self.addresses_of(device_id);
+        if addrs.is_empty() {
             return;
-        };
+        }
         let who = self.display_name(device_id);
-        let Ok(mut sess) = self.connect(addr, Purpose::Transfer, &who).await else {
+        let Ok(mut sess) = self.connect(&addrs, Purpose::Transfer, &who).await else {
             return;
         };
         if sess.peer_id != device_id || sess.protocol < 2 {
@@ -1408,9 +1592,10 @@ impl Node {
             wr: wr.clone(),
             msgs,
             v2,
+            protocol: sess.protocol,
             who: who.to_string(),
             forced: Default::default(),
-            slept: Default::default(),
+            sleep: Arc::new(SleepWatch::new(t.heartbeat)),
             stalled: Default::default(),
             killer: sess.killer.map(Arc::new),
             kill: CancellationToken::new(),
@@ -1434,30 +1619,22 @@ impl Node {
                 let _ = k.shutdown(std::net::Shutdown::Both);
             });
         }
-        // Heartbeat, which also notices this computer sleeping: the wall
-        // clock jumps ahead while the monotonic one stood still.
+        // Heartbeat, which also notices this computer sleeping (see
+        // `SleepWatch`).
         if v2 {
-            let (stop, slept, stalled) =
-                (link.stop.clone(), link.slept.clone(), link.stalled.clone());
+            let (stop, sleep, stalled) =
+                (link.stop.clone(), link.sleep.clone(), link.stalled.clone());
             tokio::spawn(async move {
                 let mut tick = tokio::time::interval(t.heartbeat);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick.tick().await;
-                let (mut mono, mut wall) = (Instant::now(), SystemTime::now());
+                sleep.check();
                 loop {
                     tokio::select! {
                         _ = stop.cancelled() => break,
                         _ = tick.tick() => {}
                     }
-                    let (m, w) = (Instant::now(), SystemTime::now());
-                    let gap = w
-                        .duration_since(wall)
-                        .unwrap_or_default()
-                        .saturating_sub(m - mono);
-                    if gap > Duration::from_secs(10) {
-                        slept.store(true, Ordering::SeqCst);
-                    }
-                    (mono, wall) = (m, w);
+                    sleep.check();
                     if stalled.load(Ordering::SeqCst) {
                         continue;
                     }
@@ -1503,7 +1680,7 @@ impl Node {
             )
         })?;
         let tid = ids::new_id(ids::TRANSFER);
-        self.0.store.transfer_insert(&TransferSummary {
+        let summary = TransferSummary {
             transfer_id: tid.clone(),
             direction: TransferDirection::Sent,
             device_id: dev.id.clone(),
@@ -1517,40 +1694,26 @@ impl Node {
             finished_at: None,
             error: None,
             reason: None,
-        })?;
+        };
+        // Tens of thousands of rows: off the async threads, in a few
+        // transactions.
+        let (store, rec_tid, rec_sel) = (self.0.store.clone(), tid.clone(), sel.clone());
+        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
+            store.transfer_insert(&summary)?;
+            if let Err(e) = store.transfer_set_source(&rec_tid, &rec_sel.roots) {
+                tracing::warn!(error = %e, "couldn't save what was sent (Retry after restart won't work)");
+            }
+            record_sent_items(&store, &rec_tid, &rec_sel);
+            Ok(())
+        })
+        .await
+        .map_err(|_| AppError::internal("The transfer couldn't be recorded."))??;
         lock(&self.0.sent_from).insert(tid.clone(), selection_id.to_string());
-        if let Err(e) = self.0.store.transfer_set_source(&tid, &sel.roots) {
-            tracing::warn!(error = %e, "couldn't save what was sent (Retry after restart won't work)");
-        }
-        self.record_sent_items(&tid, &sel);
         let ctl = self.track(&tid);
         let node = self.clone();
         let id = tid.clone();
         tokio::spawn(async move { node.send_task(id, dev, Some(sel), ctl).await });
         Ok(TransferStarted { transfer_id: tid })
-    }
-
-    /// One `transfer_items` row per file sent (`item-<n>`, the wire ID), so
-    /// the UI can list and preview them later.
-    fn record_sent_items(&self, tid: &str, sel: &Selection) {
-        for (i, f) in sel.files.iter().enumerate() {
-            let mut base = f.abs.clone();
-            for _ in f.rel.split('/') {
-                base.pop();
-            }
-            let row = fp_store::transfers::TransferItemRow {
-                item_id: format!("item-{i}"),
-                seq: i as u32,
-                rel_path: f.rel.clone(),
-                size: f.size,
-                local_path: Some(f.abs.clone()),
-                base_dir: Some(base),
-            };
-            if let Err(e) = self.0.store.transfer_item_record(tid, &row, "pending") {
-                tracing::warn!(error = %e, "sent file not recorded");
-                return;
-            }
-        }
     }
 
     /// Send the same files again (from the beginning), as a new transfer.
@@ -1610,13 +1773,14 @@ impl Node {
             return Err(cant_resume());
         }
         let who = self.display_name(&t.device_id);
-        let addr = self.address_of(&t.device_id).ok_or_else(|| {
-            AppError::new(
+        let addrs = self.addresses_of(&t.device_id);
+        if addrs.is_empty() {
+            return Err(AppError::new(
                 ErrorCode::PeerDisconnected,
                 format!("{who} isn't available right now."),
-            )
-        })?;
-        let mut sess = self.connect(addr, Purpose::Transfer, &who).await?;
+            ));
+        }
+        let mut sess = self.connect(&addrs, Purpose::Transfer, &who).await?;
         if sess.peer_id != t.device_id {
             return Err(AppError::new(
                 ErrorCode::NotPaired,
@@ -1784,15 +1948,16 @@ impl Node {
             None,
         );
         let who = self.display_name(&dev.id);
-        let addr = self.address_of(&dev.id).ok_or_else(|| {
-            AppError::new(
+        let addrs = self.addresses_of(&dev.id);
+        if addrs.is_empty() {
+            return Err(AppError::new(
                 ErrorCode::PeerDisconnected,
                 format!("{who} isn't available right now."),
-            )
-        })?;
+            ));
+        }
         let sess = tokio::select! {
             _ = token.cancelled() => return Err(AppError::cancelled()),
-            r = self.connect(addr, Purpose::Transfer, &who) => r?,
+            r = self.connect(&addrs, Purpose::Transfer, &who) => r?,
         };
         // The pin: whoever answered must hold the paired device's key.
         if sess.peer_id != dev.id {
@@ -1811,6 +1976,7 @@ impl Node {
         match plan {
             SendPlan::Fresh(sel) => {
                 files = sel.files.iter().map(SendFile::from).collect();
+                let file_count = files.len();
                 let offer = Offer {
                     transfer_id: tid.to_string(),
                     title: sel.title(),
@@ -1834,7 +2000,22 @@ impl Node {
                         })
                         .collect(),
                 };
-                link.put(&Msg::Offer(offer)).await?;
+                // Too big for one frame: in parts, which needs protocol 3.
+                let split_at = self.0.offer_split_at.load(Ordering::SeqCst);
+                let msgs = if encoded_len(&offer).is_some_and(|n| n <= split_at) {
+                    vec![Msg::Offer(offer)]
+                } else {
+                    split_offer(offer, OFFER_PART_BYTES.min(split_at))
+                };
+                if msgs.len() > 1 && link.protocol < PROTOCOL_PARTS {
+                    return Err(AppError::new(
+                        ErrorCode::ProtocolMismatch,
+                        format!("{who} runs an older FilePorter that can't receive {file_count} files at once. Update FilePorter on {who}, or send fewer files at a time."),
+                    ));
+                }
+                for m in &msgs {
+                    link.put(m).await?;
+                }
                 self.set_state(tid, TransferState::AwaitingApproval, false, None);
                 match link.next(token).await? {
                     Msg::OfferReply { accept: true } => {}
@@ -1933,57 +2114,72 @@ impl Node {
             );
             prog.emit_now(self);
         }
-        let mut unreadable = 0usize;
+        // Files that couldn't be sent as offered, and why.
+        let mut problems: Vec<(u32, FileProblem)> = Vec::new();
         let mut buf = vec![0u8; CHUNK];
         let mut limiter = Limiter::new();
         let (mut session_bytes, mut session_files) = (0u64, 0u32);
 
         for (id, f) in planned.iter().filter(|(i, _)| !done.contains(i)) {
+            let id = *id;
             link.check()?;
             if token.is_cancelled() {
                 let _ = link.wr.send(&Msg::Cancel).await;
                 return Err(AppError::cancelled());
             }
-            // A file whose size changed since the offer can't be sent as
-            // approved.
-            let size_ok = !resuming || std::fs::metadata(&f.abs).is_ok_and(|m| m.len() == f.size);
-            let opened = match size_ok {
-                true => tokio::fs::File::open(&f.abs).await.ok(),
-                false => None,
-            };
-            let Some(mut file) = opened else {
-                tracing::warn!(file = id, "file to send can't be opened or changed size");
-                unreadable += 1;
-                link.put_or_why(&Msg::FileFailed { id: *id }).await?;
-                prog.file_done(self);
-                continue;
-            };
-            let mut hasher = blake3::Hasher::new();
-            match resume_at.take_if(|r| r.0 == *id) {
-                Some((_, offset, h)) => {
-                    if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-                        unreadable += 1;
-                        link.put_or_why(&Msg::FileFailed { id: *id }).await?;
-                        prog.file_done(self);
-                        continue;
-                    }
-                    hasher = h;
-                    link.put_or_why(&Msg::FileResume { id: *id, offset })
-                        .await?;
+            let resume = resume_at.take_if(|r| r.0 == id);
+            let offset = resume.as_ref().map_or(0, |r| r.1);
+            // Checked again right before sending: only exactly what the
+            // receiver approved can be sent.
+            let mut opened = open_for_send(&f.abs, f.size).await;
+            let seek_failed = match &mut opened {
+                Ok((file, _)) if offset > 0 => {
+                    file.seek(std::io::SeekFrom::Start(offset)).await.is_err()
                 }
-                None => link.put_or_why(&Msg::FileStart { id: *id }).await?,
+                _ => false,
+            };
+            if seek_failed {
+                opened = Err(FileProblem::Unreadable);
             }
-            let mut read_ok = true;
-            loop {
-                let n = match file.read(&mut buf).await {
-                    Ok(0) => break,
+            let (mut file, mtime) = match opened {
+                Ok(x) => x,
+                Err(problem) => {
+                    tracing::warn!(file = id, ?problem, "file can't be sent as offered");
+                    problems.push((id, problem));
+                    link.put_or_why(&link.problem_before(id, problem)).await?;
+                    prog.add(self, f.size - offset, &f.rel);
+                    prog.file_done(self);
+                    continue;
+                }
+            };
+            let mut hasher = match resume {
+                Some((_, offset, h)) => {
+                    link.put_or_why(&Msg::FileResume { id, offset }).await?;
+                    h
+                }
+                None => {
+                    link.put_or_why(&Msg::FileStart { id }).await?;
+                    blake3::Hasher::new()
+                }
+            };
+            let mut left = f.size - offset;
+            let mut problem = None;
+            while left > 0 {
+                let want = usize::try_from(left).unwrap_or(CHUNK).min(CHUNK);
+                let n = match file.read(&mut buf[..want]).await {
+                    // Shorter than when it was offered.
+                    Ok(0) => {
+                        problem = Some(FileProblem::Changed);
+                        break;
+                    }
                     Ok(n) => n,
                     Err(e) => {
                         tracing::warn!(error = %e, "file to send couldn't be read");
-                        read_ok = false;
+                        problem = Some(problem_of(&e));
                         break;
                     }
                 };
+                left -= n as u64;
                 hasher.update(&buf[..n]);
                 let kbps = self.0.bandwidth_kbps.load(Ordering::Relaxed);
                 tokio::select! {
@@ -2004,14 +2200,23 @@ impl Node {
                 }
                 link.check()?;
             }
-            // A failed read sends a hash that can't match, so the receiver
-            // discards the partial file.
-            let hash = if read_ok {
-                *hasher.finalize().as_bytes()
-            } else {
-                [0u8; 32]
-            };
-            link.put_or_why(&Msg::FileEnd { blake3: hash }).await?;
+            // Growing (a log, a download) or saved over while it was read:
+            // what was sent may be a mix of old and new.
+            if problem.is_none() && changed_since_open(&file, f.size, mtime).await {
+                problem = Some(FileProblem::Changed);
+            }
+            match problem {
+                None => {
+                    let hash = *hasher.finalize().as_bytes();
+                    link.put_or_why(&Msg::FileEnd { blake3: hash }).await?;
+                }
+                Some(p) => {
+                    tracing::warn!(file = id, problem = ?p, "file changed or failed while being sent");
+                    problems.push((id, p));
+                    link.put_or_why(&link.problem_during(id, p)).await?;
+                    prog.add(self, left, &f.rel);
+                }
+            }
             prog.file_done(self);
             session_files += 1;
             if self.fault_after_file(session_files).is_some() {
@@ -2023,21 +2228,29 @@ impl Node {
         self.set_state(tid, TransferState::Verifying, false, None);
 
         let failed = match link.next(token).await? {
-            Msg::Done { failed } => failed.len(),
+            Msg::Done { failed } => failed,
             _ => return Err(mismatch()),
         };
         link.wr.shutdown().await;
-        let bad = failed.max(unreadable);
-        if bad > 0 {
-            return Err(AppError::new(
-                ErrorCode::IntegrityFailed,
-                format!(
-                    "{bad} of {} files didn't arrive intact. Try sending again.",
-                    planned.len()
-                ),
-            ));
+        let mut outcome = Outcomes::new(planned.len());
+        let rel_of = |id: u32| {
+            files
+                .get(id as usize)
+                .map(|f| f.rel.clone())
+                .unwrap_or_default()
+        };
+        for (id, p) in &problems {
+            outcome.add(rel_of(*id), Why::from(*p));
         }
-        Ok(())
+        for id in failed {
+            if !problems.iter().any(|(p, _)| *p == id) {
+                outcome.add(rel_of(id), Why::Corrupt);
+            }
+        }
+        match outcome.error(None) {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     fn save_send_manifest(&self, tid: &str, files: &[SendFile]) {
@@ -2126,6 +2339,18 @@ impl Node {
         let first = timeout(HANDSHAKE_TIMEOUT, link.msgs.recv()).await;
         match first {
             Ok(Some(Ok(Msg::Offer(o)))) => self.receive_offer(link, dev, o).await,
+            Ok(Some(Ok(Msg::OfferPart { items, files }))) if link.protocol >= PROTOCOL_PARTS => {
+                match join_offer(&mut link, items, files).await {
+                    Some(o) => self.receive_offer(link, dev, o).await,
+                    None => {
+                        let e = AppError::invalid_input(
+                            "The transfer request was malformed, so it was refused.",
+                        );
+                        let _ = link.wr.send(&reject_msg(&e)).await;
+                        link.linger().await;
+                    }
+                }
+            }
             Ok(Some(Ok(Msg::Resume { transfer_id }))) if link.v2 => {
                 self.receive_resume(link, dev, transfer_id).await
             }
@@ -2145,18 +2370,21 @@ impl Node {
     }
 
     async fn receive_offer(&self, mut link: Link, dev: DeviceRecord, offer: Offer) {
-        let files = match validate_offer(&offer) {
-            Ok(f)
-                if self
-                    .0
-                    .store
-                    .transfer_get(&offer.transfer_id)
-                    .ok()
-                    .flatten()
-                    .is_none() =>
-            {
-                f
-            }
+        let offer = Arc::new(offer);
+        let checked = {
+            let (offer, store) = (offer.clone(), self.0.store.clone());
+            tokio::task::spawn_blocking(move || {
+                let files = validate_offer(&offer)?;
+                match store.transfer_get(&offer.transfer_id) {
+                    Ok(None) => Ok(files),
+                    _ => Err(()),
+                }
+            })
+            .await
+            .unwrap_or(Err(()))
+        };
+        let files = match checked {
+            Ok(f) => f,
             _ => {
                 let e = AppError::invalid_input(
                     "The transfer request was malformed, so it was refused.",
@@ -2333,20 +2561,48 @@ impl Node {
             ));
         };
         let io = |e: std::io::Error| Fail(AppError::from_io(&e), true);
-        std::fs::create_dir_all(&dest).map_err(io)?;
-        let dest = std::fs::canonicalize(&dest).map_err(io)?;
+        tokio::fs::create_dir_all(&dest).await.map_err(io)?;
+        let dest = {
+            let d = dest.clone();
+            tokio::task::spawn_blocking(move || fp_fs::paths::canonicalize(d))
+                .await
+                .map_err(|e| io(std::io::Error::other(e)))?
+                .map_err(io)?
+        };
         link.put(&Msg::OfferReply { accept: true })
             .await
             .map_err(|e| Fail(e, false))?;
 
-        // Conflicts are settled before any data moves.
+        // Conflicts are settled before any data moves. Files already there
+        // are found in one pass off the async threads, by NFC name.
+        let existing: Vec<(usize, Existing)> = {
+            let (dest, rels) = (dest.clone(), files.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut names = ExistingNames::default();
+                rels.iter()
+                    .enumerate()
+                    .filter_map(|(i, rel)| {
+                        let found = names.find(&dest.join(rel))?;
+                        let m = std::fs::symlink_metadata(found).ok()?;
+                        Some((
+                            i,
+                            Existing {
+                                len: m.len(),
+                                modified: m.modified().ok(),
+                                is_dir: m.is_dir(),
+                            },
+                        ))
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
         let mut choices: HashMap<u32, ConflictPolicy> = HashMap::new();
         let mut skip = Vec::new();
         let mut for_all: Option<ConflictPolicy> = None;
-        for (f, rel) in offer.files.iter().zip(&files) {
-            let Ok(meta) = std::fs::symlink_metadata(dest.join(rel)) else {
-                continue;
-            };
+        for (i, meta) in existing {
+            let f = &offer.files[i];
             let choice = match for_all {
                 Some(c) => c,
                 None => {
@@ -2361,8 +2617,8 @@ impl Node {
                             item_id,
                             name: f.rel_path.clone(),
                             incoming_size_bytes: f.size_bytes,
-                            existing_size_bytes: meta.len(),
-                            existing_modified_at: meta.modified().ok().map(time::to_rfc3339),
+                            existing_size_bytes: meta.len,
+                            existing_modified_at: meta.modified.map(time::to_rfc3339),
                         },
                     );
                     let answer = tokio::select! {
@@ -2386,7 +2642,7 @@ impl Node {
             match choice {
                 ConflictPolicy::Skip => skip.push(f.id),
                 // A folder in the way can't be replaced by a file.
-                ConflictPolicy::Replace if meta.is_dir() => {
+                ConflictPolicy::Replace if meta.is_dir => {
                     choices.insert(f.id, ConflictPolicy::KeepBoth);
                 }
                 c => {
@@ -2574,76 +2830,106 @@ impl Node {
     /// Make every file in `batch` durable with one flush, then put each in
     /// place. A file only ever appears under its real name after it matched
     /// the sender's hash and reached the disk. With `record`, files put in
-    /// place are noted for resume.
+    /// place are noted for resume. The file work runs on a blocking thread,
+    /// and the batch's history rows and resume notes are written in one go.
     async fn commit(
         &self,
         batch: &mut Batch,
         choices: &HashMap<u32, ConflictPolicy>,
-        failed: &mut Vec<u32>,
+        fails: &mut Failures,
         record: Option<&str>,
         (tid, dest): (&str, &Path),
     ) {
         if batch.files.is_empty() {
             return;
         }
-        let synced = full_sync(std::mem::take(&mut batch.handles)).await;
+        let synced = full_sync(std::mem::take(&mut batch.handles))
+            .await
+            .map_err(|e| e.to_string());
         batch.bytes = 0;
-        let mut placed = Vec::new();
-        for v in std::mem::take(&mut batch.files) {
-            if let Err(e) = &synced {
-                tracing::warn!(error = %e, "received files couldn't be flushed to disk");
-                let _ = std::fs::remove_file(&v.part);
-                failed.push(v.id);
-                continue;
-            }
-            let exists = std::fs::symlink_metadata(&v.target).is_ok();
-            let replace = exists
-                && choices.get(&v.id) == Some(&ConflictPolicy::Replace)
-                && !v.target.is_dir();
-            // Replace = the user's file goes to the Trash first. If
-            // that fails, keep both rather than lose anything.
-            let trashed = replace && {
-                let (t, trash) = (v.target.clone(), self.0.trash.clone());
-                match tokio::task::spawn_blocking(move || trash.put(&t)).await {
-                    Ok(Ok(())) => true,
-                    other => {
-                        tracing::warn!(
-                            ?other,
-                            "couldn't move the replaced file to the Trash; keeping both"
-                        );
-                        false
+        let files: Vec<(Verified, Option<ConflictPolicy>)> = std::mem::take(&mut batch.files)
+            .into_iter()
+            .map(|v| {
+                let c = choices.get(&v.id).copied();
+                (v, c)
+            })
+            .collect();
+        let ids: Vec<u32> = files.iter().map(|(v, _)| v.id).collect();
+        let mut names = std::mem::take(&mut batch.names);
+        let (trash, dest_dir) = (self.0.trash.clone(), dest.to_path_buf());
+        let placed = tokio::task::spawn_blocking(move || {
+            let mut rows = Vec::new();
+            let mut bad = Vec::new();
+            for (v, choice) in files {
+                if let Err(e) = &synced {
+                    tracing::warn!(error = %e, "received files couldn't be flushed to disk");
+                    let _ = std::fs::remove_file(&v.part);
+                    bad.push(v.id);
+                    continue;
+                }
+                match place(&v, choice, &trash, &mut names) {
+                    Ok(final_path) => {
+                        rows.push(fp_store::transfers::TransferItemRow {
+                            item_id: format!("item-{}", v.id),
+                            seq: v.id,
+                            rel_path: local_rel(&final_path, &dest_dir).unwrap_or(v.rel),
+                            size: v.size,
+                            local_path: Some(final_path),
+                            base_dir: Some(dest_dir.clone()),
+                        });
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "received file couldn't be put in place");
+                        let _ = std::fs::remove_file(&v.part);
+                        bad.push(v.id);
                     }
                 }
-            };
-            let final_path = if exists && !trashed {
-                keep_both_path(&v.target)
-            } else {
-                v.target.clone()
-            };
-            if let Err(e) = std::fs::rename(&v.part, &final_path) {
-                tracing::warn!(error = %e, "received file couldn't be put in place");
-                let _ = std::fs::remove_file(&v.part);
-                failed.push(v.id);
-            } else {
-                placed.push(v.id);
-                let row = fp_store::transfers::TransferItemRow {
-                    item_id: format!("item-{}", v.id),
-                    seq: v.id,
-                    rel_path: v.rel,
-                    size: v.size,
-                    local_path: Some(final_path),
-                    base_dir: Some(dest.to_path_buf()),
-                };
-                if let Err(e) = self.0.store.transfer_item_record(tid, &row, "done") {
-                    tracing::warn!(error = %e, "received file not recorded");
+            }
+            (rows, bad, names)
+        })
+        .await;
+        let (rows, bad) = match placed {
+            Ok((rows, bad, names)) => {
+                batch.names = names;
+                (rows, bad)
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "putting received files in place stopped");
+                (Vec::new(), ids)
+            }
+        };
+        for id in bad {
+            fails.add(id, Why::NotSaved);
+        }
+        let placed_ids: Vec<u32> = rows.iter().map(|r| r.seq).collect();
+        let (store, tid, record) = (
+            self.0.store.clone(),
+            tid.to_string(),
+            record.map(str::to_owned),
+        );
+        let saved = tokio::task::spawn_blocking(move || {
+            if let Err(e) = store.transfer_items_record_many(&tid, &rows, "done") {
+                tracing::warn!(error = %e, "received files not recorded");
+            }
+            if let Some(tid) = record {
+                if let Err(e) = store.resume_add_done(&tid, &placed_ids) {
+                    tracing::warn!(error = %e, "finished files not recorded for resume");
                 }
             }
+        })
+        .await;
+        if let Err(e) = saved {
+            tracing::warn!(error = %e, "received files not recorded");
         }
-        if let Some(tid) = record {
-            if let Err(e) = self.0.store.resume_add_done(tid, &placed) {
-                tracing::warn!(error = %e, "finished files not recorded for resume");
-            }
-        }
+    }
+
+    /// Run a database call on a blocking thread.
+    async fn db<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> Option<T> {
+        let store = self.0.store.clone();
+        tokio::task::spawn_blocking(move || f(&store)).await.ok()
     }
 
     /// Flush the current partial file and record its length, so a resume
@@ -2652,11 +2938,14 @@ impl Node {
         let Some(mut c) = cur.take() else { return };
         let ok = c.file.flush().await.is_ok() && c.file.sync_data().await.is_ok();
         drop(c.file);
+        let tid = tid.to_string();
         if ok {
-            let _ = self.0.store.resume_set_current(tid, Some(c.id), c.written);
+            let (id, written) = (c.id, c.written);
+            self.db(move |s| s.resume_set_current(&tid, Some(id), written))
+                .await;
         } else {
-            let _ = std::fs::remove_file(&c.part);
-            let _ = self.0.store.resume_set_current(tid, None, 0);
+            let _ = tokio::fs::remove_file(&c.part).await;
+            self.db(move |s| s.resume_set_current(&tid, None, 0)).await;
         }
     }
 
@@ -2703,34 +2992,19 @@ impl Node {
                 .collect();
             prog.resume_from(done.iter().map(|f| f.size_bytes).sum(), done.len() as u32);
         }
-        let mut failed: Vec<u32> = Vec::new();
+        let mut fails = Failures::default();
         let mut cur: Option<Incoming> = None;
         let record = resumable.then_some(tid);
         // Verified files waiting for one shared flush to disk before they're
         // put in place (see `commit`).
         let mut batch = Batch::default();
-
-        // Where file `id` goes, checked to stay inside the chosen folder.
-        let open_target = |id: u32| -> Result<(PathBuf, PathBuf, u64), Fail> {
-            let Some((wf, rel)) = by_id
+        // Folders already checked to be inside the chosen folder.
+        let mut checked: HashSet<PathBuf> = HashSet::new();
+        let name_of = |id: u32| {
+            by_id
                 .get(&id)
-                .filter(|_| !skip.contains(&id) && !done_before.contains(&id))
-            else {
-                return Err(Fail(mismatch(), true));
-            };
-            let target = dest.join(rel);
-            let parent = target.parent().unwrap_or(dest).to_path_buf();
-            std::fs::create_dir_all(&parent).map_err(io)?;
-            // Never write outside the chosen folder, even through a
-            // symlinked folder that was already there.
-            if !std::fs::canonicalize(&parent)
-                .map(|p| p.starts_with(dest))
-                .unwrap_or(false)
-            {
-                return Err(Fail(AppError::new(ErrorCode::PathNotAllowed, "A file in this transfer would have been saved outside the folder you chose, so the transfer was stopped."), true));
-            }
-            let part = part_path(&target);
-            Ok((target, part, wf.size_bytes))
+                .map(|(f, _)| f.rel_path.clone())
+                .unwrap_or_default()
         };
 
         let outcome: Result<(), Fail> = async {
@@ -2748,9 +3022,10 @@ impl Node {
                             discard(&mut cur);
                             return Err(Fail(mismatch(), true));
                         }
-                        let (target, part, expected) = open_target(id)?;
-                        if pending.as_ref().is_some_and(|p| p.id == id) {
-                            pending = None; // the sender starts this file over
+                        let (target, part, expected) =
+                            open_target(&by_id, skip, done_before, dest, id, &mut checked).await?;
+                        if let Some(p) = pending.take_if(|p| p.id == id) {
+                            drop_pending(p).await; // the sender starts this file over
                         }
                         let file = tokio::fs::File::create(&part).await.map_err(io)?;
                         cur = Some(Incoming {
@@ -2772,7 +3047,8 @@ impl Node {
                             discard(&mut cur);
                             return Err(Fail(mismatch(), true));
                         };
-                        let (target, part, expected) = open_target(id)?;
+                        let (target, part, expected) =
+                            open_target(&by_id, skip, done_before, dest, id, &mut checked).await?;
                         prog.add_resumed(offset);
                         cur = Some(Incoming {
                             id,
@@ -2804,14 +3080,13 @@ impl Node {
                         if resumable && c.unsynced >= CHECKPOINT_BYTES {
                             c.unsynced = 0;
                             if c.file.flush().await.is_ok() && c.file.sync_data().await.is_ok() {
-                                let _ = self.0.store.resume_set_current(tid, Some(c.id), c.written);
+                                let (t, id, w) = (tid.to_string(), c.id, c.written);
+                                self.db(move |s| s.resume_set_current(&t, Some(id), w))
+                                    .await;
                             }
                         }
-                        let name = by_id
-                            .get(&c.id)
-                            .map(|(f, _)| f.rel_path.clone())
-                            .unwrap_or_default();
-                        prog.add(self, data.len() as u64, &name);
+                        let id = c.id;
+                        prog.add(self, data.len() as u64, &name_of(id));
                     }
                     Some(Ok(Msg::FileEnd { blake3 })) => {
                         let Some(mut c) = cur.take() else {
@@ -2826,32 +3101,50 @@ impl Node {
                             && c.hasher.finalize().as_bytes() == &blake3;
                         if ok {
                             batch.bytes += c.written;
-                            let rel = by_id
-                                .get(&c.id)
-                                .map(|(f, _)| f.rel_path.clone())
-                                .unwrap_or_default();
                             batch.files.push(Verified {
                                 id: c.id,
                                 target: c.target,
                                 part: c.part,
-                                rel,
+                                rel: name_of(c.id),
                                 size: c.written,
                             });
                             batch.keep(c.file);
                             if batch.files.len() >= BATCH_FILES || batch.bytes >= BATCH_BYTES {
-                                self.commit(&mut batch, &choices, &mut failed, record, (tid, dest))
+                                self.commit(&mut batch, &choices, &mut fails, record, (tid, dest))
                                     .await;
                             }
                         } else {
                             drop(c.file);
                             tracing::warn!(file = c.id, "received file failed verification");
-                            let _ = std::fs::remove_file(&c.part);
-                            failed.push(c.id);
+                            let _ = tokio::fs::remove_file(&c.part).await;
+                            fails.add(c.id, Why::Corrupt);
                         }
                         prog.file_done(self);
                     }
-                    Some(Ok(Msg::FileFailed { id })) => {
-                        failed.push(id);
+                    // The sender couldn't send this file (protocol 1 and 2:
+                    // before starting it; 3: also part-way through).
+                    Some(Ok(Msg::FileFailed { id })) | Some(Ok(Msg::FileProblem { id, .. }))
+                        if by_id.contains_key(&id) =>
+                    {
+                        let why = match m {
+                            Some(Ok(Msg::FileProblem { problem, .. })) => Why::from(problem),
+                            _ => Why::Unreadable,
+                        };
+                        let size = by_id.get(&id).map_or(0, |(f, _)| f.size_bytes);
+                        let left = match cur.as_ref() {
+                            Some(c) if c.id == id => c.expected - c.written,
+                            Some(_) => {
+                                discard(&mut cur);
+                                return Err(Fail(mismatch(), true));
+                            }
+                            None => size,
+                        };
+                        discard(&mut cur);
+                        if let Some(p) = pending.take_if(|p| p.id == id) {
+                            drop_pending(p).await;
+                        }
+                        fails.add(id, why);
+                        prog.add(self, left, &name_of(id));
                         prog.file_done(self);
                     }
                     Some(Ok(Msg::AllSent)) => {
@@ -2859,11 +3152,11 @@ impl Node {
                             discard(&mut cur);
                             return Err(Fail(mismatch(), true));
                         }
-                        self.commit(&mut batch, &choices, &mut failed, record, (tid, dest))
+                        self.commit(&mut batch, &choices, &mut fails, record, (tid, dest))
                             .await;
                         self.set_state(tid, TransferState::Verifying, false, None);
                         link.put(&Msg::Done {
-                            failed: failed.clone(),
+                            failed: fails.ids.clone(),
                         })
                         .await
                         .map_err(|e| Fail(e, false))?;
@@ -2899,21 +3192,175 @@ impl Node {
         .await;
         // Files already verified are kept even if the transfer then stopped,
         // as they were before batching.
-        self.commit(&mut batch, &choices, &mut failed, record, (tid, dest))
+        self.commit(&mut batch, &choices, &mut fails, record, (tid, dest))
             .await;
         outcome?;
-        if failed.is_empty() {
-            Ok(())
-        } else {
-            Err(Fail(
-                AppError::new(
-                    ErrorCode::IntegrityFailed,
-                    format!("{} of {} files didn't arrive intact and weren't saved. Ask the sender to try again.", failed.len(), planned.len()),
-                ),
-                false,
-            ))
+        let mut outcomes = Outcomes::new(planned.len());
+        for id in &fails.ids {
+            let why = fails.why.get(id).copied().unwrap_or(Why::Corrupt);
+            outcomes.add(name_of(*id), why);
+        }
+        match outcomes.error(Some(&link.who)) {
+            None => Ok(()),
+            Some(e) => Err(Fail(e, false)),
         }
     }
+}
+
+/// Where file `id` goes, its partial file and its size, checked to stay
+/// inside the chosen folder. Each folder is created and checked once.
+async fn open_target(
+    by_id: &HashMap<u32, (&WireFile, &PathBuf)>,
+    skip: &HashSet<u32>,
+    done_before: &HashSet<u32>,
+    dest: &Path,
+    id: u32,
+    checked: &mut HashSet<PathBuf>,
+) -> Result<(PathBuf, PathBuf, u64), Fail> {
+    let Some((wf, rel)) = by_id
+        .get(&id)
+        .filter(|_| !skip.contains(&id) && !done_before.contains(&id))
+    else {
+        return Err(Fail(mismatch(), true));
+    };
+    let target = dest.join(rel);
+    let parent = target.parent().unwrap_or(dest).to_path_buf();
+    if !checked.contains(&parent) {
+        tokio::fs::create_dir_all(&parent)
+            .await
+            .map_err(|e| Fail(AppError::from_io(&e), true))?;
+        // Never write outside the chosen folder, even through a symlinked
+        // folder that was already there.
+        let (p, d) = (parent.clone(), dest.to_path_buf());
+        let inside = tokio::task::spawn_blocking(move || {
+            fp_fs::paths::canonicalize(&p).is_ok_and(|c| fp_fs::paths::is_within(&c, &d))
+        })
+        .await
+        .unwrap_or(false);
+        if !inside {
+            return Err(Fail(AppError::new(ErrorCode::PathNotAllowed, "A file in this transfer would have been saved outside the folder you chose, so the transfer was stopped."), true));
+        }
+        checked.insert(parent);
+    }
+    let part = part_path(&target);
+    Ok((target, part, wf.size_bytes))
+}
+
+/// Delete a kept partial file the sender won't continue.
+async fn drop_pending(p: Pending) {
+    drop(p.file);
+    let _ = tokio::fs::remove_file(&p.part).await;
+}
+
+/// Put a verified file in place. Replace sends the existing file to the
+/// Trash first (keeping both if that fails); otherwise an existing file,
+/// found by NFC name, means "name (n)". The rename is retried for about a
+/// second while antivirus or the indexer holds the new file (Windows).
+fn place(
+    v: &Verified,
+    choice: Option<ConflictPolicy>,
+    trash: &Trash,
+    names: &mut ExistingNames,
+) -> std::io::Result<PathBuf> {
+    let existing = names.find(&v.target);
+    let trashed = match &existing {
+        Some(e) if choice == Some(ConflictPolicy::Replace) && !e.is_dir() => match trash.put(e) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "couldn't move the replaced file to the Trash; keeping both");
+                false
+            }
+        },
+        _ => false,
+    };
+    let final_path = if existing.is_some() && !trashed {
+        keep_both_in(&v.target, names, NameLimit::HOST)
+    } else {
+        v.target.clone()
+    };
+    retry_io(
+        || std::fs::rename(&v.part, &final_path),
+        is_transient_lock,
+        &RENAME_WAITS,
+    )?;
+    Ok(final_path)
+}
+
+/// `path` relative to `dest`, '/'-separated.
+fn local_rel(path: &Path, dest: &Path) -> Option<String> {
+    let rel = path.strip_prefix(dest).ok()?;
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+/// Join an offer sent in parts (protocol 3): `OfferPart`s, then the `Offer`.
+/// `None` if it's too big or malformed.
+async fn join_offer(
+    link: &mut Link,
+    mut items: Vec<WireItem>,
+    mut files: Vec<WireFile>,
+) -> Option<Offer> {
+    let size = |items: &[WireItem], files: &[WireFile]| -> usize {
+        items.iter().map(|i| i.name.len() + 16).sum::<usize>()
+            + files.iter().map(|f| f.rel_path.len() + 16).sum::<usize>()
+    };
+    let mut bytes = size(&items, &files);
+    loop {
+        if bytes > MAX_OFFER_BYTES || files.len() > MAX_FILES || items.len() > MAX_FILES {
+            tracing::warn!(files = files.len(), "offer too big; refused");
+            return None;
+        }
+        match timeout(HANDSHAKE_TIMEOUT, link.msgs.recv()).await {
+            Ok(Some(Ok(Msg::OfferPart {
+                items: more_items,
+                files: more_files,
+            }))) => {
+                bytes += size(&more_items, &more_files);
+                items.extend(more_items);
+                files.extend(more_files);
+            }
+            Ok(Some(Ok(Msg::Offer(mut o)))) => {
+                bytes += size(&o.items, &o.files);
+                if bytes > MAX_OFFER_BYTES
+                    || files.len() + o.files.len() > MAX_FILES
+                    || items.len() + o.items.len() > MAX_FILES
+                {
+                    return None;
+                }
+                items.append(&mut o.items);
+                files.append(&mut o.files);
+                o.items = items;
+                o.files = files;
+                return Some(o);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Files that didn't make it on the receiving side, and why.
+#[derive(Default)]
+struct Failures {
+    ids: Vec<u32>,
+    why: HashMap<u32, Why>,
+}
+
+impl Failures {
+    fn add(&mut self, id: u32, why: Why) {
+        if self.why.insert(id, why).is_none() {
+            self.ids.push(id);
+        }
+    }
+}
+
+/// A file already in the destination, for the conflict question.
+struct Existing {
+    len: u64,
+    modified: Option<SystemTime>,
+    is_dir: bool,
 }
 
 // ------------------------------------------------------------ connections
@@ -2939,11 +3386,13 @@ struct Link {
     msgs: Rx,
     /// Protocol 2: heartbeat and resume.
     v2: bool,
+    /// Protocol version agreed on.
+    protocol: u32,
     who: String,
     /// Set when this side cut the connection itself, and why.
     forced: Arc<Mutex<Option<InterruptReason>>>,
-    /// This computer slept during the session.
-    slept: Arc<AtomicBool>,
+    /// Notices this computer sleeping during the session.
+    sleep: Arc<SleepWatch>,
     /// Test fault: stop pinging.
     stalled: Arc<AtomicBool>,
     killer: Option<Arc<std::net::TcpStream>>,
@@ -2964,7 +3413,9 @@ impl Link {
         if let Some(r) = *lock(&self.forced) {
             return r;
         }
-        if self.slept.load(Ordering::SeqCst) {
+        // Checked here too: after a wake-up the silence timer can fire
+        // before the heartbeat ticks again.
+        if self.v2 && self.sleep.check() {
             return InterruptReason::Slept;
         }
         match e {
@@ -3011,6 +3462,25 @@ impl Link {
             Ok(m @ Some(Ok(_))) => Err(self.peer(m).err().unwrap_or_else(|| self.lost(Some(&err)))),
             Ok(Some(Err(e))) => Err(self.lost(Some(&e))),
             _ => Err(self.lost(Some(&err))),
+        }
+    }
+
+    /// A file can't be sent; nothing of it went out yet.
+    fn problem_before(&self, id: u32, problem: FileProblem) -> Msg {
+        if self.protocol >= PROTOCOL_PARTS {
+            Msg::FileProblem { id, problem }
+        } else {
+            Msg::FileFailed { id }
+        }
+    }
+
+    /// A file can't be finished part-way through. Older receivers get a hash
+    /// that can't match, so they drop the file and carry on.
+    fn problem_during(&self, id: u32, problem: FileProblem) -> Msg {
+        if self.protocol >= PROTOCOL_PARTS {
+            Msg::FileProblem { id, problem }
+        } else {
+            Msg::FileEnd { blake3: [0u8; 32] }
         }
     }
 
@@ -3067,6 +3537,49 @@ impl Link {
             }
         }
     }
+}
+
+/// Notices this computer sleeping, on every OS: a heartbeat tick arriving
+/// much later than due. Measured on both clocks, because the monotonic one
+/// stops during sleep on macOS and Linux (only the wall clock jumps) but
+/// keeps counting on Windows.
+struct SleepWatch {
+    period: Duration,
+    last: Mutex<(Instant, SystemTime)>,
+    slept: AtomicBool,
+}
+
+impl SleepWatch {
+    fn new(period: Duration) -> Self {
+        Self {
+            period,
+            last: Mutex::new((Instant::now(), SystemTime::now())),
+            slept: AtomicBool::new(false),
+        }
+    }
+
+    /// Compare with the last check; true once a sleep has been seen.
+    fn check(&self) -> bool {
+        let now = (Instant::now(), SystemTime::now());
+        let mut last = lock(&self.last);
+        if slept_between(*last, now, self.period) {
+            self.slept.store(true, Ordering::SeqCst);
+        }
+        *last = now;
+        self.slept.load(Ordering::SeqCst)
+    }
+}
+
+/// Far more time passed between two ticks `period` apart than it should
+/// have, by either clock. A wall clock set back counts as no time.
+fn slept_between(
+    prev: (Instant, SystemTime),
+    now: (Instant, SystemTime),
+    period: Duration,
+) -> bool {
+    let mono = now.0.saturating_duration_since(prev.0);
+    let wall = now.1.duration_since(prev.1).unwrap_or_default();
+    mono.max(wall) > period + SLEEP_GAP
 }
 
 fn io_reason(e: &std::io::Error) -> InterruptReason {
@@ -3131,6 +3644,217 @@ fn too_old(who: &str) -> AppError {
     )
 }
 
+// ------------------------------------------------------------ file outcomes
+
+/// One `transfer_items` row per file sent (`item-<n>`, the wire ID), so the
+/// UI can list and preview them later. A few large transactions.
+fn record_sent_items(store: &Store, tid: &str, sel: &Selection) {
+    let rows: Vec<fp_store::transfers::TransferItemRow> = sel
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let mut base = f.abs.clone();
+            for _ in f.rel.split('/') {
+                base.pop();
+            }
+            fp_store::transfers::TransferItemRow {
+                item_id: format!("item-{i}"),
+                seq: i as u32,
+                rel_path: f.rel.clone(),
+                size: f.size,
+                local_path: Some(f.abs.clone()),
+                base_dir: Some(base),
+            }
+        })
+        .collect();
+    for chunk in rows.chunks(5000) {
+        if let Err(e) = store.transfer_items_record_many(tid, chunk, "pending") {
+            tracing::warn!(error = %e, "sent files not recorded");
+            return;
+        }
+    }
+}
+
+/// What a failed open or read means for the user.
+fn problem_of(e: &std::io::Error) -> FileProblem {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        FileProblem::Missing
+    } else if is_locked(e) {
+        FileProblem::Locked
+    } else {
+        FileProblem::Unreadable
+    }
+}
+
+/// Open a file to send, checking it still has the size that was offered.
+/// Also returns its modified time, to notice a change while it's read.
+async fn open_for_send(
+    path: &Path,
+    size: u64,
+) -> Result<(tokio::fs::File, Option<SystemTime>), FileProblem> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| problem_of(&e))?;
+    let meta = file.metadata().await.map_err(|e| problem_of(&e))?;
+    if !meta.is_file() {
+        return Err(FileProblem::Unreadable);
+    }
+    if meta.len() != size {
+        return Err(FileProblem::Changed);
+    }
+    Ok((file, meta.modified().ok()))
+}
+
+/// The open file's size or modified time moved since it was opened.
+async fn changed_since_open(file: &tokio::fs::File, size: u64, mtime: Option<SystemTime>) -> bool {
+    match file.metadata().await {
+        Ok(m) => m.len() != size || (mtime.is_some() && m.modified().ok() != mtime),
+        Err(_) => false,
+    }
+}
+
+/// Why a file of a transfer didn't arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Why {
+    Changed,
+    Locked,
+    Missing,
+    Unreadable,
+    /// It arrived but didn't match its hash.
+    Corrupt,
+    /// It arrived intact but couldn't be put in place here.
+    NotSaved,
+}
+
+impl From<FileProblem> for Why {
+    fn from(p: FileProblem) -> Self {
+        match p {
+            FileProblem::Changed => Why::Changed,
+            FileProblem::Locked => Why::Locked,
+            FileProblem::Missing => Why::Missing,
+            FileProblem::Unreadable => Why::Unreadable,
+        }
+    }
+}
+
+impl Why {
+    fn tag(self) -> &'static str {
+        match self {
+            Why::Changed => "changed",
+            Why::Locked => "locked",
+            Why::Missing => "missing",
+            Why::Unreadable => "unreadable",
+            Why::Corrupt => "corrupt",
+            Why::NotSaved => "notSaved",
+        }
+    }
+}
+
+/// The files of a transfer that didn't make it, for one clear message.
+struct Outcomes {
+    total: usize,
+    failed: Vec<(String, Why)>,
+}
+
+/// Files listed by name in an error's details.
+const OUTCOME_DETAILS_MAX: usize = 100;
+
+impl Outcomes {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            failed: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, rel: String, why: Why) {
+        self.failed.push((rel, why));
+    }
+
+    /// `None` if every file made it. `sender` names the other computer on
+    /// the receiving side (where the files were read).
+    fn error(&self, sender: Option<&str>) -> Option<AppError> {
+        if self.failed.is_empty() {
+            return None;
+        }
+        let (bad, total) = (self.failed.len(), self.total.max(self.failed.len()));
+        let count = |w: Why| self.failed.iter().filter(|(_, x)| *x == w).count();
+        let only = |w: Why| count(w) == bad;
+        let files = |n: usize| if n == 1 { "file" } else { "files" };
+        let on = sender.map(|w| format!(" on {w}")).unwrap_or_default();
+        let message = if only(Why::Corrupt) {
+            match sender {
+                None => format!("{bad} of {total} files didn't arrive intact. Try sending again."),
+                Some(_) => format!("{bad} of {total} files didn't arrive intact and weren't saved. Ask the sender to try again."),
+            }
+        } else {
+            let mut parts = Vec::new();
+            for (w, one, many) in [
+                (
+                    Why::Changed,
+                    "changed while it was being sent",
+                    "changed while they were being sent",
+                ),
+                (
+                    Why::Locked,
+                    "couldn't be read because it's open in another app",
+                    "couldn't be read because they're open in another app",
+                ),
+                (
+                    Why::Missing,
+                    "was moved or deleted before it could be sent",
+                    "were moved or deleted before they could be sent",
+                ),
+                (Why::Unreadable, "couldn't be read", "couldn't be read"),
+                (Why::Corrupt, "didn't arrive intact", "didn't arrive intact"),
+                (
+                    Why::NotSaved,
+                    "couldn't be saved on this computer",
+                    "couldn't be saved on this computer",
+                ),
+            ] {
+                let n = count(w);
+                if n == 0 {
+                    continue;
+                }
+                let what = if n == 1 { one } else { many };
+                let place = if matches!(w, Why::Locked | Why::Unreadable) {
+                    on.as_str()
+                } else {
+                    ""
+                };
+                parts.push(format!("{n} {what}{place}"));
+            }
+            let advice = if only(Why::Locked) {
+                "Close them and send those files again."
+            } else {
+                "The other files arrived. Send those files again."
+            };
+            format!(
+                "{bad} of {total} {} didn't come through: {}. {advice}",
+                files(total),
+                parts.join(", ")
+            )
+        };
+        let code = if only(Why::Locked) {
+            ErrorCode::FileInUse
+        } else {
+            ErrorCode::IntegrityFailed
+        };
+        let listed: Vec<serde_json::Value> = self
+            .failed
+            .iter()
+            .take(OUTCOME_DETAILS_MAX)
+            .map(|(p, w)| serde_json::json!({ "path": p, "reason": w.tag() }))
+            .collect();
+        Some(
+            AppError::new(code, message)
+                .with_details(serde_json::json!({ "failedCount": bad, "failedFiles": listed })),
+        )
+    }
+}
+
 // ------------------------------------------------------------- resume data
 
 enum SendPlan<'a> {
@@ -3192,15 +3916,20 @@ struct RecvPlan {
     choices: Vec<(u32, ConflictPolicy)>,
 }
 
-/// The partial file a receiver's resume record points at.
-fn kept_part(rec: &ResumeRecord) -> Option<PathBuf> {
+/// The file whose partial data a receiver's resume record points at.
+fn kept_target(rec: &ResumeRecord) -> Option<PathBuf> {
     if rec.role != ResumeRole::Receiver {
         return None;
     }
     let id = rec.current_file?;
     let plan: RecvPlan = serde_json::from_str(&rec.manifest).ok()?;
     let i = plan.files.iter().position(|f| f.id == id)?;
-    Some(part_path(&plan.dest.join(plan.rels.get(i)?)))
+    Some(plan.dest.join(plan.rels.get(i)?))
+}
+
+/// The partial file a receiver's resume record points at.
+fn kept_part(rec: &ResumeRecord) -> Option<PathBuf> {
+    kept_target(rec).map(|t| part_path(&t))
 }
 
 /// A kept partial file, re-hashed and ready to continue.
@@ -3209,6 +3938,7 @@ struct Pending {
     offset: u64,
     hasher: blake3::Hasher,
     file: tokio::fs::File,
+    part: PathBuf,
 }
 
 /// Open the kept partial file, cut it to the length known to be on disk,
@@ -3226,6 +3956,7 @@ async fn prepare_partial(
         let _ = std::fs::remove_file(&part);
         return None;
     }
+    let kept = part.clone();
     let res = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
         use std::io::{Read, Seek, SeekFrom};
         let mut f = std::fs::OpenOptions::new()
@@ -3254,6 +3985,7 @@ async fn prepare_partial(
             offset,
             hasher,
             file: tokio::fs::File::from_std(f),
+            part: kept,
         }),
         Err(e) => {
             tracing::info!(error = %e, "kept partial file not usable; that file starts over");
@@ -3342,6 +4074,8 @@ struct Verified {
 struct Batch {
     files: Vec<Verified>,
     bytes: u64,
+    /// Existing names by NFC, kept across batches.
+    names: ExistingNames,
     /// Handles for the batch's flush: the newest file's on macOS and Linux
     /// (one flush covers all), every file's elsewhere (Windows).
     handles: Vec<tokio::fs::File>,
@@ -3447,15 +4181,20 @@ fn validate_offer(o: &Offer) -> Result<Vec<PathBuf>, ()> {
         return Err(());
     }
     let mut ids = HashSet::new();
-    let mut seen = HashSet::new();
     let mut out = Vec::with_capacity(o.files.len());
     for f in &o.files {
         let p = sanitize_rel(&f.rel_path).ok_or(())?;
-        // Two entries mapping to one file (e.g. "a:b" and "a_b") would race.
-        if !ids.insert(f.id) || !seen.insert(p.to_string_lossy().to_lowercase()) {
+        if !ids.insert(f.id) {
             return Err(());
         }
         out.push(p);
+    }
+    // Two entries mapping to one file (e.g. "A.txt" and "a.txt" on a
+    // case-insensitive disk, or "a:b" and "a_b") would race: the later one
+    // is renamed "name (2)".
+    let renamed = dedupe_rels(&mut out, NameLimit::HOST);
+    if renamed > 0 {
+        tracing::info!(renamed, "names that would collide were renamed");
     }
     Ok(out)
 }
@@ -3595,19 +4334,19 @@ mod tests {
     }
 
     #[test]
-    fn offers_with_unsafe_or_colliding_paths_are_refused() {
+    fn offers_with_unsafe_paths_are_refused_and_collisions_renamed() {
         assert!(validate_offer(&offer(&["a/b.txt", "c.txt"])).is_ok());
         assert!(validate_offer(&offer(&["../evil"])).is_err());
         assert!(validate_offer(&offer(&["/etc/passwd"])).is_err());
-        assert!(
-            validate_offer(&offer(&["a:b", "a_b"])).is_err(),
-            "collide after sanitising"
-        );
-        assert!(
-            validate_offer(&offer(&["A.txt", "a.txt"])).is_err(),
-            "collide on case-insensitive disks"
-        );
+        // Names that would land on one file no longer sink the offer.
+        let got = validate_offer(&offer(&["a:b", "a_b"])).unwrap();
+        assert_eq!(got, [PathBuf::from("a_b"), PathBuf::from("a_b (2)")]);
+        let got = validate_offer(&offer(&["A.txt", "a.txt"])).unwrap();
+        assert_eq!(got, [PathBuf::from("A.txt"), PathBuf::from("a (2).txt")]);
         assert!(validate_offer(&offer(&[])).is_err());
+        let mut o = offer(&["x", "y"]);
+        o.files[1].id = 0;
+        assert!(validate_offer(&o).is_err(), "duplicate ids");
         let mut o = offer(&["x"]);
         o.transfer_id = "../../x".into();
         assert!(validate_offer(&o).is_err());
@@ -3632,6 +4371,28 @@ mod tests {
         assert_eq!(io_reason(&eof), InterruptReason::PeerQuit);
         let down = std::io::Error::from(std::io::ErrorKind::NetworkDown);
         assert_eq!(io_reason(&down), InterruptReason::NetworkLost);
+    }
+
+    #[test]
+    fn sleep_is_noticed_on_either_clock() {
+        let p = Duration::from_secs(5);
+        let (i0, w0) = (Instant::now(), SystemTime::now());
+        let h = Duration::from_secs(3600);
+        // macOS / Linux: the monotonic clock stood still, the wall clock jumped.
+        assert!(slept_between((i0, w0), (i0 + p, w0 + h), p));
+        // Windows: both clocks jumped.
+        assert!(slept_between((i0, w0), (i0 + h, w0 + h), p));
+        // Awake: on time, or a little late.
+        assert!(!slept_between((i0, w0), (i0 + p, w0 + p), p));
+        assert!(!slept_between(
+            (i0, w0),
+            (i0 + Duration::from_secs(9), w0 + Duration::from_secs(9)),
+            p
+        ));
+        // The wall clock set back an hour isn't sleep.
+        assert!(!slept_between((i0, w0 + h), (i0 + p, w0), p));
+        // A fresh watch hasn't seen any sleep.
+        assert!(!SleepWatch::new(p).check());
     }
 
     #[tokio::test]

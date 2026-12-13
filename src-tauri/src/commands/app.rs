@@ -100,13 +100,14 @@ fn validate_exclusions(
     let roots: Vec<std::path::PathBuf> = store
         .folders_list()?
         .into_iter()
-        .map(|f| std::fs::canonicalize(&f.path).unwrap_or(f.path))
+        .map(|f| fp_fs::paths::canonicalize(&f.path).unwrap_or(f.path))
         .collect();
     for f in &ex.folders {
         let p = std::path::Path::new(f);
         let bad = if p.is_absolute() {
-            let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            !roots.iter().any(|r| c.starts_with(r))
+            // The folder may not exist yet: resolve what does.
+            let c = fp_fs::paths::resolve_lenient(p);
+            !roots.iter().any(|r| fp_fs::paths::is_within(&c, r))
         } else {
             f.split(['/', '\\']).any(|s| s == "..")
         };

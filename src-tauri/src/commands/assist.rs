@@ -189,14 +189,16 @@ pub async fn transfer_item_thumbnail(
     req: TransferItemRef,
 ) -> AppResult<Option<String>> {
     let store = state.store.clone();
+    let cache = state.thumbnails();
     blocking(move || {
         let Some((root, path)) = transfer_item_location(&store, &req)? else {
             return Ok(None);
         };
-        let (Ok(root), Ok(path)) = (std::fs::canonicalize(&root), canonical_parent(&path)) else {
+        let (Ok(root), Ok(path)) = (fp_fs::paths::canonicalize(&root), canonical_parent(&path))
+        else {
             return Ok(None);
         };
-        match fp_fs::thumbnail::preview_at(&root, &path) {
+        match fp_fs::thumbnail::preview_at_cached(cache.as_ref(), &root, &path) {
             Err(e) if e.code == ErrorCode::PathNotFound => Ok(None),
             r => r,
         }
@@ -209,7 +211,7 @@ pub async fn transfer_item_thumbnail(
 fn canonical_parent(path: &Path) -> std::io::Result<PathBuf> {
     let parent = path.parent().ok_or(std::io::ErrorKind::NotFound)?;
     let name = path.file_name().ok_or(std::io::ErrorKind::NotFound)?;
-    Ok(std::fs::canonicalize(parent)?.join(name))
+    Ok(fp_fs::paths::canonicalize(parent)?.join(name))
 }
 
 /// Preview a file from an operation in History (`itemId` from
@@ -220,5 +222,9 @@ pub async fn history_item_thumbnail(
     req: HistoryItemRef,
 ) -> AppResult<Option<String>> {
     let store = state.store.clone();
-    blocking(move || history::item_thumbnail(&store, &req.operation_id, &req.item_id)).await
+    let cache = state.thumbnails();
+    blocking(move || {
+        history::item_thumbnail_cached(&store, &req.operation_id, &req.item_id, cache.as_ref())
+    })
+    .await
 }

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fp_core::dto::Settings;
@@ -24,6 +24,9 @@ pub struct AppState {
     /// Where Replace sends existing files: the OS Trash, or a folder set by
     /// `FILEPORTER_TRASH_DIR` (tests, manual QA).
     pub trash: Arc<fp_organize::apply::TrashFn<'static>>,
+    /// Folder of the on-disk thumbnail cache, in the OS cache folder (set by
+    /// the app's setup). `None`: no cache (tests).
+    pub thumbnail_cache: Option<PathBuf>,
     /// Keeps the non-blocking log writer alive for the app's lifetime.
     _log_guard: Option<WorkerGuard>,
 }
@@ -56,7 +59,8 @@ impl AppState {
                 "settled file operations interrupted by a previous exit"
             );
         }
-        prune_history(&store);
+        // History clean-up and freeing old scans' rows run in the background
+        // once the window is up (`start_maintenance` in lib.rs).
         Ok(Self::with_store(Arc::new(store), log_guard))
     }
 
@@ -72,9 +76,79 @@ impl AppState {
             default_settings: Settings::defaults(platform::device_name()),
             node: None,
             trash: default_trash(),
+            thumbnail_cache: None,
             _log_guard: log_guard,
         }
     }
+
+    /// The thumbnail cache, if there is one.
+    pub fn thumbnails(&self) -> Option<fp_fs::thumbnail::ThumbnailCache> {
+        self.thumbnail_cache
+            .as_ref()
+            .map(fp_fs::thumbnail::ThumbnailCache::new)
+    }
+
+    /// Use `dir` for the thumbnail cache and trim it on a background thread
+    /// (once per start, never during a request).
+    pub fn set_thumbnail_cache(&mut self, dir: PathBuf) {
+        let cache = fp_fs::thumbnail::ThumbnailCache::new(&dir);
+        let spawned = std::thread::Builder::new()
+            .name("thumbnail-cache-prune".into())
+            .spawn(move || {
+                cache.prune();
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "thumbnail cache clean-up not started");
+        }
+        self.thumbnail_cache = Some(dir);
+    }
+}
+
+/// Windows: the data folder moved from Roaming to Local AppData (a
+/// roaming profile could sync the live database between computers). Moves
+/// the database (with its `-wal`/`-shm` files and pre-migration backups)
+/// and the device identity files from `old` to `new`, once: only if `new`
+/// has no database yet and `old` has one. The database file moves last, so
+/// an interrupted move is finished on the next start without separating it
+/// from its WAL. Returns the names moved.
+pub fn move_legacy_data(old: &Path, new: &Path) -> std::io::Result<Vec<String>> {
+    if old == new || new.join(DB_FILE).exists() || !old.join(DB_FILE).is_file() {
+        return Ok(Vec::new());
+    }
+    std::fs::create_dir_all(new)?;
+    let wal = format!("{DB_FILE}-wal");
+    let shm = format!("{DB_FILE}-shm");
+    let backup = format!("{DB_FILE}.pre-");
+    let mut names: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let wanted = name == wal
+            || name == shm
+            || (name.starts_with(&backup) && name.ends_with(".bak"))
+            || name.starts_with("identity-");
+        if wanted && entry.file_type()?.is_file() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.push(DB_FILE.to_string());
+    let mut moved = Vec::new();
+    for name in names {
+        let (from, to) = (old.join(&name), new.join(&name));
+        if to.exists() {
+            continue;
+        }
+        if std::fs::rename(&from, &to).is_err() {
+            // Another volume (redirected AppData): copy, then remove.
+            std::fs::copy(&from, &to)?;
+            std::fs::remove_file(&from)?;
+        }
+        moved.push(name);
+    }
+    Ok(moved)
 }
 
 /// Settings `historyRetentionDays`: at startup, drop the journal of
@@ -118,5 +192,55 @@ fn default_trash() -> Arc<fp_organize::apply::TrashFn<'static>> {
             Arc::new(move |p: &Path| fp_fs::trash::move_to_folder(&dir, p))
         }
         None => Arc::new(fp_fs::trash::move_to_trash),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_data_moves_once_and_only_into_an_empty_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let (old, new) = (d.path().join("Roaming"), d.path().join("Local"));
+        std::fs::create_dir_all(&old).unwrap();
+        for f in [
+            DB_FILE,
+            "fileporter.db-wal",
+            "fileporter.db-shm",
+            "fileporter.db.pre-12.bak",
+            "identity-cert.der",
+            "unrelated.txt",
+        ] {
+            std::fs::write(old.join(f), f).unwrap();
+        }
+        // The new folder may already exist (WebView data, the lock file).
+        std::fs::create_dir_all(new.join("EBWebView")).unwrap();
+
+        let moved = move_legacy_data(&old, &new).unwrap();
+        assert_eq!(
+            moved.last().map(String::as_str),
+            Some(DB_FILE),
+            "database last"
+        );
+        assert_eq!(moved.len(), 5);
+        assert_eq!(std::fs::read_to_string(new.join(DB_FILE)).unwrap(), DB_FILE);
+        assert!(new.join("fileporter.db-wal").exists());
+        assert!(new.join("identity-cert.der").exists());
+        assert!(!old.join(DB_FILE).exists());
+        assert!(old.join("unrelated.txt").exists(), "other files stay");
+
+        // Done: nothing more to move, even if an old database reappears.
+        std::fs::write(old.join(DB_FILE), "older").unwrap();
+        assert!(move_legacy_data(&old, &new).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(new.join(DB_FILE)).unwrap(), DB_FILE);
+    }
+
+    #[test]
+    fn nothing_to_move_without_an_old_database() {
+        let d = tempfile::tempdir().unwrap();
+        let (old, new) = (d.path().join("Roaming"), d.path().join("Local"));
+        assert!(move_legacy_data(&old, &new).unwrap().is_empty());
+        assert!(!new.exists());
     }
 }

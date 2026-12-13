@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.83"
 license = "UNLICENSED"
@@ -39,6 +39,8 @@ walkdir = "2"
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
 unicode-normalization = "0.1"
 tauri-plugin-dialog = "2"
+# Plain C:\… paths from canonicalize on Windows (not \\?\C:\…).
+dunce = "1.0.5"
 
 # Sharing (fp-net). aws-lc-rs: includes post-quantum hybrid key exchange.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "logging"] }

@@ -25,8 +25,10 @@ pub fn capabilities() -> Capabilities {
     Capabilities {
         os,
         trash: true,
-        // macOS Trash restore needs the NSFileManager adapter (Milestone 5).
-        trash_undo: matches!(os, Os::Windows),
+        // Only macOS reports where a trashed file landed (NSFileManager, see
+        // fp_fs::trash); the Recycle Bin / Linux trash crate path doesn't, so
+        // undo there tells the user to restore by hand.
+        trash_undo: matches!(os, Os::Macos),
         lan_discovery: true,
         folder_monitoring: true,
         resumable_transfers: true,
@@ -43,5 +45,14 @@ pub fn capabilities() -> Capabilities {
             Os::Linux => "Files",
         }
         .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn trash_undo_only_where_trash_reports_the_location() {
+        // fp_fs::trash returns the trashed file's new location only on macOS.
+        assert_eq!(super::capabilities().trash_undo, cfg!(target_os = "macos"));
     }
 }

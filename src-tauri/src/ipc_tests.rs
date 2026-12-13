@@ -168,7 +168,7 @@ impl Harness {
     }
 
     fn grant(&self, dir: &Path) -> String {
-        let canonical = std::fs::canonicalize(dir).unwrap();
+        let canonical = fp_fs::paths::canonicalize(dir).unwrap();
         self.store.folder_grant(&canonical, "Test").unwrap().id
     }
 
@@ -235,7 +235,14 @@ fn make_tree(root: &Path) {
     std::os::unix::fs::symlink(root.join("notes.txt"), root.join("notes-link.txt")).unwrap();
 }
 
-const VISIBLE_FILES: usize = 1 + 2 + 1 + 1 + 600 + if cfg!(unix) { 1 } else { 0 };
+const VISIBLE_FILES: usize = 1
+    + 2
+    + 1
+    + 1
+    + 600
+    + if cfg!(unix) { 1 } else { 0 }
+    // Tool.app is a package (one opaque item, not scanned) only on macOS.
+    + if cfg!(target_os = "macos") { 0 } else { 1 };
 
 #[test]
 fn app_commands_ping_capabilities_settings() {
@@ -807,8 +814,8 @@ fn sharing_commands_pair_send_and_receive() {
         v["transferId"] == third.transfer_id.as_str()
     });
     assert_eq!(
-        std::fs::canonicalize(inc["defaultDest"].as_str().unwrap()).unwrap(),
-        std::fs::canonicalize(inbox.path()).unwrap(),
+        fp_fs::paths::canonicalize(inc["defaultDest"].as_str().unwrap()).unwrap(),
+        fp_fs::paths::canonicalize(inbox.path()).unwrap(),
         "the card shows the default folder"
     );
     h.ok(
@@ -935,7 +942,7 @@ fn organise_preview_apply_history_undo() {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let h = harness();
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     let w = |rel: &str, body: &[u8]| {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1101,7 +1108,7 @@ fn duplicates_and_rules_through_ipc() {
     );
     let h = harness();
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     let w = |rel: &str, body: &[u8]| {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1247,7 +1254,7 @@ fn project_aware_duplicates_and_folder_cleanups_through_ipc() {
     std::env::set_var("FILEPORTER_TRASH_DIR", trash.path());
     let h = harness();
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     let w = |rel: &str, body: &[u8]| {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1416,7 +1423,7 @@ fn tabs_commands_through_ipc() {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let h = harness();
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     let w = |rel: &str, bytes: usize| {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1630,7 +1637,7 @@ fn duplicates_trash_counts_in_history_and_undo() {
     std::env::set_var("FILEPORTER_TRASH_DIR", trash.path());
     let h = harness();
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     for rel in ["a.bin", "b/a copy.bin", "c/a (2).bin"] {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -1746,7 +1753,7 @@ fn assistant_suggestions_cleanup_archive_and_history_previews() {
     std::env::set_var("FILEPORTER_TRASH_DIR", trash.path());
     let h = harness();
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     std::fs::write(root.join("movie.mov"), vec![0u8; 1_500_000]).unwrap();
     std::fs::write(root.join("setup.crdownload"), b"partial").unwrap();
     std::fs::create_dir(root.join("pics")).unwrap();
@@ -1873,7 +1880,7 @@ fn transfer_items_and_previews() {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let h = harness();
     let dir = tempfile::tempdir().unwrap();
-    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     png(&root.join("sent.png"));
     std::fs::create_dir(root.join("Album")).unwrap();
     let t = |id: &str, direction| fp_core::dto::TransferSummary {
@@ -1982,4 +1989,89 @@ fn transfer_items_and_previews() {
         h.ok("transfer_items", Some(json!({ "transferId": "xfer-old" })))["items"],
         json!([])
     );
+}
+
+/// Leaving the Duplicates screen mid-check and coming back must follow the
+/// running check, not start a second one.
+#[test]
+fn duplicate_check_is_joined_while_running_and_reported_by_status() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("a.bin"), [5u8; 70_000]).unwrap();
+    std::fs::write(root.join("b.bin"), [5u8; 70_000]).unwrap();
+    let folder = h.grant(&root);
+    let (_, done) = h.scan(&folder);
+    let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
+    let req = json!({ "scanId": scan_id });
+    assert_eq!(
+        h.ok("duplicates_check_status", Some(req.clone())),
+        Value::Null
+    );
+
+    // A check in progress (held in the registry, so it can't finish under us).
+    let jobs = h._app.state::<AppState>().jobs.clone();
+    let (held, fresh) = jobs
+        .dup_checks
+        .claim(&scan_id, fp_core::dto::DuplicateScope::Scan, || {
+            "op-held".to_string()
+        });
+    assert!(fresh);
+    let st = h.ok("duplicates_check_status", Some(req.clone()));
+    assert_eq!(st, json!({ "operationId": held }), "no progress yet");
+    jobs.dup_checks.record(fp_core::events::OpProgress {
+        operation_id: held.clone(),
+        phase: fp_core::events::OpPhase::Hashing,
+        completed: 3,
+        total: Some(9),
+        bytes_done: None,
+        bytes_total: None,
+    });
+    let st = h.ok("duplicates_check_status", Some(req.clone()));
+    assert_eq!(st["operationId"], held.as_str());
+    assert_eq!(st["progress"]["completed"], 3);
+    assert_eq!(st["progress"]["total"], 9);
+    for _ in 0..2 {
+        let again = h.ok("duplicates_find", Some(req.clone()));
+        assert_eq!(
+            again["operationId"],
+            held.as_str(),
+            "same check, not a second one"
+        );
+    }
+    // Another scope is a different check.
+    assert_eq!(
+        h.ok(
+            "duplicates_check_status",
+            Some(json!({ "scanId": scan_id, "scope": "allFolders" }))
+        ),
+        Value::Null
+    );
+    jobs.dup_checks.finish(&held);
+
+    // A real check: registered while running, gone once it has finished.
+    let op = h.ok("duplicates_find", Some(req.clone()))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(op, held);
+    let end = h.wait_event("op://completed", &op);
+    assert_eq!(end["status"], "completed", "{end}");
+    assert_eq!(
+        h.ok("duplicates_check_status", Some(req.clone())),
+        Value::Null,
+        "cleared before op://completed is sent"
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while jobs.is_running(&op) {
+        assert!(Instant::now() < deadline, "job not finished");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let next = h.ok("duplicates_find", Some(req.clone()))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(next, op, "a finished check isn't joined");
+    h.wait_event("op://completed", &next);
 }

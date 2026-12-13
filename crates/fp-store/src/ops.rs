@@ -8,8 +8,13 @@ use fp_core::dto::{
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::files::parse_cursor;
 use crate::{Store, StoreResult};
+
+/// See [`Store::plan_generation`].
+static PLAN_WRITES: AtomicU64 = AtomicU64::new(0);
 
 fn enum_str<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v)
@@ -81,6 +86,46 @@ impl JournalRow {
     }
 }
 
+/// The outcome of a journalled change (see [`Store::journal_settle`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct JournalEnd {
+    pub seq: u32,
+    pub status: ItemOutcome,
+    /// Final destination, when it differs from (or wasn't known at) begin.
+    pub dst: Option<String>,
+    pub mtime: Option<String>,
+    pub error_code: Option<String>,
+}
+
+/// One change to a scan's file rows (see [`Store::scan_records_apply`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordEdit {
+    Move {
+        scan: String,
+        from: String,
+        to: String,
+    },
+    SetRemoved {
+        scan: String,
+        rel: String,
+        removed: bool,
+    },
+    Copy {
+        scan: String,
+        from: String,
+        to: String,
+    },
+    /// A file moved from one scan's folder into another's: the row at
+    /// `from` in `from_scan` (live or already marked removed) is copied to
+    /// `to` in `to_scan`.
+    Transfer {
+        from_scan: String,
+        from: String,
+        to_scan: String,
+        to: String,
+    },
+}
+
 /// One page of operations and the cursor for the next.
 pub type OpPage = (Vec<OperationRecord>, Option<String>);
 
@@ -147,6 +192,16 @@ const REPLACE_TRASH: &str = "EXISTS (SELECT 1 FROM journal c WHERE c.operation_i
 
 /// Lifetime contributions of journal rows, grouped by operation (`j`
 /// joined to `o`). Undone rows have status `undone` and don't count.
+struct JournalWrite<'a>(&'a Store);
+
+impl Drop for JournalWrite<'_> {
+    fn drop(&mut self) {
+        self.0
+            .journal_gen
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
 fn lifetime_sql(cond: &str) -> String {
     format!(
         "SELECT
@@ -175,17 +230,30 @@ fn like_escape(s: &str) -> String {
 impl Store {
     // ---------------------------------------------------------------- plans
 
+    /// Counter bumped after every write to `plans` (any plan, any store in
+    /// this process). A parsed plan cached when it read `n` is current while
+    /// this still says `n`: read it before loading the plan.
+    pub fn plan_generation() -> u64 {
+        PLAN_WRITES.load(Ordering::Acquire)
+    }
+
+    fn plans_written() {
+        PLAN_WRITES.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub fn plan_insert(&self, p: &PlanRecord) -> StoreResult<()> {
-        self.conn().execute(
+        let res = self.conn().execute(
             "INSERT INTO plans(id, kind, created_at, expires_at, status, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![p.id, enum_str(&p.kind), p.created_at, p.expires_at, p.status, p.payload],
-        )?;
+        );
+        Self::plans_written();
+        res?;
         Ok(())
     }
 
     pub fn plan_get(&self, id: &str) -> StoreResult<Option<PlanRecord>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 "SELECT id, kind, created_at, expires_at, status, payload FROM plans WHERE id = ?1",
                 params![id],
@@ -203,18 +271,48 @@ impl Store {
             .optional()?)
     }
 
+    /// Run a write to `plans`, then bump [`Store::plan_generation`] (after
+    /// the commit, so a reader never caches old data under the new number).
+    fn plan_write(&self, sql: &str, args: impl rusqlite::Params) -> StoreResult<usize> {
+        let res = self.conn().execute(sql, args);
+        Self::plans_written();
+        Ok(res?)
+    }
+
     /// Replace an open plan's payload (it gained a field after saving).
     pub fn plan_update_payload(&self, id: &str, payload: &str) -> StoreResult<()> {
-        self.conn().execute(
+        self.plan_write(
             "UPDATE plans SET payload = ?2 WHERE id = ?1 AND status = 'open'",
             params![id, payload],
         )?;
         Ok(())
     }
 
+    /// Replace an applied plan's payload with a slimmer one (what undo still
+    /// needs once the plan ran).
+    pub fn plan_set_applied_payload(&self, id: &str, payload: &str) -> StoreResult<()> {
+        self.plan_write(
+            "UPDATE plans SET payload = ?2 WHERE id = ?1 AND status = 'applied'",
+            params![id, payload],
+        )?;
+        Ok(())
+    }
+
+    /// Applied plans whose payload is longer than `min_len` bytes (not yet
+    /// slimmed).
+    pub fn plans_bulky_applied(&self, min_len: usize) -> StoreResult<Vec<String>> {
+        let conn = self.read();
+        let mut stmt =
+            conn.prepare("SELECT id FROM plans WHERE status = 'applied' AND length(payload) > ?1")?;
+        let ids = stmt
+            .query_map(params![min_len as i64], |r| r.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     /// Mark a plan expired (a newer automatic suggestion replaced it).
     pub fn plan_expire(&self, id: &str) -> StoreResult<()> {
-        self.conn().execute(
+        self.plan_write(
             "UPDATE plans SET status = 'expired' WHERE id = ?1 AND status = 'open'",
             params![id],
         )?;
@@ -224,19 +322,32 @@ impl Store {
     /// Mark a plan applied. Returns false if it wasn't open (already applied
     /// by a double click, say), so it can't run twice.
     pub fn plan_take(&self, id: &str) -> StoreResult<bool> {
-        Ok(self.conn().execute(
+        Ok(self.plan_write(
             "UPDATE plans SET status = 'applied' WHERE id = ?1 AND status = 'open'",
             params![id],
         )? == 1)
     }
 
-    /// Drop expired, unapplied plans.
+    /// Delete plans nothing can use any more: open ones past their expiry,
+    /// ones a newer suggestion replaced, and applied ones whose operation
+    /// never started (or was removed). A plan an operation refers to stays
+    /// (undo reads which scans it touched); slim those with
+    /// [`Store::plan_set_applied_payload`].
     pub fn plans_prune(&self, now: &str) -> StoreResult<usize> {
-        Ok(self.conn().execute(
-            "DELETE FROM plans WHERE status = 'open' AND expires_at < ?1
-               AND id NOT IN (SELECT plan_id FROM operations WHERE plan_id IS NOT NULL)",
-            params![now],
-        )?)
+        // An applied plan's operation is inserted just after it's taken:
+        // leave it a day so a prune can't slip in between.
+        let day_ago = fp_core::time::parse(now)
+            .and_then(|t| t.checked_sub(std::time::Duration::from_secs(86_400)))
+            .map(fp_core::time::to_rfc3339)
+            .unwrap_or_default();
+        self.plan_write(
+            "DELETE FROM plans
+              WHERE (status = 'expired'
+                     OR (status = 'open' AND expires_at < ?1)
+                     OR (status = 'applied' AND expires_at < ?2))
+                AND id NOT IN (SELECT plan_id FROM operations WHERE plan_id IS NOT NULL)",
+            params![now, day_ago],
+        )
     }
 
     // ----------------------------------------------------------- operations
@@ -285,7 +396,7 @@ impl Store {
 
     pub fn operation_get(&self, id: &str) -> StoreResult<Option<OperationRecord>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!("SELECT {OP_COLS} FROM operations WHERE id = ?1"),
                 params![id],
@@ -359,7 +470,7 @@ impl Store {
         args.push((limit as i64 + 1).into());
         args.push((offset as i64).into());
         let n = args.len();
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT {OP_COLS} FROM operations WHERE {}
              ORDER BY started_at DESC, rowid DESC LIMIT ?{} OFFSET ?{}",
@@ -381,6 +492,7 @@ impl Store {
 
     /// Record a change before making it (status `pending`).
     pub fn journal_begin(&self, op: &str, row: &JournalRow) -> StoreResult<()> {
+        let _bump = self.journal_write();
         self.conn().execute(
             "INSERT INTO journal(operation_id, seq, action, src_path, dst_path, size_bytes, mtime, status, error_code)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -410,6 +522,7 @@ impl Store {
         mtime: Option<&str>,
         error_code: Option<&str>,
     ) -> StoreResult<()> {
+        let _bump = self.journal_write();
         self.conn().execute(
             "UPDATE journal SET status = ?3, dst_path = COALESCE(?4, dst_path),
                mtime = COALESCE(?5, mtime), error_code = ?6
@@ -419,9 +532,130 @@ impl Store {
         Ok(())
     }
 
+    /// Record several changes before making them, in one transaction (all
+    /// `pending` once this returns, or none on error).
+    pub fn journal_begin_many(&self, op: &str, rows: &[JournalRow]) -> StoreResult<()> {
+        let _bump = self.journal_write();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO journal(operation_id, seq, action, src_path, dst_path, size_bytes, mtime, status, error_code)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            for row in rows {
+                stmt.execute(params![
+                    op,
+                    row.seq,
+                    enum_str(&row.action),
+                    row.src,
+                    row.dst,
+                    row.size as i64,
+                    row.mtime,
+                    enum_str(&row.status),
+                    row.error_code
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// In one transaction: record the outcomes in `ends` (as
+    /// [`Store::journal_end`]), delete the still-`pending` rows in `drop`
+    /// (journalled but never started: the operation was cancelled), and
+    /// mark rows of another operation `undone` (`undone`: its id and seqs).
+    pub fn journal_settle(
+        &self,
+        op: &str,
+        ends: &[JournalEnd],
+        drop: &[u32],
+        undone: Option<(&str, &[u32])>,
+    ) -> StoreResult<()> {
+        let _bump = self.journal_write();
+        if ends.is_empty() && drop.is_empty() && undone.is_none_or(|(_, s)| s.is_empty()) {
+            return Ok(());
+        }
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE journal SET status = ?3, dst_path = COALESCE(?4, dst_path),
+                   mtime = COALESCE(?5, mtime), error_code = ?6
+                 WHERE operation_id = ?1 AND seq = ?2",
+            )?;
+            for e in ends {
+                stmt.execute(params![
+                    op,
+                    e.seq,
+                    enum_str(&e.status),
+                    e.dst,
+                    e.mtime,
+                    e.error_code
+                ])?;
+            }
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM journal WHERE operation_id = ?1 AND seq = ?2 AND status = 'pending'",
+            )?;
+            for s in drop {
+                stmt.execute(params![op, s])?;
+            }
+            if let Some((other, seqs)) = undone {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE journal SET status = 'undone' WHERE operation_id = ?1 AND seq = ?2 AND status = 'done'",
+                )?;
+                for s in seqs {
+                    stmt.execute(params![other, s])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Bring a scan's file rows in line with changes made on disk, in one
+    /// transaction. Each edit does what the single-row method of the same
+    /// name in `files.rs` does (`file_move_rel`, `file_set_removed`,
+    /// `file_copy_rel`), in order; one that fails is logged and skipped.
+    /// A file landing on a path that has a row (a Replace) parks that row
+    /// first, so the move can't fail on the unique path.
+    pub fn scan_records_apply(&self, edits: &[RecordEdit]) -> StoreResult<()> {
+        use crate::files::{row_copy, row_move, row_set_removed};
+        if edits.is_empty() {
+            return Ok(());
+        }
+        let now = fp_core::time::now();
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        for e in edits {
+            let res = match e {
+                RecordEdit::Move { scan, from, to } => row_move(&tx, scan, from, to),
+                RecordEdit::SetRemoved { scan, rel, removed } => {
+                    row_set_removed(&tx, scan, rel, *removed, &now)
+                }
+                RecordEdit::Copy { scan, from, to } => row_copy(&tx, scan, from, scan, to),
+                RecordEdit::Transfer {
+                    from_scan,
+                    from,
+                    to_scan,
+                    to,
+                } => row_copy(&tx, from_scan, from, to_scan, to),
+            };
+            if let Err(err) = res {
+                tracing::warn!(error = %err, "scan record not updated");
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Record a row's final size (an archive's zip is only known once
     /// written).
     pub fn journal_set_size(&self, op: &str, seq: u32, size: u64) -> StoreResult<()> {
+        let _bump = self.journal_write();
         self.conn().execute(
             "UPDATE journal SET size_bytes = ?3 WHERE operation_id = ?1 AND seq = ?2",
             params![op, seq, size as i64],
@@ -432,7 +666,7 @@ impl Store {
     /// One journal row by `seq`.
     pub fn journal_row(&self, op: &str, seq: u32) -> StoreResult<Option<JournalRow>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 "SELECT seq, action, src_path, dst_path, size_bytes, mtime, status, error_code
                  FROM journal WHERE operation_id = ?1 AND seq = ?2",
@@ -443,7 +677,7 @@ impl Store {
     }
 
     pub fn journal_rows(&self, op: &str) -> StoreResult<Vec<JournalRow>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(
             "SELECT seq, action, src_path, dst_path, size_bytes, mtime, status, error_code
              FROM journal WHERE operation_id = ?1 ORDER BY seq",
@@ -456,7 +690,7 @@ impl Store {
 
     /// One page of an operation's journal, in order.
     pub fn journal_page(&self, op: &str, offset: u32, limit: u32) -> StoreResult<Vec<JournalRow>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(
             "SELECT seq, action, src_path, dst_path, size_bytes, mtime, status, error_code
              FROM journal WHERE operation_id = ?1 ORDER BY seq LIMIT ?2 OFFSET ?3",
@@ -473,7 +707,7 @@ impl Store {
         if let Some(t) = self.pruned_totals(op)? {
             return Ok(t.counts);
         }
-        Ok(self.conn().query_row(
+        Ok(self.read().query_row(
             "WITH j AS (
                 SELECT j.status,
                        NOT (j.action = 'archive'
@@ -505,7 +739,7 @@ impl Store {
 
     fn pruned_totals(&self, op: &str) -> StoreResult<Option<PrunedTotals>> {
         let raw: Option<String> = self
-            .conn()
+            .read()
             .query_row(
                 "SELECT pruned_totals FROM operations WHERE id = ?1 AND pruned_at IS NOT NULL",
                 params![op],
@@ -519,7 +753,7 @@ impl Store {
     /// Whether History clean-up removed this operation's journal.
     pub fn operation_pruned(&self, op: &str) -> StoreResult<bool> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 "SELECT pruned_at IS NOT NULL FROM operations WHERE id = ?1",
                 params![op],
@@ -531,6 +765,7 @@ impl Store {
 
     /// Mark these rows of an operation `undone` (they were put back).
     pub fn journal_mark_undone(&self, op: &str, seqs: &[u32]) -> StoreResult<()> {
+        let _bump = self.journal_write();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         {
@@ -549,6 +784,7 @@ impl Store {
     /// `cutoff`, keeping their counts. Undo of those is no longer possible.
     /// Returns how many operations were pruned.
     pub fn history_prune(&self, cutoff: &str) -> StoreResult<u32> {
+        let _bump = self.journal_write();
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let ids: Vec<String> = {
@@ -607,8 +843,37 @@ impl Store {
     }
 
     /// Space freed, duplicates removed and files organised so far.
+    /// Marks a write that can change the lifetime totals; the counter moves
+    /// when the guard drops, i.e. after the write committed, so a total
+    /// computed from a snapshot before the commit is never cached as current.
+    fn journal_write(&self) -> JournalWrite<'_> {
+        JournalWrite(self)
+    }
+
+    /// Totals for the Overview. They sum the whole journal, so the result is
+    /// kept until a journal write or history prune changes it.
     pub fn lifetime_totals(&self) -> StoreResult<LifetimeTotals> {
-        let conn = self.conn();
+        use std::sync::atomic::Ordering;
+        let gen = self.journal_gen.load(Ordering::Acquire);
+        if let Some((g, t)) = *self
+            .lifetime_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+        {
+            if g == gen {
+                return Ok(t);
+            }
+        }
+        let t = self.lifetime_totals_uncached()?;
+        *self
+            .lifetime_cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some((gen, t));
+        Ok(t)
+    }
+
+    fn lifetime_totals_uncached(&self) -> StoreResult<LifetimeTotals> {
+        let conn = self.read();
         let (bytes, dups, organised): (i64, i64, i64) =
             conn.query_row(&lifetime_sql("o.pruned_at IS NULL"), [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -637,7 +902,7 @@ impl Store {
     /// Operations left `running` by a crash or forced quit, with their
     /// journal rows still `pending`.
     pub fn operations_interrupted(&self) -> StoreResult<Vec<OperationRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT {OP_COLS} FROM operations WHERE status = 'running' AND kind != 'scan'"
         ))?;
@@ -664,6 +929,100 @@ mod tests {
             undo_of: None,
             detail: String::new(),
         }
+    }
+
+    #[test]
+    fn plans_prune_keeps_only_usable_plans() {
+        let s = Store::open_in_memory().unwrap();
+        let plan = |id: &str, expires_at: &str, status: &str| PlanRecord {
+            id: id.into(),
+            kind: PlanKind::Categorize,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            expires_at: expires_at.into(),
+            status: status.into(),
+            payload: "{}".into(),
+        };
+        let (old, soon) = ("2026-01-01T00:30:00Z", "2026-01-02T00:30:00Z");
+        for p in [
+            plan("open-old", old, "open"),
+            plan("open-fresh", soon, "open"),
+            plan("expired", soon, "expired"),
+            plan("applied-orphan", "2025-12-31T00:00:00Z", "applied"),
+            plan("applied-just-taken", soon, "applied"),
+            plan("applied-ran", old, "applied"),
+        ] {
+            s.plan_insert(&p).unwrap();
+        }
+        let mut o = op("op-a", "2026-01-01T00:00:00Z");
+        o.plan_id = Some("applied-ran".into());
+        s.operation_insert(&o).unwrap();
+        let g = Store::plan_generation();
+        assert_eq!(s.plans_prune("2026-01-02T00:00:00Z").unwrap(), 3);
+        assert!(Store::plan_generation() > g, "a prune is a plan write");
+        for (id, kept) in [
+            ("open-old", false),
+            ("open-fresh", true),
+            ("expired", false),
+            ("applied-orphan", false),
+            ("applied-just-taken", true),
+            ("applied-ran", true),
+        ] {
+            assert_eq!(s.plan_get(id).unwrap().is_some(), kept, "{id}");
+        }
+        s.plan_insert(&plan("big", soon, "open")).unwrap();
+        s.plan_update_payload("big", &"x".repeat(100)).unwrap();
+        assert!(s.plans_bulky_applied(50).unwrap().is_empty(), "open");
+        assert!(s.plan_take("big").unwrap());
+        assert_eq!(s.plans_bulky_applied(50).unwrap(), ["big"]);
+        s.plan_set_applied_payload("big", "{}").unwrap();
+        assert!(s.plans_bulky_applied(50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn journal_blocks_settle_in_one_go() {
+        let s = Store::open_in_memory().unwrap();
+        s.operation_insert(&op("op-a", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        s.operation_insert(&op("op-u", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        let row = |seq: u32| JournalRow {
+            seq,
+            action: ActionKind::Move,
+            src: format!("/a/{seq}"),
+            dst: Some(format!("/a/D/{seq}")),
+            size: 1,
+            mtime: None,
+            status: ItemOutcome::Pending,
+            error_code: None,
+        };
+        s.journal_begin_many("op-a", &[row(0), row(1), row(2)])
+            .unwrap();
+        let mut done = row(9);
+        done.status = ItemOutcome::Done;
+        s.journal_begin_many("op-u", &[done]).unwrap();
+        let end = |seq: u32, status| JournalEnd {
+            seq,
+            status,
+            dst: Some(format!("/a/D/{seq} 2")),
+            mtime: Some("2026-01-01T00:00:01Z".into()),
+            error_code: None,
+        };
+        s.journal_settle(
+            "op-a",
+            &[end(0, ItemOutcome::Done), end(1, ItemOutcome::Skipped)],
+            &[2],
+            Some(("op-u", &[9])),
+        )
+        .unwrap();
+        let rows = s.journal_rows("op-a").unwrap();
+        assert_eq!(rows.len(), 2, "the row never started is gone");
+        assert_eq!(rows[0].status, ItemOutcome::Done);
+        assert_eq!(rows[0].dst.as_deref(), Some("/a/D/0 2"));
+        assert_eq!(rows[1].status, ItemOutcome::Skipped);
+        assert_eq!(
+            s.journal_rows("op-u").unwrap()[0].status,
+            ItemOutcome::Undone
+        );
     }
 
     #[test]

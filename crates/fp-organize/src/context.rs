@@ -48,6 +48,16 @@ pub const MARKER_EXTS: &[&str] = &["sln", "csproj", "tf"];
 /// Folder names that make their parent a code project.
 pub const MARKER_DIRS: &[&str] = &[".git", ".terraform"];
 
+/// Whether a file at `rel` can change which folders are projects: a marker
+/// file, or anything in or named like a marker folder.
+pub fn is_marker_path(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    MARKER_NAMES.contains(&name)
+        || ext.as_deref().is_some_and(|e| MARKER_EXTS.contains(&e))
+        || rel.split('/').any(|seg| MARKER_DIRS.contains(&seg))
+}
+
 pub fn context_str(c: CopyContext) -> &'static str {
     match c {
         CopyContext::User => "user",
@@ -458,7 +468,9 @@ impl Excluder {
             }
             let p = std::path::Path::new(f);
             if p.is_absolute() {
-                abs_folders.push(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                // Canonical even if it doesn't exist yet (its nearest
+                // existing parent is), so it compares with scan roots.
+                abs_folders.push(fp_fs::paths::resolve_lenient(p));
             } else {
                 let norm = f.replace('\\', "/").trim_matches('/').to_string();
                 if !norm.is_empty() {
@@ -494,7 +506,9 @@ impl Excluder {
         }
         !self.abs_folders.is_empty() && {
             let abs = fp_fs::scan::rel_to_path(root, rel);
-            self.abs_folders.iter().any(|f| abs.starts_with(f))
+            self.abs_folders
+                .iter()
+                .any(|f| fp_fs::paths::is_within(&abs, f))
         }
     }
 }
@@ -694,6 +708,21 @@ mod tests {
         });
         assert!(abs.excludes(root, "sub/a.txt", "a.txt"));
         assert!(!abs.excludes(root, "subway/a.txt", "a.txt"));
+    }
+
+    #[test]
+    fn absolute_exclusion_of_a_folder_that_doesnt_exist_yet() {
+        // Typed as the user sees it (on macOS the temp folder is reached
+        // through the /var symlink); the scan root is canonical.
+        let dir = tempfile::tempdir().unwrap();
+        let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
+        let typed = dir.path().join("Later").join("Old");
+        let ex = Excluder::new(&DuplicateExclusions {
+            folders: vec![typed.to_string_lossy().into_owned()],
+            patterns: vec![],
+        });
+        assert!(ex.excludes(&root, "Later/Old/a.txt", "a.txt"));
+        assert!(!ex.excludes(&root, "Later/a.txt", "a.txt"));
     }
 
     #[test]

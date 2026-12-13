@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use fp_core::dto::{
@@ -152,19 +153,143 @@ impl StoredPlan {
 
     /// Load an open, unexpired plan.
     pub fn load(store: &Store, plan_id: &str) -> Result<Self, AppError> {
-        let gone = || AppError::not_found("This preview has expired. Preview the changes again.");
-        let rec = store.plan_get(plan_id)?.ok_or_else(gone)?;
-        if rec.status != "open" {
-            return Err(AppError::invalid_input(
-                "These changes were already applied.",
-            ));
-        }
-        let expired = time::parse(&rec.expires_at).is_none_or(|t| t < SystemTime::now());
-        if expired {
-            return Err(gone());
-        }
-        serde_json::from_str(&rec.payload).map_err(|e| AppError::internal(e.to_string()))
+        Ok((*load_shared(store, plan_id)?).clone())
     }
+}
+
+/// Parsed plans recently loaded, newest last. Paging a big preview ("show
+/// more actions") would otherwise read and parse its whole payload for
+/// every page.
+static PLAN_CACHE: Mutex<Vec<CachedPlan>> = Mutex::new(Vec::new());
+/// Plans kept parsed.
+const PLAN_CACHE_SIZE: usize = 2;
+
+struct CachedPlan {
+    id: String,
+    /// [`Store::plan_generation`] when it was read: any later write to a
+    /// plan (taken, expired, payload replaced, pruned) makes it stale.
+    generation: u64,
+    expires_at: String,
+    sp: Arc<StoredPlan>,
+}
+
+fn plan_cache() -> std::sync::MutexGuard<'static, Vec<CachedPlan>> {
+    PLAN_CACHE.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// Drop a plan from the cache (it was applied).
+pub fn forget_cached(plan_id: &str) {
+    plan_cache().retain(|c| c.id != plan_id);
+}
+
+/// [`StoredPlan::load`] without copying: served from the cache while no
+/// plan was written since it was parsed.
+pub fn load_shared(store: &Store, plan_id: &str) -> Result<Arc<StoredPlan>, AppError> {
+    let gone = || AppError::not_found("This preview has expired. Preview the changes again.");
+    let expired = |at: &str| time::parse(at).is_none_or(|t| t < SystemTime::now());
+    // Read before the plan, so a write in between leaves the entry stale.
+    let generation = Store::plan_generation();
+    {
+        let mut cache = plan_cache();
+        cache.retain(|c| c.generation == generation);
+        if let Some(c) = cache.iter().find(|c| c.id == plan_id) {
+            if expired(&c.expires_at) {
+                return Err(gone());
+            }
+            return Ok(c.sp.clone());
+        }
+    }
+    let rec = store.plan_get(plan_id)?.ok_or_else(gone)?;
+    if rec.status != "open" {
+        return Err(AppError::invalid_input(
+            "These changes were already applied.",
+        ));
+    }
+    if expired(&rec.expires_at) {
+        return Err(gone());
+    }
+    let sp: Arc<StoredPlan> = Arc::new(
+        serde_json::from_str(&rec.payload).map_err(|e| AppError::internal(e.to_string()))?,
+    );
+    let mut cache = plan_cache();
+    cache.retain(|c| c.id != plan_id && c.generation == generation);
+    if cache.len() >= PLAN_CACHE_SIZE {
+        cache.remove(0);
+    }
+    cache.push(CachedPlan {
+        id: plan_id.to_string(),
+        generation,
+        expires_at: rec.expires_at,
+        sp: sp.clone(),
+    });
+    Ok(sp)
+}
+
+/// Applied plans longer than this are slimmed at startup (see [`tidy`]).
+const SLIM_OVER: usize = 16 * 1024;
+
+/// What undo still needs of a plan that ran: which folders and scans it
+/// touched, and its summary words. The items and actions go.
+fn slimmed(sp: &StoredPlan) -> StoredPlan {
+    let plan = Plan {
+        actions: Vec::new(),
+        next_actions_cursor: None,
+        ..sp.plan.clone()
+    };
+    StoredPlan {
+        plan,
+        items: Vec::new(),
+        folder_ids: sp.folder_ids.clone(),
+        scan_id: sp.scan_id.clone(),
+        scan_root: sp.scan_root.clone(),
+        verb: sp.verb.clone(),
+        keepers: Vec::new(),
+        folder_keepers: Vec::new(),
+        extra_scans: sp.extra_scans.clone(),
+        noun: sp.noun.clone(),
+    }
+}
+
+/// Once `sp` has run, keep only what undo needs of it (a 100,000-file
+/// plan is tens of MB), and delete plans nothing can use any more.
+pub fn slim_applied(store: &Store, sp: &StoredPlan) {
+    let id = &sp.plan.plan_id;
+    forget_cached(id);
+    let res = payload_json(&slimmed(sp)).and_then(|p| Ok(store.plan_set_applied_payload(id, &p)?));
+    if let Err(e) = res {
+        tracing::warn!(error = %e, "applied plan not slimmed");
+    }
+    if let Err(e) = store.plans_prune(&time::now()) {
+        tracing::warn!(error = %e, "old plans not removed");
+    }
+}
+
+/// Startup tidy: delete plans nothing can use any more, slim applied ones
+/// that weren't (saved by an older version, or a crash mid-apply), and give
+/// the space back. Returns how many plans were removed or slimmed.
+pub fn tidy(store: &Store) -> usize {
+    let mut n = store.plans_prune(&time::now()).unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "old plans not removed");
+        0
+    });
+    for id in store.plans_bulky_applied(SLIM_OVER).unwrap_or_default() {
+        let res = store.plan_get(&id).map_err(AppError::from).and_then(|rec| {
+            let Some(rec) = rec else { return Ok(()) };
+            let sp: StoredPlan = serde_json::from_str(&rec.payload)
+                .map_err(|e| AppError::internal(e.to_string()))?;
+            store.plan_set_applied_payload(&id, &payload_json(&slimmed(&sp))?)?;
+            Ok(())
+        });
+        match res {
+            Ok(()) => n += 1,
+            Err(e) => tracing::warn!(error = %e, "applied plan not slimmed"),
+        }
+    }
+    if n > 0 {
+        store.compact();
+        tracing::info!(plans = n, "old plans removed or slimmed");
+    }
+    n
 }
 
 pub const ALL_KINDS: [FileKind; 7] = [
@@ -196,6 +321,86 @@ pub(crate) fn key(p: &Path) -> String {
 
 fn exists(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok()
+}
+
+/// Whether a file's modified time `now` (RFC 3339) still matches `planned`,
+/// the one seen at preview. FAT and exFAT drives store local time with
+/// 2-second steps, so a daylight-saving change in between shifts every
+/// file by exactly an hour and a copy may round by up to 2 s: neither
+/// counts as a change (callers also compare sizes).
+pub fn mtimes_match(planned: &str, now: &str) -> bool {
+    if planned == now {
+        return true;
+    }
+    let (Some(a), Some(b)) = (time::parse(planned), time::parse(now)) else {
+        return false;
+    };
+    let d = a
+        .duration_since(b)
+        .or_else(|_| b.duration_since(a))
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(f64::MAX);
+    d <= 2.0 || d == 3600.0
+}
+
+/// [`mtimes_match`] for the file at `p` now; `planned` `None` (unknown at
+/// preview) always matches.
+pub(crate) fn mtime_unchanged(p: &Path, planned: Option<&str>) -> bool {
+    planned.is_none_or(|m| crate::apply::mtime_of(p).is_some_and(|now| mtimes_match(m, &now)))
+}
+
+/// Whether `a` and `b` are on the same volume (a move between them is a
+/// rename, not a copy). `b` may not exist yet: its nearest existing parent
+/// counts. Unknown counts as different.
+pub(crate) fn same_volume(a: &Path, b: &Path) -> bool {
+    let Some(b) = b.ancestors().find(|p| exists(p)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // The drive letter or `\\server\share` (paths here are absolute).
+        use std::path::{Component, Prefix};
+        let volume = |p: &Path| match p.components().next() {
+            Some(Component::Prefix(pre)) => Some(match pre.kind() {
+                Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
+                    (d.to_ascii_uppercase() as char).to_string()
+                }
+                Prefix::UNC(srv, share) | Prefix::VerbatimUNC(srv, share) => format!(
+                    "{}\\{}",
+                    srv.to_string_lossy().to_lowercase(),
+                    share.to_string_lossy().to_lowercase()
+                ),
+                _ => pre.as_os_str().to_string_lossy().to_lowercase(),
+            }),
+            _ => None,
+        };
+        volume(a).is_some_and(|v| Some(v) == volume(b))
+    }
+}
+
+/// Whether changing online-only file `f` (an iCloud or OneDrive placeholder)
+/// from `src` to `dst` would download it: a copy always does, a move to
+/// another drive too. A rename or a move on the same drive doesn't.
+pub(crate) fn downloads_placeholder(
+    f: &FileRecord,
+    action: ActionKind,
+    src: &Path,
+    dst: &Path,
+) -> bool {
+    f.item.is_placeholder
+        && match action {
+            ActionKind::Copy | ActionKind::Archive => true,
+            ActionKind::Move => !same_volume(src, dst),
+            _ => false,
+        }
 }
 
 /// A completed, still-granted scan and its folder's canonical root.
@@ -251,6 +456,8 @@ pub(crate) struct Builder {
     conflicts: u32,
     total: u64,
     needs_replace: bool,
+    /// Online-only files left out (see [`downloads_placeholder`]).
+    online_only: u32,
     pub folder_keepers: Vec<PathBuf>,
     pub extra_scans: Vec<(String, PathBuf)>,
     pub noun: &'static str,
@@ -267,6 +474,7 @@ impl Builder {
             conflicts: 0,
             total: 0,
             needs_replace: false,
+            online_only: 0,
             folder_keepers: vec![],
             extra_scans: vec![],
             noun: "file",
@@ -304,16 +512,38 @@ impl Builder {
         });
     }
 
+    /// Leave out `f` instead of `add`ing it when the change would download
+    /// an online-only file (see [`downloads_placeholder`]); counted for the
+    /// preview. Returns whether it was left out.
+    pub fn skip_online_only(
+        &mut self,
+        f: &FileRecord,
+        action: ActionKind,
+        src: &Path,
+        dst: &Path,
+    ) -> bool {
+        let skip = downloads_placeholder(f, action, src, dst);
+        if skip {
+            self.online_only += 1;
+        }
+        skip
+    }
+
     /// Add one change for `f` (at `src`). `dst` is required except for Trash.
     pub fn add(&mut self, f: &FileRecord, action: ActionKind, src: PathBuf, dst: Option<PathBuf>) {
         let mut conflict = None;
         let mut dst = dst;
         if let Some(d) = dst.as_mut() {
-            let clash = exists(d) || self.taken.contains(&key(d));
-            // Renaming to a name that differs only in case is the same file
-            // on case-insensitive disks: not a clash.
-            let same_file = key(d) == key(&src);
-            if clash && !same_file {
+            // Renaming to a name that differs only in case (photo.JPG →
+            // photo.jpg) is the same file on case-insensitive disks: not a
+            // clash, the move renames it in place (see
+            // `fp_fs::ops::is_case_variant`). On a case-sensitive disk with a
+            // real second file there, the move reports the clash and
+            // `policy` applies then. Another file of this plan taking the
+            // name is still a clash.
+            let respelled = key(d) == key(&src);
+            let clash = (exists(d) && !respelled) || self.taken.contains(&key(d));
+            if clash {
                 self.conflicts += 1;
                 let effective = match self.policy {
                     // Two files in this plan can't replace each other.
@@ -462,6 +692,7 @@ impl Builder {
             created_at: time::to_rfc3339(now),
             expires_at: time::to_rfc3339(now + ttl),
             skipped_projects: None,
+            skipped_online_only: (self.online_only > 0).then_some(self.online_only),
         };
         let stored = StoredPlan {
             plan,
@@ -509,6 +740,21 @@ pub fn date_folder(modified_at: Option<&str>) -> PathBuf {
         }
         None => PathBuf::from(UNDATED_FOLDER),
     }
+}
+
+/// `YYYY-MM-DD` of an RFC 3339 time in the local time zone (what the date
+/// folders use), for rename patterns and zip names.
+pub fn local_date(rfc3339: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(rfc3339).ok().map(|t| {
+        t.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d")
+            .to_string()
+    })
+}
+
+/// Today's `YYYY-MM-DD` in the local time zone.
+pub fn local_today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
 }
 
 /// Whether `name` is a month folder the date layout creates (`03 March`).
@@ -707,6 +953,9 @@ pub fn categorize(store: &Store, req: &CategorizePreviewRequest) -> Result<Store
             continue;
         }
         let dst = folder.join(&f.item.name);
+        if b.skip_online_only(f, ActionKind::Move, &src, &dst) {
+            continue;
+        }
         b.add(f, ActionKind::Move, src, Some(dst));
     }
     let (title, verb) = match layout {
@@ -749,14 +998,15 @@ pub fn actions_page(
 ) -> Result<Page<PlannedAction>, AppError> {
     let offset = fp_store::files::parse_cursor(req.page.cursor.as_deref())? as usize;
     let limit = req.page.limit.unwrap_or(100).clamp(1, 500) as usize;
-    let sp = StoredPlan::load(store, &req.plan_id)?;
+    let sp = load_shared(store, &req.plan_id)?;
     let total = sp.plan.actions.len();
     let items = sp
         .plan
         .actions
-        .into_iter()
+        .iter()
         .skip(offset)
         .take(limit)
+        .cloned()
         .collect();
     let next_cursor = (offset + limit < total).then(|| format!("o{}", offset + limit));
     Ok(Page {
@@ -813,5 +1063,35 @@ mod tests {
         assert!(!excluded("Work/a.pdf", &ex));
         assert!(exclusions(Some(&["../x".into()])).is_err());
         assert!(exclusions(Some(&["C:\\Users".into()])).is_err());
+    }
+
+    #[test]
+    fn same_volume_looks_at_the_nearest_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(same_volume(&f, &dir.path().join("not/yet/there.txt")));
+        #[cfg(unix)]
+        {
+            assert!(!same_volume(&dir.path().join("gone.txt"), dir.path()));
+            assert!(!same_volume(&f, Path::new("/dev/x.txt")), "devfs");
+        }
+    }
+
+    #[test]
+    fn mtimes_allow_fat_rounding_and_daylight_saving() {
+        let t = "2026-03-29T10:00:00Z";
+        assert!(mtimes_match(t, t));
+        assert!(mtimes_match(t, "2026-03-29T10:00:02Z"), "FAT 2 s steps");
+        assert!(mtimes_match(t, "2026-03-29T09:59:58Z"));
+        assert!(mtimes_match(t, "2026-03-29T11:00:00Z"), "DST, one hour on");
+        assert!(
+            mtimes_match(t, "2026-03-29T09:00:00Z"),
+            "DST, one hour back"
+        );
+        assert!(!mtimes_match(t, "2026-03-29T10:00:03Z"));
+        assert!(!mtimes_match(t, "2026-03-29T11:00:01Z"));
+        assert!(!mtimes_match(t, "2026-03-29T12:00:00Z"));
+        assert!(!mtimes_match(t, "garbage"));
     }
 }

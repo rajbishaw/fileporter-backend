@@ -2,13 +2,13 @@
 
 use fp_core::dto::{
     ApplyRequest, ApplySelectedRequest, CategorizePreviewRequest, CategorySummary, DeviceCounts,
-    DeviceState, DuplicateExclusions, DuplicateGroupRef, DuplicateTotals, DuplicatesFindRequest,
-    DuplicatesListRequest, DuplicatesPage, DuplicatesPreviewRequest, FolderDuplicatesListRequest,
-    FolderDuplicatesPage, FolderPathsRequest, FolderSpace, HistoryListRequest, HistoryPruneRequest,
-    HistoryPruneResult, IdRequest, JobStarted, OperationDetail, OperationDetailRequest,
-    OperationSummary, OverviewSummary, Page, PageRequest, Plan, PlanActionsRequest, PlannedAction,
-    RegenerableFolders, Rule, RulePreviewRequest, RuleSuggestion, RulesReorderRequest, ScanRef,
-    UndoRequest,
+    DeviceState, DuplicateExclusions, DuplicateGroupRef, DuplicateTotals, DuplicatesCheckStatus,
+    DuplicatesFindRequest, DuplicatesListRequest, DuplicatesPage, DuplicatesPreviewRequest,
+    FolderDuplicatesListRequest, FolderDuplicatesPage, FolderPathsRequest, FolderSpace,
+    HistoryListRequest, HistoryPruneRequest, HistoryPruneResult, IdRequest, JobStarted,
+    OperationDetail, OperationDetailRequest, OperationSummary, OverviewSummary, Page, PageRequest,
+    Plan, PlanActionsRequest, PlannedAction, RegenerableFolders, Rule, RulePreviewRequest,
+    RuleSuggestion, RulesReorderRequest, ScanRef, UndoRequest,
 };
 use fp_core::{ids, AppError, AppResult};
 use fp_organize::apply::{self, Env};
@@ -327,6 +327,9 @@ fn exclusions(state: &AppState) -> DuplicateExclusions {
         .unwrap_or_default()
 }
 
+/// Start a duplicate check, or join the one already running for this scan and
+/// scope: its operation ID is returned and no second check starts (leaving
+/// the Duplicates screen and coming back must not double the work).
 #[tauri::command]
 pub async fn duplicates_find<R: Runtime>(
     app: AppHandle<R>,
@@ -347,24 +350,38 @@ pub async fn duplicates_find<R: Runtime>(
         Ok(())
     })
     .await?;
-    let ex = exclusions(&state);
-    let op = ids::new_id(ids::OPERATION);
-    let token = state.jobs.start(&op);
-    let (store, op2) = (state.store.clone(), op.clone());
-    tracing::info!(operation_id = %op, scope = ?req.scope, "duplicate check started");
-    tauri::async_runtime::spawn_blocking(move || {
-        duplicates::find_scoped(
-            &store,
-            &TauriSink(app.clone()),
-            &op2,
-            &req.scan_id,
-            req.scope.unwrap_or_default(),
-            &ex,
-            &token,
-        );
-        app.state::<AppState>().jobs.finish(&op2);
-    });
+    let scope = req.scope.unwrap_or_default();
+    let (op, started) = crate::jobs::start_duplicate_check(
+        state.store.clone(),
+        state.jobs.clone(),
+        std::sync::Arc::new(TauriSink(app)),
+        &req.scan_id,
+        scope,
+        exclusions(&state),
+    )?;
+    if started {
+        tracing::info!(operation_id = %op, ?scope, "duplicate check started");
+    } else {
+        tracing::info!(operation_id = %op, ?scope, "duplicate check already running");
+    }
     Ok(JobStarted { operation_id: op })
+}
+
+/// The duplicate check running for a scan and scope, with its last progress;
+/// `null` if none is running.
+#[tauri::command]
+pub async fn duplicates_check_status(
+    state: State<'_, AppState>,
+    req: DuplicatesFindRequest,
+) -> AppResult<Option<DuplicatesCheckStatus>> {
+    Ok(state
+        .jobs
+        .dup_checks
+        .status(&req.scan_id, req.scope.unwrap_or_default())
+        .map(|(operation_id, progress)| DuplicatesCheckStatus {
+            operation_id,
+            progress,
+        }))
 }
 
 #[tauri::command]

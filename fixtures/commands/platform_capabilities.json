@@ -6,7 +6,7 @@
       "response": {
         "os": "macos",
         "trash": true,
-        "trashUndo": false,
+        "trashUndo": true,
         "lanDiscovery": true,
         "folderMonitoring": false,
         "resumableTransfers": true,
@@ -21,7 +21,7 @@
       "response": {
         "os": "windows",
         "trash": true,
-        "trashUndo": true,
+        "trashUndo": false,
         "lanDiscovery": true,
         "folderMonitoring": false,
         "resumableTransfers": true,

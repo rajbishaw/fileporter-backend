@@ -1,8 +1,11 @@
 //! Duplicate detection (size → first 64 KB → full BLAKE3) and plans that
 //! remove duplicates while always keeping at least one copy.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use fp_core::dto::{
@@ -14,7 +17,7 @@ use fp_core::dto::{
 use fp_core::events::{self as ev, emit, EventSink, OpCompleted, OpPhase, OpProgress};
 use fp_core::AppError;
 use fp_core::ErrorCode;
-use fp_fs::hash::{hash_file, PARTIAL};
+use fp_fs::hash::{empty_hash, hash_file_buf, BUF, PARTIAL};
 use fp_store::dupes::{DupGroupRow, KeepOrder, ALL_SET};
 use fp_store::files::FileRecord;
 use fp_store::Store;
@@ -152,13 +155,46 @@ fn fresh(f: &FileRecord) -> bool {
 /// sizes at a time so memory stays flat however large the scan is.
 const CHUNK_FILES: u32 = 2000;
 
+/// How often progress is reported while files are being read.
+const TICK: Duration = Duration::from_millis(100);
+
+/// Threads reading files at once: enough to hide per-file open latency
+/// (antivirus scanning on Windows, network folders) without flooding a
+/// spinning disk.
+fn workers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 8)
+}
+
+/// Progress shared by the reading threads.
+#[derive(Default)]
+struct Counters {
+    skipped: AtomicU32,
+    /// Files whose outcome is known (hashed as far as needed, or skipped).
+    done: AtomicU32,
+    bytes: AtomicU64,
+    bytes_total: AtomicU64,
+}
+
+impl Counters {
+    fn count(&self) {
+        self.done.fetch_add(1, Relaxed);
+    }
+    /// Changed since the scan or unreadable: counted as skipped.
+    fn skip(&self) {
+        self.skipped.fetch_add(1, Relaxed);
+        self.done.fetch_add(1, Relaxed);
+    }
+}
+
 struct Hasher<'a> {
     token: &'a CancellationToken,
-    skipped: u32,
-    done: u32,
+    sink: &'a dyn EventSink,
+    op: &'a str,
     total: u32,
-    bytes: u64,
-    bytes_total: u64,
+    c: Counters,
+    last: Cell<Instant>,
     /// Hash results waiting to be written (one transaction per chunk).
     out: Vec<(String, Option<String>, Option<String>)>,
 }
@@ -171,107 +207,298 @@ type Step<T> = Result<T, ()>;
 /// duplicates are always decided by the full hash.
 const PARTIAL_DIGITS: usize = 16;
 
+/// What stage 1 found out about one file.
+enum First {
+    /// Changed since the scan, or unreadable: recorded with no hashes.
+    Skipped,
+    /// Hashes carried over from the previous check (nothing read).
+    Known {
+        partial: String,
+        full: Option<String>,
+    },
+    /// Hash of the first 64 KB (the whole file when smaller), computed now.
+    Hashed(String),
+}
+
 /// A file in a size group, with what is known about its content.
-struct Item<'a> {
-    file: &'a FileRecord,
+struct Item {
+    /// Index into the chunk's work list.
+    at: usize,
     partial: String,
     full: Option<String>,
     /// Hashes computed now that need writing back.
     dirty: bool,
 }
 
-impl Hasher<'_> {
-    fn hash(&mut self, f: &FileRecord, limit: Option<u64>) -> Step<Option<String>> {
-        let token = self.token;
-        let bytes = &mut self.bytes;
-        match hash_file(&f.abs_path(), limit, &|| token.is_cancelled(), &mut |n| {
-            *bytes += n
-        }) {
-            Ok(h) => Ok(Some(h)),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Err(()),
-            Err(_) => {
-                self.skipped += 1;
-                self.done += 1;
-                self.out.push((f.item.id.clone(), None, None));
-                Ok(None)
+/// Run `work` for every index in `0..n` on a few threads while the calling
+/// thread reports progress. Results come back by index; `None` where the
+/// check was cancelled first (`work` returns `None` when cancelled mid-file).
+/// Each thread gets its own read buffer of `buf_len` bytes.
+fn par_map<T: Send>(
+    token: &CancellationToken,
+    n: usize,
+    buf_len: usize,
+    on_tick: &dyn Fn(),
+    work: &(dyn Fn(usize, &mut [u8]) -> Option<T> + Sync),
+) -> Vec<Option<T>> {
+    let mut res: Vec<Option<T>> = std::iter::repeat_with(|| None).take(n).collect();
+    if n == 0 {
+        return res;
+    }
+    let next = AtomicUsize::new(0);
+    let (tx, rx) = mpsc::channel::<Vec<(usize, T)>>();
+    std::thread::scope(|s| {
+        for _ in 0..workers().min(n) {
+            let (tx, next) = (tx.clone(), &next);
+            s.spawn(move || {
+                let mut buf = vec![0u8; buf_len];
+                let mut got = Vec::new();
+                while !token.is_cancelled() {
+                    let i = next.fetch_add(1, Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    match work(i, &mut buf) {
+                        Some(v) => got.push((i, v)),
+                        None => break,
+                    }
+                }
+                let _ = tx.send(got);
+            });
+        }
+        drop(tx);
+        loop {
+            match rx.recv_timeout(TICK) {
+                Ok(got) => {
+                    for (i, v) in got {
+                        res[i] = Some(v);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
+            on_tick();
+        }
+    });
+    res
+}
+
+impl Hasher<'_> {
+    /// Report progress, at most every [`TICK`] unless `force`d. Calling
+    /// thread only, so events stay in order and never go backwards.
+    fn tick(&self, force: bool) {
+        if !force && self.last.get().elapsed() < TICK {
+            return;
+        }
+        self.last.set(Instant::now());
+        progress(
+            self.sink,
+            self.op,
+            self.c.done.load(Relaxed).min(self.total),
+            self.total,
+            self.c.bytes.load(Relaxed),
+            self.c.bytes_total.load(Relaxed),
+        );
+    }
+}
+
+/// Stage 1 for one file, on a worker thread. `None` means cancelled.
+fn first(
+    c: &Counters,
+    token: &CancellationToken,
+    size: u64,
+    f: &FileRecord,
+    buf: &mut [u8],
+) -> Option<First> {
+    let first = size.min(PARTIAL);
+    if !fresh(f) {
+        c.bytes_total.fetch_sub(first, Relaxed);
+        c.skip();
+        return Some(First::Skipped);
+    }
+    let small_known = (size <= PARTIAL).then(|| f.content_hash.clone()).flatten();
+    let known = f.partial_hash.clone().or_else(|| {
+        small_known
+            .as_ref()
+            .map(|h| h[..PARTIAL_DIGITS.min(h.len())].to_string())
+    });
+    if let Some(partial) = known {
+        c.bytes_total.fetch_sub(first, Relaxed);
+        let full = f.content_hash.clone();
+        if full.is_some() {
+            c.count(); // nothing more to read
+        }
+        return Some(First::Known { partial, full });
+    }
+    if size == 0 {
+        // Nothing to read: don't open it (antivirus scans every open).
+        c.count();
+        return Some(First::Hashed(empty_hash()));
+    }
+    match read(c, token, f, Some(PARTIAL), size.min(PARTIAL), buf)? {
+        Some(h) => {
+            if size <= PARTIAL {
+                c.count(); // that was the whole file
+            }
+            Some(First::Hashed(h))
+        }
+        None => Some(First::Skipped),
+    }
+}
+
+/// Full hash of one file, on a worker thread. `None` means cancelled,
+/// `Some(None)` unreadable.
+fn full(
+    c: &Counters,
+    token: &CancellationToken,
+    f: &FileRecord,
+    buf: &mut [u8],
+) -> Option<Option<String>> {
+    let h = read(c, token, f, None, f.item.size_bytes, buf)?;
+    if h.is_some() {
+        c.count();
+    }
+    Some(h)
+}
+
+/// Hash `f` (up to `limit` bytes, `expect` of them counted in the bytes
+/// total). `None` means cancelled, `Some(None)` unreadable: counted as
+/// skipped and its unread bytes taken off the total.
+fn read(
+    c: &Counters,
+    token: &CancellationToken,
+    f: &FileRecord,
+    limit: Option<u64>,
+    expect: u64,
+    buf: &mut [u8],
+) -> Option<Option<String>> {
+    let mut got = 0;
+    let r = hash_file_buf(
+        &f.abs_path(),
+        limit,
+        buf,
+        &|| token.is_cancelled(),
+        &mut |n| {
+            got += n;
+            c.bytes.fetch_add(n, Relaxed);
+        },
+    );
+    match r {
+        Ok(h) => Some(Some(h)),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => None,
+        Err(_) => {
+            c.bytes_total.fetch_sub(expect.saturating_sub(got), Relaxed);
+            c.skip();
+            Some(None)
         }
     }
+}
 
-    /// One size group (two or more files of `size` bytes). Stage 1: hash of
-    /// the first 64 KB (the whole file when smaller). Stage 2: full hash only
-    /// for files whose first 64 KB matches another file's. Hashes carried over
-    /// from the previous scan (unchanged files) are reused without reading.
-    fn group(&mut self, size: u64, files: &[FileRecord]) -> Step<()> {
-        let first = size.min(PARTIAL);
+impl Hasher<'_> {
+    /// The size groups of one chunk (each two or more files of one size).
+    /// Stage 1: hash of the first 64 KB (the whole file when smaller), for
+    /// every file of the chunk in parallel. Stage 2: full hash, in parallel,
+    /// only for files whose first 64 KB matches another file's of the same
+    /// size. Hashes carried over from the previous scan (unchanged files)
+    /// are reused without reading. Whatever was hashed is queued in `out`,
+    /// even when cancelled.
+    fn chunk(&mut self, groups: &[(u64, &[FileRecord])]) -> Step<()> {
+        let files: Vec<(u64, &FileRecord)> = groups
+            .iter()
+            .flat_map(|(size, g)| g.iter().map(move |f| (*size, f)))
+            .collect();
+        let (this, c, token) = (&*self, &self.c, self.token);
+        let firsts = par_map(
+            token,
+            files.len(),
+            PARTIAL as usize,
+            &|| this.tick(false),
+            &|i, buf| first(c, token, files[i].0, files[i].1, buf),
+        );
+        let mut cancelled = self.token.is_cancelled() || firsts.iter().any(Option::is_none);
+
+        // Items of each group, sorted by partial hash, group after group.
         let mut items: Vec<Item> = Vec::with_capacity(files.len());
-        for f in files {
-            if self.token.is_cancelled() {
-                return Err(());
+        let mut ranges = Vec::with_capacity(groups.len());
+        for (at, r) in firsts.into_iter().enumerate() {
+            let size = files[at].0;
+            if at == 0 || size != files[at - 1].0 {
+                ranges.push(items.len()..items.len());
             }
-            if !fresh(f) {
-                self.skipped += 1;
-                self.done += 1;
-                self.bytes_total -= first;
-                self.out.push((f.item.id.clone(), None, None));
-                continue;
-            }
-            let small_known = (size <= PARTIAL).then(|| f.content_hash.clone()).flatten();
-            let known = f.partial_hash.clone().or_else(|| {
-                small_known
-                    .as_ref()
-                    .map(|h| h[..PARTIAL_DIGITS.min(h.len())].to_string())
-            });
-            if let Some(partial) = known {
-                self.bytes_total -= first;
-                items.push(Item {
-                    file: f,
-                    partial,
-                    full: f.content_hash.clone(),
-                    dirty: false,
-                });
-                continue;
-            }
-            let Some(h) = self.hash(f, Some(PARTIAL))? else {
-                continue;
+            let (partial, full, dirty) = match r {
+                None => continue, // cancelled before this file
+                Some(First::Skipped) => {
+                    self.out.push((files[at].1.item.id.clone(), None, None));
+                    continue;
+                }
+                Some(First::Known { partial, full }) => (partial, full, false),
+                // Up to 64 KB, the first-64-KB hash is the whole file's hash.
+                Some(First::Hashed(h)) => (
+                    h[..PARTIAL_DIGITS].to_string(),
+                    (size <= PARTIAL).then_some(h),
+                    true,
+                ),
             };
-            let partial = h[..PARTIAL_DIGITS].to_string();
-            // Up to 64 KB, the first-64-KB hash is the whole file's hash.
-            let full = (size <= PARTIAL).then_some(h);
             items.push(Item {
-                file: f,
+                at,
                 partial,
                 full,
-                dirty: true,
+                dirty,
             });
+            ranges.last_mut().expect("range started").end = items.len();
         }
-        items.sort_by(|a, b| a.partial.cmp(&b.partial));
-        for same in items.chunk_by_mut(|a, b| a.partial == b.partial) {
-            if same.len() > 1 {
-                for it in same.iter_mut().filter(|it| it.full.is_none()) {
-                    self.bytes_total += size;
-                    let Some(h) = self.hash(it.file, None)? else {
-                        it.dirty = false; // recorded as unreadable
-                        it.partial.clear();
-                        continue;
-                    };
+
+        // Which files need a full hash.
+        let mut need: Vec<usize> = Vec::new();
+        if !cancelled {
+            for r in &ranges {
+                let group = &mut items[r.clone()];
+                group.sort_by(|a, b| a.partial.cmp(&b.partial));
+                let mut start = r.start;
+                for same in group.chunk_by(|a, b| a.partial == b.partial) {
+                    for (k, it) in same.iter().enumerate() {
+                        if it.full.is_some() {
+                            continue; // already counted in stage 1
+                        }
+                        if same.len() > 1 {
+                            self.c.bytes_total.fetch_add(files[it.at].0, Relaxed);
+                            need.push(start + k);
+                        } else {
+                            self.c.count(); // unique first 64 KB: not a duplicate
+                        }
+                    }
+                    start += same.len();
+                }
+            }
+        }
+
+        let (this, c, items_ref) = (&*self, &self.c, &items);
+        let fulls = par_map(token, need.len(), BUF, &|| this.tick(false), &|j, buf| {
+            full(c, token, files[items_ref[need[j]].at].1, buf)
+        });
+        for (j, r) in fulls.into_iter().enumerate() {
+            let it = &mut items[need[j]];
+            match r {
+                None => cancelled = true, // keep the first-64-KB hash
+                Some(Some(h)) => {
                     it.full = Some(h);
                     it.dirty = true;
                 }
-            }
-            for it in same.iter() {
-                if it.partial.is_empty() {
-                    continue;
-                }
-                self.done += 1;
-                if it.dirty {
-                    self.out.push((
-                        it.file.item.id.clone(),
-                        Some(it.partial.clone()),
-                        it.full.clone(),
-                    ));
+                Some(None) => {
+                    it.dirty = false;
+                    self.out.push((files[it.at].1.item.id.clone(), None, None));
                 }
             }
+        }
+        for it in items.iter().filter(|it| it.dirty) {
+            self.out.push((
+                files[it.at].1.item.id.clone(),
+                Some(it.partial.clone()),
+                it.full.clone(),
+            ));
+        }
+        if cancelled || self.token.is_cancelled() {
+            return Err(());
         }
         Ok(())
     }
@@ -295,21 +522,18 @@ fn run_find(
     let sizes = store.dup_sizes_in(&scan_ids)?;
     let mut h = Hasher {
         token,
-        skipped: 0,
-        done: 0,
+        sink,
+        op,
         total: sizes.iter().map(|(_, n)| n).sum(),
-        bytes: 0,
-        bytes_total: sizes.iter().map(|(s, n)| s.min(&PARTIAL) * *n as u64).sum(),
+        c: Counters::default(),
+        last: Cell::new(Instant::now()),
         out: Vec::new(),
     };
-    let mut last = Instant::now() - Duration::from_secs(1);
-    let mut tick = |h: &Hasher, force: bool| {
-        if force || last.elapsed() >= Duration::from_millis(100) {
-            last = Instant::now();
-            progress(sink, op, h.done, h.total, h.bytes, h.bytes_total);
-        }
-    };
-    tick(&h, true);
+    h.c.bytes_total.store(
+        sizes.iter().map(|(s, n)| s.min(&PARTIAL) * *n as u64).sum(),
+        Relaxed,
+    );
+    h.tick(true);
 
     let mut i = 0;
     while i < sizes.len() {
@@ -323,25 +547,23 @@ fn run_find(
         let wanted = &sizes[start..i];
         let rows =
             store.dup_candidates_between_in(&scan_ids, wanted[0].0, wanted[wanted.len() - 1].0)?;
-        let mut cancelled = false;
-        for group in rows.chunk_by(|a, b| a.item.size_bytes == b.item.size_bytes) {
-            let size = group[0].item.size_bytes;
-            if group.len() < 2 || wanted.binary_search_by_key(&size, |w| w.0).is_err() {
-                continue;
-            }
-            if h.group(size, group).is_err() {
-                cancelled = true;
-                break;
-            }
-            tick(&h, false);
-        }
+        let groups: Vec<(u64, &[FileRecord])> = rows
+            .chunk_by(|a, b| a.item.size_bytes == b.item.size_bytes)
+            .map(|g| (g[0].item.size_bytes, g))
+            .filter(|(size, g)| g.len() > 1 && wanted.binary_search_by_key(size, |w| w.0).is_ok())
+            .collect();
+        let cancelled = h.chunk(&groups).is_err();
+        h.tick(false);
         // Keep what was hashed even when cancelled: the next check reuses it.
         store.files_set_hashes(&std::mem::take(&mut h.out))?;
         if cancelled {
-            return Ok(((0, 0, 0), h.skipped, true));
+            h.tick(true);
+            return Ok(((0, 0, 0), h.c.skipped.load(Relaxed), true));
         }
     }
-    tick(&h, true);
+    // Every candidate has been accounted for.
+    h.c.done.fetch_max(h.total, Relaxed);
+    h.tick(true);
     // Every scan's own candidates were part of this check.
     for id in &scan_ids {
         store.scan_mark_dupes_checked(id)?;
@@ -358,7 +580,11 @@ fn run_find(
             protected += r.groups;
         }
     }
-    Ok(((groups, freeable, protected), h.skipped, false))
+    Ok((
+        (groups, freeable, protected),
+        h.c.skipped.load(Relaxed),
+        false,
+    ))
 }
 
 fn joined(ids: &[String]) -> String {
@@ -416,15 +642,14 @@ fn keep_order<'a>(
             }
             let p = Path::new(raw);
             let (scan_id, rel) = if p.is_absolute() {
-                let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                let canon = fp_fs::paths::resolve_lenient(p);
                 spec.scans
                     .iter()
-                    .filter(|(_, r)| canon.starts_with(r))
+                    .filter(|(_, r)| fp_fs::paths::is_within(&canon, r))
                     .max_by_key(|(_, r)| r.as_os_str().len())
                     .map(|(s, r)| {
-                        let rel = canon
-                            .strip_prefix(r)
-                            .unwrap_or(Path::new(""))
+                        let rel = fp_fs::paths::strip_root(&canon, r)
+                            .unwrap_or_default()
                             .components()
                             .map(|c| c.as_os_str().to_string_lossy().into_owned())
                             .collect::<Vec<_>>()
@@ -520,14 +745,11 @@ pub fn page_with(
     }
 
     let rows = store.dup_group_rows(&spec.key, &ctx_strs, min, include_kept, offset, limit)?;
+    let ids: Vec<String> = rows.iter().map(|r| r.group_id.clone()).collect();
+    let files =
+        store.dup_groups_members(&spec.key, &ids, order, Some(DUPLICATE_GROUP_FILES as u32))?;
     let mut items = Vec::with_capacity(rows.len());
-    for row in rows {
-        let files = store.dup_group_members(
-            &spec.key,
-            &row.group_id,
-            order,
-            Some(DUPLICATE_GROUP_FILES as u32),
-        )?;
+    for (row, files) in rows.into_iter().zip(files) {
         if !files.is_empty() {
             items.push(group_dto(row, files));
         }
@@ -713,4 +935,312 @@ pub fn preview_with(
         root.clone(),
         keepers,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fp_core::events::Recorder;
+    use fp_store::scans::ScanCounts;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct Fx {
+        _dir: tempfile::TempDir,
+        store: Store,
+        scan_id: String,
+        /// Expected groups (file names) and files that should be skipped.
+        want: BTreeSet<Vec<String>>,
+        skipped: u32,
+    }
+
+    fn scan_into(store: &Store, root: &Path) -> String {
+        let folder = store.folder_grant(root, "Test").unwrap();
+        let scan_id = fp_core::ids::new_id("scan");
+        store
+            .scan_create(&scan_id, "op-scan", &folder.id, false)
+            .unwrap();
+        let mut found = vec![];
+        fp_fs::scan(
+            root,
+            &Default::default(),
+            &|| false,
+            &mut |f| found.push(f),
+            &mut |_| {},
+        )
+        .unwrap();
+        store.files_insert(&scan_id, &found).unwrap();
+        store
+            .scan_complete(
+                &scan_id,
+                ScanCounts {
+                    files: found.len() as u32,
+                    folders: 0,
+                    bytes: 0,
+                    skipped: 0,
+                },
+            )
+            .unwrap();
+        scan_id
+    }
+
+    /// Duplicates of many sizes (more than one chunk), unique files,
+    /// same-size files that differ in or after the first 64 KB, zero-byte
+    /// files, a file changed since the scan and an unreadable one.
+    fn mixed() -> Fx {
+        let dir = tempfile::tempdir().unwrap();
+        let root: PathBuf = fp_fs::paths::canonicalize(dir.path()).unwrap();
+        let mut want: Vec<Vec<String>> = Vec::new();
+        let mut put = |name: String, body: &[u8], group: Option<usize>| {
+            fs::write(root.join(&name), body).unwrap();
+            if let Some(g) = group {
+                if want.len() <= g {
+                    want.resize(g + 1, vec![]);
+                }
+                want[g].push(name);
+            }
+        };
+        let mut g = 0;
+        // 2,100 tiny files: 700 groups of 3 over sizes 1 to 3 bytes.
+        for i in 0..2100 {
+            put(
+                format!("m{i}"),
+                (i % 700).to_string().as_bytes(),
+                Some(g + i % 700),
+            );
+        }
+        g += 700;
+        // Groups of 2 to 4 copies, small and over 64 KB.
+        for k in 0..30usize {
+            let size = if k % 2 == 0 {
+                5_000 + k * 7
+            } else {
+                70_000 + k * 1_000
+            };
+            for c in 0..2 + k % 3 {
+                put(format!("g{k}-{c}"), &vec![k as u8 + 1; size], Some(g));
+            }
+            g += 1;
+        }
+        // Same size and first 64 KB, different after; plus one that differs
+        // in its first byte.
+        let x = vec![5u8; 100_000];
+        let mut y = x.clone();
+        y[99_999] = 6;
+        let mut z = x.clone();
+        z[0] = 7;
+        put("nearA1".into(), &x, Some(g));
+        put("nearA2".into(), &x, Some(g));
+        put("nearB1".into(), &y, Some(g + 1));
+        put("nearB2".into(), &y, Some(g + 1));
+        put("head".into(), &z, None);
+        g += 2;
+        // Same size, different content; unique sizes; zero-byte files.
+        put("s1".into(), b"abcdefgh", None);
+        put("s2".into(), b"stuvwxyz", None);
+        for i in 0..5 {
+            put(format!("u{i}"), &vec![9u8; 200_000 + i], None);
+        }
+        for i in 0..3 {
+            put(format!("zero{i}"), b"", None);
+        }
+        // Changed since the scan: left out of its group.
+        for i in 0..3 {
+            put(format!("chg{i}"), &[3u8; 777], (i < 2).then_some(g));
+        }
+        g += 1;
+        // Unreadable (where permissions allow it).
+        for i in 0..3 {
+            put(format!("nr{i}"), &[4u8; 888], Some(g));
+        }
+        let store = Store::open_in_memory().unwrap();
+        let scan_id = scan_into(&store, &root);
+
+        let changed = root.join("chg2");
+        fs::write(&changed, [8u8; 777]).unwrap();
+        let t = std::time::SystemTime::now() - Duration::from_secs(86_400);
+        fs::File::options()
+            .write(true)
+            .open(&changed)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        // Only the Unix block below adds to it.
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut skipped = 1;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let p = root.join("nr2");
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::File::open(&p).is_err() {
+                want[g].retain(|n| n != "nr2");
+                skipped += 1;
+            }
+        }
+        let want = want
+            .into_iter()
+            .map(|mut v| {
+                v.sort();
+                v
+            })
+            .collect();
+        Fx {
+            _dir: dir,
+            store,
+            scan_id,
+            want,
+            skipped,
+        }
+    }
+
+    fn groups(fx: &Fx) -> BTreeSet<Vec<String>> {
+        list(&fx.store, &fx.scan_id)
+            .unwrap()
+            .into_iter()
+            .map(|g| {
+                // Every member really has the group's content.
+                for f in &g.files {
+                    assert_eq!(f.size_bytes, g.size_bytes);
+                }
+                let mut v: Vec<String> = g.files.into_iter().map(|f| f.name).collect();
+                v.sort();
+                v
+            })
+            .collect()
+    }
+
+    #[test]
+    fn parallel_hashing_finds_the_same_groups() {
+        let fx = mixed();
+        let rec = Recorder::default();
+        let done = find(
+            &fx.store,
+            &rec,
+            "op",
+            &fx.scan_id,
+            &CancellationToken::new(),
+        );
+        assert_eq!(done.status, OperationStatus::Completed, "{done:?}");
+        assert_eq!(done.skipped, fx.skipped, "{}", done.detail);
+        assert_eq!(done.succeeded as usize, fx.want.len());
+        assert_eq!(groups(&fx), fx.want);
+        // Again, reusing the stored hashes: same answer, nothing read.
+        let rec = Recorder::default();
+        let again = find(
+            &fx.store,
+            &rec,
+            "op2",
+            &fx.scan_id,
+            &CancellationToken::new(),
+        );
+        assert_eq!(again.status, OperationStatus::Completed);
+        assert_eq!(groups(&fx), fx.want);
+        let last = rec.last(ev::OP_PROGRESS).unwrap();
+        assert_eq!(last["bytesDone"], 0, "{last}");
+    }
+
+    #[test]
+    fn progress_is_monotonic_and_ends_at_total() {
+        let fx = mixed();
+        let rec = Recorder::default();
+        find(
+            &fx.store,
+            &rec,
+            "op",
+            &fx.scan_id,
+            &CancellationToken::new(),
+        );
+        let events = rec.all(ev::OP_PROGRESS);
+        assert!(events.len() >= 2);
+        let total = events[0]["total"].as_u64().unwrap();
+        assert!(total > 2000, "every candidate counted: {total}");
+        let mut prev = 0;
+        for e in &events {
+            assert_eq!(e["total"].as_u64(), Some(total));
+            let c = e["completed"].as_u64().unwrap();
+            assert!(c >= prev, "went backwards: {prev} then {c}");
+            assert!(c <= total);
+            prev = c;
+        }
+        let last = events.last().unwrap();
+        assert_eq!(last["completed"].as_u64(), Some(total));
+        assert_eq!(last["bytesDone"], last["bytesTotal"], "{last}");
+    }
+
+    /// Cancels the check as soon as it reports that it has started.
+    struct CancelOnProgress(CancellationToken, Recorder);
+    impl EventSink for CancelOnProgress {
+        fn emit_json(&self, event: &str, payload: serde_json::Value) {
+            if event == ev::OP_PROGRESS {
+                self.0.cancel();
+            }
+            self.1.emit_json(event, payload);
+        }
+    }
+
+    #[test]
+    fn cancelling_mid_check_returns_cancelled_then_a_rerun_finishes() {
+        let fx = mixed();
+        let token = CancellationToken::new();
+        let sink = CancelOnProgress(token.clone(), Recorder::default());
+        let done = find(&fx.store, &sink, "op", &fx.scan_id, &token);
+        assert_eq!(done.status, OperationStatus::Cancelled, "{done:?}");
+        let spec = resolve(&fx.store, &fx.scan_id, DuplicateScope::Scan).unwrap();
+        assert!(!checked(&fx.store, &spec).unwrap(), "not a finished check");
+        let rerun = find(
+            &fx.store,
+            &Recorder::default(),
+            "op2",
+            &fx.scan_id,
+            &CancellationToken::new(),
+        );
+        assert_eq!(rerun.status, OperationStatus::Completed);
+        assert_eq!(groups(&fx), fx.want);
+    }
+
+    /// Times a duplicate check of `FP_DUP_BENCH_DIR` (for example from
+    /// `scripts/bench/gen_content.py`). Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_find() {
+        let Ok(dir) = std::env::var("FP_DUP_BENCH_DIR") else {
+            return;
+        };
+        let store = Store::open_in_memory().unwrap();
+        let scan_id = scan_into(&store, &fp_fs::paths::canonicalize(dir).unwrap());
+        let rec = Recorder::default();
+        let t = Instant::now();
+        let done = find(&store, &rec, "op", &scan_id, &CancellationToken::new());
+        let last = rec.last(ev::OP_PROGRESS).unwrap();
+        println!(
+            "first check: {:?}, {} groups, {} MB read, {} progress events",
+            t.elapsed(),
+            done.succeeded,
+            last["bytesDone"].as_u64().unwrap() / 1_000_000,
+            rec.all(ev::OP_PROGRESS).len()
+        );
+    }
+
+    #[test]
+    fn workers_stop_promptly_when_cancelled() {
+        let token = CancellationToken::new();
+        let ran = AtomicUsize::new(0);
+        let res = par_map(&token, 10_000, 16, &|| {}, &|i, _| {
+            ran.fetch_add(1, Relaxed);
+            if i == 50 {
+                token.cancel();
+            }
+            Some(i)
+        });
+        assert_eq!(res.len(), 10_000);
+        assert!(ran.load(Relaxed) < 50 + 2 * workers(), "{ran:?}");
+        assert!(res[9_999].is_none());
+        // Without cancelling, every item runs once, in place.
+        let all = par_map(&CancellationToken::new(), 5_000, 16, &|| {}, &|i, _| {
+            Some(i * 2)
+        });
+        assert!(all.iter().enumerate().all(|(i, v)| *v == Some(i * 2)));
+    }
 }

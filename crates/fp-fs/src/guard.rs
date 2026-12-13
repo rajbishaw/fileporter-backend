@@ -38,7 +38,7 @@ impl PathGuard {
     /// Canonicalise `root`. Fails if it doesn't exist or can't be read.
     pub fn new(root: &Path) -> Result<Self, GuardError> {
         Ok(Self {
-            root: std::fs::canonicalize(root)?,
+            root: crate::paths::canonicalize(root)?,
         })
     }
 
@@ -64,8 +64,8 @@ impl PathGuard {
     /// Resolve an existing path and check it is inside the root (following
     /// symlinks, so a link pointing outside is rejected).
     pub fn check_existing(&self, path: &Path) -> Result<PathBuf, GuardError> {
-        let canonical = std::fs::canonicalize(path)?;
-        if canonical.starts_with(&self.root) {
+        let canonical = crate::paths::canonicalize(path)?;
+        if crate::paths::is_within(&canonical, &self.root) {
             Ok(canonical)
         } else {
             Err(GuardError::OutsideRoot)

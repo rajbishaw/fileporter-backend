@@ -179,6 +179,10 @@ impl AppError {
     /// debug builds only.
     pub fn from_io(err: &std::io::Error) -> Self {
         use std::io::ErrorKind as K;
+        if is_file_in_use(err) {
+            return Self::new(ErrorCode::FileInUse, FILE_IN_USE_MESSAGE)
+                .with_details(serde_json::json!({ "os": err.to_string() }));
+        }
         let (code, message) = match err.kind() {
             K::PermissionDenied => (
                 ErrorCode::PermissionDenied,
@@ -204,6 +208,27 @@ impl AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+const FILE_IN_USE_MESSAGE: &str =
+    "This file is open in another app \u{2014} close it and try again.";
+
+/// Whether `err` means another program has the file open or locked:
+/// Windows sharing (32) and lock (33) violations, `EBUSY`/`ETXTBSY` on
+/// macOS and Linux. Worth a short retry, then shown as "file in use".
+pub fn is_file_in_use(err: &std::io::Error) -> bool {
+    let Some(code) = err.raw_os_error() else {
+        return false;
+    };
+    if cfg!(windows) {
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
+        matches!(code, 32 | 33)
+    } else if cfg!(unix) {
+        // EBUSY and ETXTBSY (the same numbers on macOS, Linux and the BSDs).
+        matches!(code, 16 | 26)
+    } else {
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +253,36 @@ mod tests {
             let s = serde_json::to_value(code).unwrap();
             assert_eq!(s.as_str().unwrap(), code.as_str());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sharing_and_lock_violations_are_file_in_use() {
+        for code in [32, 33] {
+            let e = AppError::from_io(&std::io::Error::from_raw_os_error(code));
+            assert_eq!(e.code, ErrorCode::FileInUse);
+            assert!(e.message.contains("open in another app"));
+            assert!(e.retryable);
+        }
+        let e = AppError::from_io(&std::io::Error::from_raw_os_error(5));
+        assert_eq!(e.code, ErrorCode::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn busy_files_are_file_in_use() {
+        for code in [16, 26] {
+            let io = std::io::Error::from_raw_os_error(code);
+            assert!(is_file_in_use(&io));
+            let e = AppError::from_io(&io);
+            assert_eq!(e.code, ErrorCode::FileInUse);
+            assert!(e.message.contains("open in another app"));
+            assert!(e.retryable);
+        }
+        // EACCES stays a permission problem.
+        let e = AppError::from_io(&std::io::Error::from_raw_os_error(13));
+        assert_eq!(e.code, ErrorCode::PermissionDenied);
+        assert!(!is_file_in_use(&std::io::Error::other("x")));
     }
 
     #[test]

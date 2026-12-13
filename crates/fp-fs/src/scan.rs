@@ -2,7 +2,8 @@
 //!
 //! - Never follows symlinks (they are recorded with `is_symlink`), so link
 //!   loops can't hang a scan and links can't lead outside the folder.
-//! - Doesn't descend into macOS packages (`.app`, `.photoslibrary`, …).
+//! - On macOS, doesn't descend into packages (`.app`, `.photoslibrary`, …).
+//!   Elsewhere such names are ordinary folders.
 //! - Reads metadata only: placeholders are flagged, never opened.
 //! - Unreadable entries are counted in `skipped` instead of failing the scan.
 //! - Cancellation is checked between entries.
@@ -69,6 +70,13 @@ pub enum ScanError {
     Root(#[from] std::io::Error),
 }
 
+/// macOS packages (`Safari.app`, `Photos Library.photoslibrary`) are opened
+/// as one item there; on Windows and Linux a folder named `x.app` or
+/// `Report.pages` is an ordinary folder and is scanned.
+fn skips_as_package(dir_name: &str) -> bool {
+    cfg!(target_os = "macos") && platform::is_package_dir(dir_name)
+}
+
 /// Walk `root`, calling `on_file` for each file and `on_progress` after each
 /// entry (throttle in the caller). Returns final stats.
 pub fn scan(
@@ -92,7 +100,7 @@ pub fn scan(
                 return true;
             }
             let name = e.file_name().to_string_lossy();
-            if e.file_type().is_dir() && platform::is_package_dir(&name) {
+            if e.file_type().is_dir() && skips_as_package(&name) {
                 return false;
             }
             if include_hidden || platform::icloud_stub_name(&name).is_some() {
@@ -248,7 +256,11 @@ mod tests {
     fn scans_metadata_and_categories() {
         let d = tree();
         let (files, stats) = run(d.path(), &ScanOptions::default());
-        let names: Vec<_> = files.iter().map(|f| f.rel_path.as_str()).collect();
+        let (package, names): (Vec<_>, Vec<_>) = files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .partition(|n| n.starts_with("Tool.app/"));
+        assert_eq!(package.is_empty(), cfg!(target_os = "macos"));
         assert_eq!(
             names,
             vec![
@@ -259,12 +271,13 @@ mod tests {
                 "Work/2026/Q3 Board Deck.PPTX"
             ]
         );
-        assert_eq!(stats.files, 5);
+        assert_eq!(stats.files as usize, 5 + package.len());
         assert_eq!(
-            stats.folders, 2,
-            "Work and Work/2026; hidden .git and package Tool.app not entered"
+            stats.folders,
+            if cfg!(target_os = "macos") { 2 } else { 4 },
+            "Work and Work/2026; hidden .git not entered; package Tool.app only skipped on macOS"
         );
-        assert_eq!(stats.bytes, 300 + 3 + 12 + 1000);
+        assert_eq!(stats.bytes, 300 + 3 + 12 + 1000 + package.len() as u64);
 
         let deck = files
             .iter()
@@ -328,7 +341,11 @@ mod tests {
         let names: Vec<_> = files.iter().map(|f| f.rel_path.as_str()).collect();
         assert!(names.contains(&".DS_Store"));
         assert!(names.contains(&".git/config"));
-        assert!(!names.iter().any(|n| n.starts_with("Tool.app")));
+        assert_eq!(
+            names.iter().any(|n| n.starts_with("Tool.app")),
+            !cfg!(target_os = "macos"),
+            "packages are only opaque on macOS"
+        );
         assert!(
             files
                 .iter()

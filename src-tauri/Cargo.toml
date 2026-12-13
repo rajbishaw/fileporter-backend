@@ -41,6 +41,9 @@ gethostname = "0.5"
 os_info = { version = "3", default-features = false }
 notify-debouncer-mini.workspace = true
 chrono.workspace = true
+# Single-instance lock folder, resolved before Tauri starts (same
+# lookup as Tauri's own app_local_data_dir).
+dirs = "7"
 
 [dev-dependencies]
 rusqlite.workspace = true

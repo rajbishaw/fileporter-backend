@@ -44,6 +44,9 @@ impl Store {
     /// Record a grant. Granting a path that is already granted returns the
     /// existing record instead of a duplicate.
     pub fn folder_grant(&self, path: &Path, display_name: &str) -> StoreResult<FolderRecord> {
+        // Never store the Windows verbatim form (`\\?\C:\…`) when the plain
+        // one means the same folder.
+        let path = &fp_fs::paths::simplified(path);
         let path_str = path.to_string_lossy();
         let conn = self.conn();
         if let Some(existing) = conn
@@ -73,7 +76,7 @@ impl Store {
 
     /// Active (not revoked) grants, oldest first.
     pub fn folders_list(&self) -> StoreResult<Vec<FolderRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLS} FROM granted_folders WHERE revoked_at IS NULL ORDER BY granted_at, id"
         ))?;
@@ -85,7 +88,7 @@ impl Store {
 
     pub fn folder_get(&self, id: &str) -> StoreResult<Option<FolderRecord>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!("SELECT {COLS} FROM granted_folders WHERE id = ?1 AND revoked_at IS NULL"),
                 params![id],

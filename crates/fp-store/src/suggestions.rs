@@ -176,7 +176,7 @@ fn not_dismissed(kind: SuggestionKind) -> String {
 
 impl Store {
     fn any_dismissed(&self) -> StoreResult<bool> {
-        Ok(self.conn().query_row(
+        Ok(self.read().query_row(
             "SELECT EXISTS(SELECT 1 FROM suggestion_dismissals)",
             [],
             |r| r.get(0),
@@ -201,7 +201,7 @@ impl Store {
             from.push_str(&not_dismissed(kind));
         }
         let sql = format!("SELECT COUNT(*), COALESCE(SUM(fl.size_bytes), 0) {from}");
-        let conn = self.conn();
+        let conn = self.read();
         let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
         Ok(conn.query_row(&sql, refs.as_slice(), |r| {
             Ok((r.get(0)?, r.get::<_, i64>(1)? as u64))
@@ -239,7 +239,7 @@ impl Store {
         );
         args.push(Box::new(limit));
         args.push(Box::new(offset));
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&sql)?;
         let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
         let kind = kind_str(kind);
@@ -286,7 +286,7 @@ impl Store {
     ) -> StoreResult<Vec<SuggestionRow>> {
         const KEYS_CHUNK: u32 = 5000;
         let dismissed: HashSet<String> = if self.any_dismissed()? {
-            let conn = self.conn();
+            let conn = self.read();
             let mut stmt = conn.prepare("SELECT id FROM suggestion_dismissals")?;
             let ids = stmt
                 .query_map([], |r| r.get(0))?
@@ -395,7 +395,7 @@ impl Store {
 
     pub fn suggestions_dismissed_count(&self) -> StoreResult<u32> {
         Ok(self
-            .conn()
+            .read()
             .query_row("SELECT COUNT(*) FROM suggestion_dismissals", [], |r| {
                 r.get(0)
             })?)

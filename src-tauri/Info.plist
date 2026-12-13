@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Merged into the app's Info.plist by Tauri (it reads Info.plist next to tauri.conf.json). -->
+	<!-- Shown when macOS asks to allow access to the local network (needed for discovery and sharing). -->
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>FilePorter uses your local network to find your other computers on this network and send files to them.</string>
+	<!-- The Bonjour service FilePorter advertises and browses (fp-net discovery: _fileporter._tcp). -->
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_fileporter._tcp</string>
+	</array>
+</dict>
+</plist>

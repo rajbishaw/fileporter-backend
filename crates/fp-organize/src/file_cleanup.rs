@@ -26,14 +26,16 @@ use fp_core::dto::{
     OperationStatus, PlanKind,
 };
 use fp_core::events::{self as ev, emit, OpCompleted, OpPhase, OpProgress};
-use fp_core::{time, AppError, ErrorCode};
+use fp_core::{AppError, ErrorCode};
 use fp_fs::archive::{self, ArchiveError, Entry};
 use fp_store::files::FileRecord;
 use fp_store::ops::JournalRow;
 use fp_store::Store;
 use tokio_util::sync::CancellationToken;
 
-use crate::apply::{finished, journaled_trash, mtime_of, sync_records, Change, Counts, Env, Step};
+use crate::apply::{
+    finished, mtime_of, run_tasks, Change, Counts, Env, Journal, Step, Task, Throttle,
+};
 use crate::plan::{completed_scan, dest_folder, Builder, StoredPlan};
 use crate::undo::REVIEW_FOLDER;
 
@@ -44,9 +46,10 @@ fn invalid(msg: &str, field: &str) -> AppError {
     AppError::invalid_input(msg).with_details(serde_json::json!({ "field": field }))
 }
 
-/// Default zip name: "FilePorter Archive YYYY-MM-DD".
+/// Default zip name: "FilePorter Archive YYYY-MM-DD" (local date, like the
+/// date folders).
 fn default_archive_name() -> String {
-    format!("FilePorter Archive {}", &time::now()[..10])
+    format!("FilePorter Archive {}", crate::plan::local_today())
 }
 
 fn archive_name(req: &CleanupPreviewRequest) -> Result<String, AppError> {
@@ -58,12 +61,17 @@ fn archive_name(req: &CleanupPreviewRequest) -> Result<String, AppError> {
     let bad = name.is_empty()
         || name.chars().count() > 120
         || name.starts_with('.')
-        || name.chars().any(|c| {
-            matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
-        });
+        || name.chars().any(fp_core::names::is_forbidden_char);
     if bad {
         return Err(invalid(
             "Use a zip name of up to 120 characters without slashes or other special characters.",
+            "archiveName",
+        ));
+    }
+    // `CON.zip` and the like can't be opened or deleted on Windows.
+    if let Some(msg) = fp_core::names::problem(&format!("{name}.zip")) {
+        return Err(invalid(
+            &format!("Choose another zip name. {msg}"),
             "archiveName",
         ));
     }
@@ -412,37 +420,35 @@ pub(crate) fn run_archive(
     //    went into the zip. Not cancellable: the zip is complete either way,
     //    and stopping halfway would only leave a mix.
     let mut seq = 1u32;
-    let mut log = Vec::new();
-    for (i, (it, w)) in sp.items.iter().zip(&written).enumerate() {
-        progress(
-            env,
-            op,
-            OpPhase::Trashing,
-            i as u32,
-            total,
-            (bytes_total, bytes_total),
-        );
-        let same = archive::file_hash(&it.src).is_ok_and(|(h, n)| h == w.hash && n == w.size);
-        if !same {
-            let skipped = JournalRow {
-                seq,
-                action: ActionKind::Trash,
-                src: it.src.to_string_lossy().into_owned(),
-                dst: None,
-                size: it.size,
-                mtime: mtime_of(&it.src),
-                status: ItemOutcome::Skipped,
-                error_code: Some(ErrorCode::PlanStale.as_str().into()),
-            };
-            seq += 1;
-            let _ = env.store.journal_begin(op, &skipped);
-            c.skipped += 1;
-            continue;
+    let mut j = Journal::new(env.store, op, Some(sp));
+    let tasks: Vec<Task<'_>> = sp
+        .items
+        .iter()
+        .zip(&written)
+        .map(|(it, w)| Task::Trash {
+            path: &it.src,
+            verify: Some((w.hash, w.size)),
+        })
+        .collect();
+    let mut throttle = Throttle::default();
+    let mut trashing = |done: u32, force: bool| {
+        if throttle.ready(force) {
+            progress(
+                env,
+                op,
+                OpPhase::Trashing,
+                done,
+                total,
+                (bytes_total, bytes_total),
+            );
         }
-        match journaled_trash(env, op, &mut seq, &it.src) {
+    };
+    trashing(0, true);
+    run_tasks(env, &mut j, &mut seq, &tasks, None, |i, step, j| {
+        match step {
             Step::Done(_) => {
                 c.succeeded += 1;
-                log.push(Change::Removed(it.src.clone()));
+                j.changed(Change::Removed(sp.items[i].src.clone()));
             }
             Step::Skipped => c.skipped += 1,
             Step::Failed(e) => {
@@ -450,16 +456,10 @@ pub(crate) fn run_archive(
                 c.first_error.get_or_insert(e);
             }
         }
-    }
-    progress(
-        env,
-        op,
-        OpPhase::Trashing,
-        total,
-        total,
-        (bytes_total, bytes_total),
-    );
-    sync_records(env.store, sp, &log);
+        trashing(i as u32 + 1, false);
+    });
+    j.flush();
+    trashing(total, true);
     let status = crate::apply::final_status(&c, false);
     let note = if c.skipped > 0 {
         " Files that changed after they were zipped were left where they were."

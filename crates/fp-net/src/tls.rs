@@ -112,33 +112,32 @@ impl ClientCertVerifier for PinnedLater {
 }
 
 /// Acceptor (incoming) and connector (outgoing), both TLS 1.3 only and both
-/// presenting this device's certificate.
-pub fn endpoints(id: &Identity) -> (TlsAcceptor, TlsConnector) {
+/// presenting this device's certificate. Fails (never panics) if the key
+/// doesn't belong to the certificate.
+pub fn endpoints(id: &Identity) -> Result<(TlsAcceptor, TlsConnector), rustls::Error> {
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(PinnedLater(provider.clone()));
     let key = || PrivateKeyDer::Pkcs8(id.key.clone_key());
 
     let server = rustls::ServerConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(verifier.clone())
-        .with_single_cert(vec![id.cert.clone()], key())
-        .expect("server certificate");
+        .with_single_cert(vec![id.cert.clone()], key())?;
     let client = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .expect("TLS 1.3")
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(vec![id.cert.clone()], key())
-        .expect("client certificate");
-    (
+        .with_client_auth_cert(vec![id.cert.clone()], key())?;
+    Ok((
         TlsAcceptor::from(Arc::new(server)),
         TlsConnector::from(Arc::new(client)),
-    )
+    ))
 }
 
 pub fn server_name() -> ServerName<'static> {
-    ServerName::try_from("fileporter.local").expect("valid name")
+    ServerName::try_from("fileporter.local").unwrap_or(ServerName::IpAddress(
+        std::net::IpAddr::from([127, 0, 0, 1]).into(),
+    ))
 }
 
 /// Six-digit code from the session's exported keying material (RFC 5705 /

@@ -146,6 +146,10 @@ fn command_fixtures_match_dtos() {
     check_command::<ScanRef, Vec<CategorySummary>>("categories_summary", &mut s);
     check_command::<CategorizePreviewRequest, Plan>("categorize_preview", &mut s);
     check_command::<DuplicatesFindRequest, JobStarted>("duplicates_find", &mut s);
+    check_command::<DuplicatesFindRequest, Option<DuplicatesCheckStatus>>(
+        "duplicates_check_status",
+        &mut s,
+    );
     check_command::<DuplicatesListRequest, DuplicatesPage>("duplicates_list", &mut s);
     check_command::<DuplicatesPreviewRequest, Plan>("duplicates_preview", &mut s);
     check_command::<DuplicateGroupRef, ()>("duplicates_keep_group", &mut s);

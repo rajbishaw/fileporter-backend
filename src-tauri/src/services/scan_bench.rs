@@ -160,7 +160,7 @@ fn scan_bench() {
     let Some(root) = std::env::var_os("FP_BENCH_DIR") else {
         return;
     };
-    let root = std::fs::canonicalize(root).unwrap();
+    let root = fp_fs::paths::canonicalize(root).unwrap();
     let rounds: u32 = std::env::var("FP_BENCH_ROUNDS")
         .ok()
         .and_then(|v| v.parse().ok())

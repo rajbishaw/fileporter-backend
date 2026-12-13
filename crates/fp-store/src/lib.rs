@@ -17,11 +17,13 @@ pub mod settings;
 pub mod suggestions;
 pub mod transfers;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use fp_core::AppError;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -44,13 +46,43 @@ impl From<StoreError> for AppError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// Handle to the database. Cheap to share behind an `Arc`.
 /// Largest WAL file kept between checkpoints.
 const JOURNAL_LIMIT: i64 = 8 * 1024 * 1024;
 
+/// Read-only connections next to the writer (on-disk databases only).
+const READERS: usize = 3;
+
+/// Page cache of the writer, in KiB (negative = KiB for `cache_size`).
+/// Deleting a replaced scan touches every files index; with SQLite's 2 MB
+/// default most of those pages were read again for each batch.
+const WRITER_CACHE_KIB: i64 = 32 * 1024;
+/// Page cache of each reader, in KiB.
+const READER_CACHE_KIB: i64 = 8 * 1024;
+/// Bytes of the database file read through a memory map instead of
+/// `read()` calls: whole-scan reads (duplicate checks, totals) got ~1.5-2x
+/// faster on a 200 MB database. File-backed, so the OS can drop it.
+const MMAP_BYTES: i64 = 256 * 1024 * 1024;
+
+/// Handle to the database. Cheap to share behind an `Arc`.
+///
+/// One connection writes; reads go to a few read-only connections, so a
+/// page or list isn't stuck behind a long write (a scan inserting files, a
+/// duplicate rebuild). With WAL a reader sees every committed write.
 pub struct Store {
     conn: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
     path: Option<PathBuf>,
+    /// Bumped (after the commit) by every write that can change the
+    /// lifetime totals: journal rows and history pruning (see `ops`).
+    pub(crate) journal_gen: std::sync::atomic::AtomicU64,
+    /// Lifetime totals with the `journal_gen` they were computed at.
+    pub(crate) lifetime_cache: Mutex<Option<(u64, fp_core::dto::LifetimeTotals)>>,
+    /// Held while rows of replaced or aborted scans are deleted (see
+    /// `scans_purge`), so two callers don't delete the same rows.
+    pub(crate) purging: Mutex<()>,
+    /// Duplicate groups changed since each set was built (see `dupes`).
+    pub(crate) dup_dirty: Mutex<HashMap<String, dupes::Dirty>>,
 }
 
 impl Store {
@@ -130,10 +162,37 @@ impl Store {
     /// benches against a copy-free real database.
     #[cfg(test)]
     pub(crate) fn from_connection_unmigrated(conn: Connection) -> Self {
+        Self::wrap(conn, Vec::new(), None)
+    }
+
+    fn wrap(conn: Connection, readers: Vec<Connection>, path: Option<PathBuf>) -> Self {
         Self {
             conn: Mutex::new(conn),
-            path: None,
+            readers: readers.into_iter().map(Mutex::new).collect(),
+            next_reader: AtomicUsize::new(0),
+            path,
+            journal_gen: std::sync::atomic::AtomicU64::new(0),
+            lifetime_cache: Mutex::new(None),
+            purging: Mutex::new(()),
+            dup_dirty: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A read-only connection to the (migrated) database at `path`.
+    fn open_reader(path: &Path) -> StoreResult<Connection> {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -READER_CACHE_KIB)?;
+        conn.pragma_update(None, "mmap_size", MMAP_BYTES)?;
+        suggestions::register(&conn)?;
+        Ok(conn)
     }
 
     fn init(mut conn: Connection, path: Option<PathBuf>) -> StoreResult<Self> {
@@ -155,6 +214,8 @@ impl Store {
             // largest size forever.
             conn.pragma_update(None, "journal_size_limit", JOURNAL_LIMIT)?;
             conn.pragma_update(None, "temp_store", "MEMORY")?;
+            conn.pragma_update(None, "cache_size", -WRITER_CACHE_KIB)?;
+            conn.pragma_update(None, "mmap_size", MMAP_BYTES)?;
         }
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         suggestions::register(&conn)?;
@@ -169,32 +230,104 @@ impl Store {
             conn.execute_batch("PRAGMA temp_store = FILE; VACUUM; PRAGMA temp_store = MEMORY;")?;
             tracing::info!("database compacted and switched to incremental auto-vacuum");
         }
-        let store = Self {
-            conn: Mutex::new(conn),
-            path,
+        let readers = match &path {
+            Some(p) => (0..READERS)
+                .map(|_| Self::open_reader(p))
+                .collect::<StoreResult<Vec<_>>>()?,
+            None => Vec::new(),
         };
-        store.compact();
-        Ok(store)
+        // Opening does only what correctness needs (migrations). Clean-up
+        // (rows of replaced scans, free pages) is `maintenance`, which the app
+        // runs in the background once its window is up.
+        Ok(Self::wrap(conn, readers, path))
     }
 
-    /// Return free pages to the OS and shrink the WAL. Cheap; called after
-    /// large deletes (a scan replacing the previous one, an aborted scan).
+    /// Background clean-up, safe to run at any time and from any thread:
+    /// finish deleting rows of replaced, cancelled or failed scans (left by
+    /// a crash or quit mid-delete), then return free pages to the OS. Each
+    /// step holds the writer only briefly.
+    pub fn maintenance(&self) {
+        let started = std::time::Instant::now();
+        match self.scans_purge() {
+            Ok(0) => {}
+            Ok(rows) => tracing::info!(rows, "rows of old scans deleted"),
+            Err(e) => tracing::warn!(error = %e, "old scans not cleaned up"),
+        }
+        self.compact();
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "database maintenance done"
+        );
+    }
+
+    /// Return free pages to the OS and shrink the WAL, if enough is free to
+    /// be worth it (a quarter of the file, or 64 MB); otherwise the pages are
+    /// simply reused by the next writes. Called after large deletes (a scan
+    /// replaced or aborted, history pruned) and by `maintenance`. Frees
+    /// pages 16 MB at a time, letting other writes in between.
     pub fn compact(&self) {
+        /// Pages freed per step (16 MB with 4 KB pages).
+        const STEP: i64 = 4096;
         if self.path.is_none() {
             return;
         }
-        let conn = self.conn();
-        // incremental_vacuum frees pages as it is stepped: run it to the end.
-        let res = conn
-            .prepare("PRAGMA incremental_vacuum")
-            .and_then(|mut st| {
-                let mut rows = st.query([])?;
-                while rows.next()?.is_some() {}
-                Ok(())
-            })
-            .and_then(|_| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
-        if let Err(e) = res {
-            tracing::debug!(error = %e, "compact skipped");
+        let free_pages = |conn: &Connection| -> rusqlite::Result<(i64, i64, i64)> {
+            let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            let total: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let page: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            Ok((free, total, page))
+        };
+        let worth = |(free, total, page): (i64, i64, i64)| {
+            free > 0 && (free * 4 >= total || free * page >= 64 * 1024 * 1024)
+        };
+        let Ok(first) = free_pages(&self.conn()) else {
+            return;
+        };
+        if !worth(first) {
+            return;
+        }
+        let mut freed = false;
+        let mut left = first.0;
+        loop {
+            let conn = self.conn();
+            // incremental_vacuum(N) frees pages as it is stepped: run it to
+            // the end of this step.
+            let res = conn
+                .prepare(&format!("PRAGMA incremental_vacuum({STEP})"))
+                .and_then(|mut st| {
+                    let mut rows = st.query([])?;
+                    while rows.next()?.is_some() {}
+                    Ok(())
+                })
+                .and_then(|()| free_pages(&conn));
+            drop(conn);
+            match res {
+                Ok((free, _, _)) => {
+                    freed = true;
+                    // Done, or other writes free pages as fast as this
+                    // returns them: stop, the next compact goes on.
+                    if free == 0 || free >= left {
+                        break;
+                    }
+                    left = free;
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "compact stopped");
+                    break;
+                }
+            }
+            pause_for_writers();
+        }
+        if freed {
+            let conn = self.conn();
+            // A reader mid-query holds the checkpoint back: don't keep the
+            // writer (and every write) waiting long for it; the next compact
+            // catches up.
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+            if let Err(e) = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+                tracing::debug!(error = %e, "WAL not truncated");
+            }
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         }
     }
 
@@ -204,7 +337,7 @@ impl Store {
 
     pub fn schema_version(&self) -> StoreResult<i64> {
         Ok(self
-            .conn()
+            .read()
             .query_row("PRAGMA user_version", [], |r| r.get(0))?)
     }
 
@@ -214,6 +347,33 @@ impl Store {
         // still valid (SQLite rolls back the open transaction).
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    /// A connection for queries that only read: a free reader if there is
+    /// one, else the next in turn. The writer when there are no readers (an
+    /// in-memory database). Keep the guard short-lived, and never take a
+    /// second connection while holding one.
+    pub(crate) fn read(&self) -> MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            return self.conn();
+        }
+        for r in &self.readers {
+            match r.try_lock() {
+                Ok(g) => return g,
+                Err(std::sync::TryLockError::Poisoned(p)) => return p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+        }
+        let i = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        self.readers[i].lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+/// Between the batches of a long clean-up: give writers waiting for the
+/// connection a chance at it. (Releasing the lock isn't enough: the mutex
+/// isn't fair, so the batch loop took it straight back and a waiting write
+/// sat out the whole delete, 6 s in the scan bench.)
+pub(crate) fn pause_for_writers() {
+    std::thread::sleep(std::time::Duration::from_millis(3));
 }
 
 /// Backups of the database taken before a schema upgrade that are kept.
@@ -374,6 +534,90 @@ mod tests {
             })
             .unwrap();
         assert_eq!(kept, "1");
+    }
+
+    /// Migration 0012 on a database with scans in it: the old files indexes
+    /// are replaced, the fixed planner statistics are in place (also for the
+    /// read-only connections), and the data reads as before.
+    #[test]
+    fn live_indexes_migration_applies_to_an_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fileporter.db");
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            migrations::run_with(&mut conn, &migrations::MIGRATIONS[..11]).unwrap();
+            conn.execute_batch(
+                "INSERT INTO granted_folders(id, path, display_name, granted_at)
+                     VALUES ('fld-1', '/x', 'x', '2026-01-01T00:00:00Z');
+                 INSERT INTO scans(id, folder_id, operation_id, started_at, status)
+                     VALUES ('scan-1', 'fld-1', 'op-1', '2026-01-01T00:00:00Z', 'completed');
+                 INSERT INTO files(id, scan_id, rel_path, name, name_key, size_bytes, file_kind,
+                                   modified_at)
+                     VALUES ('f-1', 'scan-1', 'a/b.txt', 'b.txt', 'b.txt', 5, 'document',
+                             '2026-01-01T00:00:00Z'),
+                            ('f-2', 'scan-1', 'c.png', 'c.png', 'c.png', 9, 'image', NULL);",
+            )
+            .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), migrations::LATEST);
+        let column = |sql: &str, i: usize| -> Vec<String> {
+            let conn = store.read();
+            let mut st = conn.prepare(sql).unwrap();
+            let v = st
+                .query_map([], |r| r.get(i))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            v
+        };
+        let names = |sql: &str| column(sql, 0);
+        let indexes = names(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'files'
+               AND name NOT LIKE 'sqlite_%' ORDER BY name",
+        );
+        assert_eq!(
+            indexes,
+            [
+                "files_live_kind",
+                "files_live_modified",
+                "files_live_name",
+                "files_live_size",
+                "files_scan_dupes",
+                "files_scan_path",
+                "files_scan_temp"
+            ]
+        );
+        // Every index of these tables has its statistics row.
+        let missing = names(
+            "SELECT name FROM sqlite_master WHERE type = 'index'
+               AND tbl_name IN ('files', 'dup_groups', 'dup_members')
+               AND name NOT IN (SELECT idx FROM sqlite_stat1)
+               AND name NOT LIKE 'sqlite_autoindex_dup%'",
+        );
+        assert!(missing.is_empty(), "no statistics for {missing:?}");
+        // A reader plans with them: the size page reads the size index.
+        let plan = column(
+            "EXPLAIN QUERY PLAN SELECT id FROM files fl
+             WHERE fl.scan_id = 'scan-1' AND fl.removed_at IS NULL AND fl.size_bytes >= 0
+             ORDER BY fl.size_bytes DESC, fl.name_key, fl.id LIMIT 5",
+            3,
+        );
+        assert!(
+            plan.iter().any(|l| l.contains("files_live_size")),
+            "{plan:?}"
+        );
+        let page = store
+            .files_list(&fp_core::dto::FileListRequest {
+                scan_id: "scan-1".into(),
+                sort: Some(fp_core::dto::FileSortKey::Modified),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        let got: Vec<&str> = page.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(got, ["b.txt", "c.png"]);
+        assert_eq!(page.total, Some(2));
     }
 
     #[test]

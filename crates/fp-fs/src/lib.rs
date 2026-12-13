@@ -10,6 +10,7 @@ pub mod disk;
 pub mod guard;
 pub mod hash;
 pub mod ops;
+pub mod paths;
 pub mod platform;
 pub mod reveal;
 pub mod scan;

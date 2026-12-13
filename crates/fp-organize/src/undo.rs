@@ -19,8 +19,7 @@ use fp_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use crate::apply::{
-    finished, finished_items, journaled_change, journaled_trash, mtime_of, sync_records, Change,
-    Counts, Env, Step,
+    finished, finished_items, run_tasks, Change, Counts, Env, Journal, Step, Task, Throttle,
 };
 use crate::plan::{
     category_folder, is_month_folder, is_year_folder, StoredPlan, ALL_KINDS, UNDATED_FOLDER,
@@ -76,7 +75,7 @@ fn unchanged(p: &Path, size: u64, mtime: &Option<String>) -> bool {
     std::fs::symlink_metadata(p)
         .ok()
         .filter(|m| m.is_file())
-        .is_some_and(|m| m.len() == size && (mtime.is_none() || mtime_of(p) == *mtime))
+        .is_some_and(|m| m.len() == size && crate::plan::mtime_unchanged(p, mtime.as_deref()))
 }
 
 fn plural(n: u32, one: &str, many: &str) -> String {
@@ -293,11 +292,34 @@ pub fn undo(
         );
     }
     let total = (chk.changes.len() + chk.restores.len() + chk.archives.len()) as u32;
-    let (mut seq, mut cancelled, mut i) = (0u32, false, 0u32);
-    let mut log: Vec<Change> = Vec::new();
-    // Original rows put back, marked `undone` at the end.
-    let mut reversed: Vec<u32> = Vec::new();
+    // The original plan says which scans follow the files back.
+    let sp = chk
+        .op
+        .plan_id
+        .as_deref()
+        .and_then(|p| env.store.plan_get(p).ok().flatten())
+        .and_then(|rec| serde_json::from_str::<StoredPlan>(&rec.payload).ok());
+    // Original rows put back are marked `undone` with each block's outcomes.
+    let mut j = Journal::new(env.store, undo_op, sp.as_ref()).undoing(&chk.op.id);
+    let mut seq = 0u32;
     let mut emptied: Vec<PathBuf> = Vec::new();
+    let mut throttle = Throttle::default();
+    let mut progress = |done: u32, force: bool| {
+        if throttle.ready(force) {
+            emit(
+                env.sink,
+                ev::OP_PROGRESS,
+                &OpProgress {
+                    operation_id: undo_op.to_string(),
+                    phase: OpPhase::Undoing,
+                    completed: done,
+                    total: Some(total),
+                    bytes_done: None,
+                    bytes_total: None,
+                },
+            );
+        }
+    };
     let tally = |step: Step, c: &mut Counts| match step {
         Step::Done(_) => {
             c.succeeded += 1;
@@ -313,97 +335,98 @@ pub fn undo(
             false
         }
     };
+    let dst_of = |r: &JournalRow| PathBuf::from(r.dst.as_deref().unwrap_or_default());
     // Pass 1: moves, renames and copies, newest first. Pass 2: restore
     // trashed files (a Replace's old file goes back where the new one was).
-    let passes = chk.changes.iter().rev().chain(chk.restores.iter().rev());
-    for r in passes {
-        if token.is_cancelled() {
-            cancelled = true;
-            break;
-        }
-        emit(
-            env.sink,
-            ev::OP_PROGRESS,
-            &OpProgress {
-                operation_id: undo_op.to_string(),
-                phase: OpPhase::Undoing,
-                completed: i,
-                total: Some(total),
-                bytes_done: None,
-                bytes_total: None,
-            },
-        );
-        i += 1;
-        let dst = PathBuf::from(r.dst.as_deref().unwrap_or_default());
+    let rows: Vec<&JournalRow> = chk
+        .changes
+        .iter()
+        .rev()
+        .chain(chk.restores.iter().rev())
+        .collect();
+    let dsts: Vec<PathBuf> = rows.iter().map(|r| dst_of(r)).collect();
+    let tasks: Vec<Task<'_>> = rows
+        .iter()
+        .zip(&dsts)
+        .map(|(r, dst)| {
+            let src = Path::new(&r.src);
+            match r.action {
+                ActionKind::Copy => Task::Trash {
+                    path: dst,
+                    verify: None,
+                },
+                ActionKind::TrashFolder => Task::MoveDir {
+                    src: dst,
+                    dst: src,
+                    size: r.size,
+                },
+                // Never overwrite: if something now sits at the original
+                // place, skip.
+                _ => Task::Change {
+                    kind: ActionKind::Move,
+                    src: dst,
+                    dst: src,
+                    size: r.size,
+                    policy: ConflictPolicy::Skip,
+                },
+            }
+        })
+        .collect();
+    progress(0, true);
+    let cancelled = run_tasks(env, &mut j, &mut seq, &tasks, Some(token), |k, step, j| {
+        let (r, dst) = (rows[k], dsts[k].clone());
         let src = PathBuf::from(&r.src);
-        match r.action {
-            ActionKind::Copy => {
-                if tally(journaled_trash(env, undo_op, &mut seq, &dst), &mut c) {
-                    reversed.push(r.seq);
-                    log.push(Change::Removed(dst.clone()));
+        if tally(step, &mut c) {
+            match r.action {
+                ActionKind::Copy => {
+                    j.undid(r.seq);
+                    j.changed(Change::Removed(dst.clone()));
                     emptied.push(dst);
                 }
-            }
-            ActionKind::TrashFolder => {
-                if tally(
-                    journaled_move_dir(env, undo_op, &mut seq, &dst, &src, r.size),
-                    &mut c,
-                ) {
-                    log.push(Change::RestoredTree(src));
+                ActionKind::TrashFolder => {
+                    j.undid(r.seq);
+                    j.changed(Change::RestoredTree(src));
                 }
-            }
-            ActionKind::Trash => {
-                // Never overwrite: if something now sits at the original place, skip.
-                if tally(
-                    journaled_change(
-                        env,
-                        undo_op,
-                        &mut seq,
-                        ActionKind::Move,
-                        &dst,
-                        &src,
-                        r.size,
-                        ConflictPolicy::Skip,
-                    ),
-                    &mut c,
-                ) {
-                    reversed.push(r.seq);
-                    log.push(Change::Restored(src));
+                ActionKind::Trash => {
+                    j.undid(r.seq);
+                    j.changed(Change::Restored(src));
                 }
-            }
-            _ => {
-                if tally(
-                    journaled_change(
-                        env,
-                        undo_op,
-                        &mut seq,
-                        ActionKind::Move,
-                        &dst,
-                        &src,
-                        r.size,
-                        ConflictPolicy::Skip,
-                    ),
-                    &mut c,
-                ) {
-                    reversed.push(r.seq);
-                    log.push(Change::Moved(dst.clone(), src));
+                _ => {
+                    j.undid(r.seq);
+                    j.changed(Change::Moved(dst.clone(), src));
                     emptied.push(dst);
                 }
             }
         }
-    }
+        progress(k as u32 + 1, false);
+    });
     // The zip goes only once every original is back where it was.
     let mut zip_kept = false;
     if !chk.archives.is_empty() {
         if !cancelled && c.failed == 0 && c.skipped == 0 {
-            for r in &chk.archives {
-                let zip = PathBuf::from(r.dst.as_deref().unwrap_or(&r.src));
-                tally(journaled_trash(env, undo_op, &mut seq, &zip), &mut c);
-            }
+            let zips: Vec<PathBuf> = chk
+                .archives
+                .iter()
+                .map(|r| PathBuf::from(r.dst.as_deref().unwrap_or(&r.src)))
+                .collect();
+            let tasks: Vec<Task<'_>> = zips
+                .iter()
+                .map(|z| Task::Trash {
+                    path: z,
+                    verify: None,
+                })
+                .collect();
+            let base = rows.len();
+            run_tasks(env, &mut j, &mut seq, &tasks, None, |k, step, _| {
+                tally(step, &mut c);
+                progress((base + k) as u32 + 1, false);
+            });
         } else {
             zip_kept = true;
         }
     }
+    j.flush();
+    progress(c.succeeded + c.failed + c.skipped, true);
     // Remove folders FilePorter created (category / date / review) if now
     // empty; for date folders the year too.
     for p in &emptied {
@@ -424,18 +447,6 @@ pub fn undo(
                 let _ = std::fs::remove_dir(year);
             }
         }
-    }
-    if let Err(e) = env.store.journal_mark_undone(&chk.op.id, &reversed) {
-        tracing::warn!(error = %e, "undone rows not marked");
-    }
-    if let Some(sp) = chk
-        .op
-        .plan_id
-        .as_deref()
-        .and_then(|p| env.store.plan_get(p).ok().flatten())
-        .and_then(|rec| serde_json::from_str::<StoredPlan>(&rec.payload).ok())
-    {
-        sync_records(env.store, &sp, &log);
     }
     let status = crate::apply::final_status(&c, cancelled);
     // Fully undone once nothing restorable is left; partly once anything
@@ -481,57 +492,4 @@ pub fn undo(
         "put back",
         &note,
     )
-}
-
-/// Put a trashed folder back, journalled. Never replaces anything at `dst`.
-fn journaled_move_dir(
-    env: &Env<'_>,
-    op: &str,
-    seq: &mut u32,
-    src: &Path,
-    dst: &Path,
-    size: u64,
-) -> Step {
-    let my_seq = *seq;
-    *seq += 1;
-    let row = JournalRow {
-        seq: my_seq,
-        action: ActionKind::Move,
-        src: src.to_string_lossy().into_owned(),
-        dst: Some(dst.to_string_lossy().into_owned()),
-        size,
-        mtime: None,
-        status: ItemOutcome::Pending,
-        error_code: None,
-    };
-    if let Err(e) = env.store.journal_begin(op, &row) {
-        return Step::Failed(e.into());
-    }
-    match fp_fs::ops::move_dir(src, dst) {
-        Ok(()) => {
-            let d = dst.to_string_lossy().into_owned();
-            let _ = env
-                .store
-                .journal_end(op, my_seq, ItemOutcome::Done, Some(&d), None, None);
-            Step::Done(dst.to_path_buf())
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let _ = env
-                .store
-                .journal_end(op, my_seq, ItemOutcome::Skipped, None, None, None);
-            Step::Skipped
-        }
-        Err(e) => {
-            let err = AppError::from_io(&e);
-            let _ = env.store.journal_end(
-                op,
-                my_seq,
-                ItemOutcome::Failed,
-                None,
-                None,
-                Some(err.code.as_str()),
-            );
-            Step::Failed(err)
-        }
-    }
 }

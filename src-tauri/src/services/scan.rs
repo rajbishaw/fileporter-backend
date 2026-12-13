@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use fp_core::dto::OperationStatus;
@@ -105,14 +106,18 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
     let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
     match (result, store_err) {
         (Ok(stats), None) => {
+            // Asked before completing: completing deletes the older scan.
+            let recheck = previous_scan_was_checked(store, job.scan_id);
             let counts = ScanCounts {
                 files: stats.files,
                 folders: stats.folders,
                 bytes: stats.bytes,
                 skipped: stats.skipped,
             };
+            // Completing replaces the folder's previous scan at once; its
+            // rows are deleted below, after the event, in batches.
             let summary = store
-                .scan_complete(job.scan_id, counts)
+                .scan_finish(job.scan_id, counts)
                 .and_then(|()| store.scan_summary(job.scan_id));
             match summary {
                 Ok(Some(summary)) => {
@@ -134,6 +139,10 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
                             skipped_entries: stats.skipped,
                         },
                     );
+                    if recheck {
+                        auto_duplicate_check(store, job.scan_id);
+                    }
+                    purge_replaced(store);
                 }
                 Ok(None) => fail(
                     store,
@@ -145,7 +154,7 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
             }
         }
         (Err(ScanError::Cancelled), None) => {
-            let _ = store.scan_abort(job.scan_id, ScanStatus::Cancelled);
+            let _ = store.scan_mark_aborted(job.scan_id, ScanStatus::Cancelled);
             tracing::info!(elapsed_ms, "scan cancelled");
             emit(
                 sink,
@@ -160,9 +169,88 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
                     error: None,
                 },
             );
+            purge_replaced(store);
         }
         (Err(ScanError::Root(io)), None) => fail(store, sink, &job, root_error(&io)),
         (_, Some(e)) => fail(store, sink, &job, e.into()),
+    }
+}
+
+/// Delete the rows of the scan just replaced or aborted (and of any other
+/// old scan), a batch at a time so other writes get in between. A failure
+/// is only logged: the next start's maintenance finishes the job.
+fn purge_replaced(store: &Store) {
+    match store.scans_purge() {
+        Ok(0) => {}
+        Ok(rows) => tracing::debug!(rows, "old scan rows deleted"),
+        Err(e) => tracing::warn!(error = %e, "old scan rows not deleted yet"),
+    }
+}
+
+/// Was the folder's previous completed scan (the one `scan_id` replaces)
+/// checked for duplicates? Call before `scan_finish`, which replaces it.
+fn previous_scan_was_checked(store: &Store, scan_id: &str) -> bool {
+    let Ok(Some(rec)) = store.scan_get(scan_id) else {
+        return false;
+    };
+    match store.scan_latest_for(&rec.folder.id) {
+        Ok(Some(prev)) if prev.scan_id != scan_id => store
+            .scan_dupes_checked_at(&prev.scan_id)
+            .is_ok_and(|at| at.is_some()),
+        _ => false,
+    }
+}
+
+/// What a finished scan needs to start a duplicate check in the background.
+struct AutoCheck {
+    store: Arc<Store>,
+    jobs: Arc<JobRegistry>,
+    sink: Arc<dyn EventSink>,
+}
+
+static AUTO_CHECK: Mutex<Option<AutoCheck>> = Mutex::new(None);
+
+/// Let completed scans re-check duplicates by themselves when the folder's
+/// previous scan had been checked (see [`run`]). Called once by the app
+/// (`WatchService::start`); without it (tests) scans never start a check.
+pub fn enable_auto_duplicate_check(
+    store: Arc<Store>,
+    jobs: Arc<JobRegistry>,
+    sink: Arc<dyn EventSink>,
+) {
+    *AUTO_CHECK.lock().unwrap_or_else(|p| p.into_inner()) = Some(AutoCheck { store, jobs, sink });
+}
+
+/// Start the duplicate check of a freshly completed scan, through the same
+/// registry as `duplicates_find`, so the Duplicates screen follows it.
+/// Hashes of unchanged files carried over, so it's quick.
+fn auto_duplicate_check(store: &Store, scan_id: &str) {
+    let ctx = {
+        let guard = AUTO_CHECK.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_ref() {
+            // Only for the store the app registered (tests use their own).
+            Some(c) if std::ptr::eq(Arc::as_ptr(&c.store), store) => {
+                (c.store.clone(), c.jobs.clone(), c.sink.clone())
+            }
+            _ => return,
+        }
+    };
+    let ex = store
+        .settings_get(&fp_core::dto::Settings::defaults(""))
+        .map(|s| s.duplicate_exclusions)
+        .unwrap_or_default();
+    match crate::jobs::start_duplicate_check(
+        ctx.0,
+        ctx.1,
+        ctx.2,
+        scan_id,
+        fp_core::dto::DuplicateScope::Scan,
+        ex,
+    ) {
+        Ok((op, _)) => {
+            tracing::info!(operation_id = %op, "duplicate check started after rescan")
+        }
+        Err(e) => tracing::warn!(code = %e.code, "duplicate check after rescan not started"),
     }
 }
 
@@ -190,9 +278,12 @@ pub fn rescan_blocking(
     if store.scan_running_for(folder_id)?.is_some() {
         return Ok(None);
     }
+    // Scan the way the user last scanned this folder (hidden files or
+    // not): this scan replaces that one.
+    let include_hidden = store.scan_include_hidden_for(folder_id)?.unwrap_or(false);
     let scan_id = fp_core::ids::new_id(fp_core::ids::SCAN);
     let op = fp_core::ids::new_id(fp_core::ids::OPERATION);
-    store.scan_create(&scan_id, &op, folder_id, false)?;
+    store.scan_create(&scan_id, &op, folder_id, include_hidden)?;
     let token = jobs.start(&op);
     run(
         store,
@@ -201,7 +292,7 @@ pub fn rescan_blocking(
             scan_id: &scan_id,
             operation_id: &op,
             root: &folder.path,
-            include_hidden: false,
+            include_hidden,
             classifier: classifier(store),
         },
         &token,
@@ -233,7 +324,7 @@ pub fn root_error(io: &std::io::Error) -> AppError {
 }
 
 fn fail(store: &Store, sink: &dyn EventSink, job: &ScanJob<'_>, error: AppError) {
-    let _ = store.scan_abort(job.scan_id, ScanStatus::Failed);
+    let _ = store.scan_mark_aborted(job.scan_id, ScanStatus::Failed);
     tracing::warn!(code = %error.code, "scan failed");
     emit(
         sink,
@@ -248,6 +339,7 @@ fn fail(store: &Store, sink: &dyn EventSink, job: &ScanJob<'_>, error: AppError)
             error: Some(error),
         },
     );
+    purge_replaced(store);
 }
 
 #[cfg(test)]
@@ -381,6 +473,120 @@ mod tests {
             rec.names(),
             vec![events::OP_COMPLETED.to_string()],
             "no progress before a root failure"
+        );
+    }
+
+    #[test]
+    fn rescan_of_a_checked_folder_rechecks_duplicates_in_the_background() {
+        use fp_core::dto::DuplicateScope;
+        let dir = tempfile::tempdir().unwrap();
+        let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("a.bin"), vec![7u8; 70_000]).unwrap();
+        std::fs::write(root.join("b.bin"), vec![7u8; 70_000]).unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let folder = store.folder_grant(&root, "Dupes").unwrap();
+        let jobs = Arc::new(JobRegistry::default());
+        let rec = Arc::new(Recorder::default());
+        let sink: Arc<dyn EventSink> = rec.clone();
+        enable_auto_duplicate_check(store.clone(), jobs.clone(), sink.clone());
+        let completed = || -> Vec<String> {
+            rec.all(events::OP_COMPLETED)
+                .iter()
+                .map(|e| e["operationId"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let wait = |n: usize| {
+            let deadline = Instant::now() + std::time::Duration::from_secs(30);
+            while completed().len() < n {
+                assert!(Instant::now() < deadline, "duplicate check didn't finish");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        // Never checked before: the scan starts no check.
+        let first = rescan_blocking(&store, &*rec, &jobs, &folder.id)
+            .unwrap()
+            .unwrap();
+        assert!(jobs
+            .dup_checks
+            .status(&first, DuplicateScope::Scan)
+            .is_none());
+        assert!(completed().is_empty());
+        let (op, started) = crate::jobs::start_duplicate_check(
+            store.clone(),
+            jobs.clone(),
+            sink.clone(),
+            &first,
+            DuplicateScope::Scan,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(started);
+        wait(1);
+        assert!(store.scan_dupes_checked(&first).unwrap());
+
+        // Rescan of a checked folder: the new scan is checked by itself.
+        let second = rescan_blocking(&store, &*rec, &jobs, &folder.id)
+            .unwrap()
+            .unwrap();
+        wait(2);
+        let ops = completed();
+        assert_ne!(ops[1], op, "a new check, for the new scan");
+        assert_eq!(rec.all(events::OP_COMPLETED)[1]["status"], "completed");
+        assert!(store.scan_dupes_checked(&second).unwrap());
+        assert!(jobs
+            .dup_checks
+            .status(&second, DuplicateScope::Scan)
+            .is_none());
+        *AUTO_CHECK.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// A rescan nobody asked for (watcher, triggered rules) scans the way
+    /// the user last did: hidden files stay in if they were scanned.
+    #[test]
+    fn automatic_rescan_keeps_the_hidden_files_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("visible.txt"), b"a").unwrap();
+        std::fs::write(root.join(".hidden.txt"), b"b").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let folder = store.folder_grant(&root, "Docs").unwrap();
+        let jobs = JobRegistry::default();
+        let rec = Recorder::default();
+        // Never scanned: hidden files off.
+        let first = rescan_blocking(&store, &rec, &jobs, &folder.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.files_count(&first).unwrap(), 1);
+        // The user scans with hidden files on.
+        store
+            .scan_create("scan-h", "op-h", &folder.id, true)
+            .unwrap();
+        run(
+            &store,
+            &rec,
+            ScanJob {
+                scan_id: "scan-h",
+                operation_id: "op-h",
+                root: &root,
+                include_hidden: true,
+                classifier: Default::default(),
+            },
+            &CancellationToken::new(),
+        );
+        assert_eq!(store.files_count("scan-h").unwrap(), 2);
+        // A change in the folder: the rescan keeps them.
+        let again = rescan_blocking(&store, &rec, &jobs, &folder.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.files_count(&again).unwrap(), 2);
+        assert_eq!(
+            store.scan_include_hidden_for(&folder.id).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            store.scan_latest_for(&folder.id).unwrap().unwrap().scan_id,
+            again
         );
     }
 

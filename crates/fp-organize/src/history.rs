@@ -17,27 +17,41 @@ fn file_name(p: &str) -> String {
         .unwrap_or_else(|| p.to_string())
 }
 
-/// Above this many changed files, History rows answer "can this be undone?"
-/// from the journal alone instead of checking every file on disk (that took
-/// seconds per row for big operations). Undo always runs the full check.
-const QUICK_UNDO_ROWS: u32 = 500;
+/// "Can this be undone?" without loading journal rows or touching the disk:
+/// the operation's status and kind, whether its journal was pruned, and
+/// whether anything is still `done`. A file changed on disk since is only
+/// found by the full [`crate::undo::check`] (operation detail, and Undo
+/// itself, which always runs it).
+fn quick_undo_check(store: &Store, op: &OperationRecord, done_rows: u32) -> Result<(), AppError> {
+    crate::undo::precheck(op)?;
+    let unavailable = |msg: &str| Err(AppError::new(ErrorCode::UndoUnavailable, msg));
+    if store.operation_pruned(&op.id)? {
+        return unavailable(
+            "History clean-up removed this operation's file-by-file record, so it can't be undone.",
+        );
+    }
+    if done_rows == 0 {
+        return unavailable("Nothing was changed, so there's nothing to undo.");
+    }
+    Ok(())
+}
 
+/// `verify_files`: run the full undo check (stats every changed file);
+/// otherwise the quick one (History list, Overview).
 fn summarize(
     store: &Store,
     op: OperationRecord,
     verify_files: bool,
 ) -> Result<OperationSummary, AppError> {
     let c = store.journal_counts(&op.id)?;
-    let (undoable, reason) = if verify_files || c.done_rows <= QUICK_UNDO_ROWS {
-        match crate::undo::check(store, &op.id) {
-            Ok(_) => (true, None),
-            Err(e) => (false, Some(e.message)),
-        }
+    let check = if verify_files {
+        crate::undo::check(store, &op.id).map(drop)
     } else {
-        match crate::undo::precheck(&op) {
-            Ok(()) => (true, None),
-            Err(e) => (false, Some(e.message)),
-        }
+        quick_undo_check(store, &op, c.done_rows)
+    };
+    let (undoable, reason) = match check {
+        Ok(()) => (true, None),
+        Err(e) => (false, Some(e.message)),
     };
     Ok(OperationSummary {
         operation_id: op.id,
@@ -130,6 +144,16 @@ pub fn item_thumbnail(
     operation_id: &str,
     item_id: &str,
 ) -> Result<Option<String>, AppError> {
+    item_thumbnail_cached(store, operation_id, item_id, None)
+}
+
+/// [`item_thumbnail`], served from (and saved to) `cache` when given.
+pub fn item_thumbnail_cached(
+    store: &Store,
+    operation_id: &str,
+    item_id: &str,
+    cache: Option<&fp_fs::thumbnail::ThumbnailCache>,
+) -> Result<Option<String>, AppError> {
     use fp_core::dto::{ActionKind, ItemOutcome};
     let seq = crate::undo::parse_item_id(item_id).ok_or_else(|| {
         AppError::invalid_input("That item ID isn't valid.")
@@ -153,11 +177,11 @@ pub fn item_thumbnail(
     };
     let path = Path::new(&path);
     for f in store.folders_list()? {
-        let Ok(root) = std::fs::canonicalize(&f.path) else {
+        let Ok(root) = fp_fs::paths::canonicalize(&f.path) else {
             continue;
         };
-        if path.starts_with(&root) {
-            return match fp_fs::thumbnail::preview_at(&root, path) {
+        if fp_fs::paths::is_within(path, &root) {
+            return match fp_fs::thumbnail::preview_at_cached(cache, &root, path) {
                 // Moved or deleted since: no preview rather than an error.
                 Err(e) if e.code == ErrorCode::PathNotFound => Ok(None),
                 r => r,

@@ -8,6 +8,7 @@ pub mod dto;
 pub mod error;
 pub mod events;
 pub mod ids;
+pub mod names;
 pub mod redact;
 pub mod text;
 pub mod time;
@@ -19,8 +20,10 @@ pub use error::{AppError, AppResult, ErrorCode};
 pub const CONTRACT_VERSION: &str = "0.7.0";
 
 /// Version of the device-to-device wire protocol (sharing). 2 adds
-/// heartbeats and resume; a version 1 peer still works (full sends only).
-pub const PROTOCOL_VERSION: u32 = 2;
+/// heartbeats and resume; 3 adds offers sent in parts (very large folders)
+/// and per-file "couldn't send" reasons. Older peers still work (protocol 1:
+/// full sends only).
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Oldest wire protocol this build still talks to.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;

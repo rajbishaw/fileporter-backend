@@ -79,7 +79,7 @@ impl Store {
 
     pub fn resume_get(&self, transfer_id: &str) -> StoreResult<Option<ResumeRecord>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!("SELECT {COLS} FROM transfer_resume WHERE transfer_id = ?1"),
                 params![transfer_id],
@@ -142,7 +142,7 @@ impl Store {
     }
 
     pub fn resume_done(&self, transfer_id: &str) -> StoreResult<Vec<u32>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(
             "SELECT file_id FROM transfer_resume_done WHERE transfer_id = ?1 ORDER BY file_id",
         )?;
@@ -162,7 +162,7 @@ impl Store {
 
     /// Resume data not touched since `cutoff` (RFC 3339), oldest first.
     pub fn resume_older_than(&self, cutoff: &str) -> StoreResult<Vec<ResumeRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLS} FROM transfer_resume WHERE updated_at < ?1 ORDER BY updated_at"
         ))?;

@@ -82,7 +82,7 @@ impl Store {
 
     pub fn device_get(&self, id: &str) -> StoreResult<Option<DeviceRecord>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!("SELECT {COLS} FROM devices WHERE id = ?1 AND trusted_at IS NOT NULL"),
                 params![id],
@@ -93,7 +93,7 @@ impl Store {
 
     /// Trusted devices, by name.
     pub fn devices_trusted(&self) -> StoreResult<Vec<DeviceRecord>> {
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLS} FROM devices WHERE trusted_at IS NOT NULL ORDER BY name COLLATE NOCASE, id"
         ))?;

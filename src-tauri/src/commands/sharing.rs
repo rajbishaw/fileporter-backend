@@ -18,10 +18,13 @@ use super::blocking;
 use crate::state::AppState;
 
 fn node(state: &AppState) -> AppResult<Node> {
+    // Report why sharing didn't start (e.g. Keychain access was denied).
     state.node.clone().ok_or_else(|| {
-        AppError::internal(
-            "Sharing couldn't start on this computer. Restart FilePorter and try again.",
-        )
+        Node::start_error().unwrap_or_else(|| {
+            AppError::internal(
+                "Sharing couldn't start on this computer. Restart FilePorter and try again.",
+            )
+        })
     })
 }
 

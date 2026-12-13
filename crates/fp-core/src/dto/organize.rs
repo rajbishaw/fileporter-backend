@@ -199,6 +199,21 @@ pub struct DuplicatesFindRequest {
     pub scope: Option<DuplicateScope>,
 }
 
+/// `duplicates_check_status` response (`null` when no check is running): the
+/// duplicate check running now for a scan and scope (request:
+/// `DuplicatesFindRequest`), with the last `op://progress` it sent. Lets a
+/// screen opened mid-check show it and follow it instead of starting another.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DuplicatesCheckStatus {
+    pub operation_id: String,
+    /// Absent until the check has reported progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub progress: Option<crate::events::OpProgress>,
+}
+
 /// `duplicates_keep_group` / `duplicates_unkeep_group` request. Kept groups
 /// are remembered by content, so they stay kept after a rescan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -656,6 +671,12 @@ pub struct Plan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub skipped_projects: Option<u32>,
+    /// Online-only files (iCloud / OneDrive placeholders) left out because
+    /// the change would download them: copies, and moves to another drive.
+    /// Absent when none were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub skipped_online_only: Option<u32>,
 }
 
 /// `operation_apply` request.

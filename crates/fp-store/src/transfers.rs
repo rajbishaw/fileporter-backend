@@ -148,7 +148,7 @@ impl Store {
 
     pub fn transfer_source(&self, id: &str) -> StoreResult<Option<Vec<std::path::PathBuf>>> {
         let json: Option<String> = self
-            .conn()
+            .read()
             .query_row(
                 "SELECT source_paths FROM transfers WHERE id = ?1",
                 params![id],
@@ -163,7 +163,7 @@ impl Store {
 
     pub fn transfer_get(&self, id: &str) -> StoreResult<Option<TransferSummary>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!("SELECT {COLS} FROM transfers WHERE id = ?1"),
                 params![id],
@@ -182,7 +182,7 @@ impl Store {
             Err(e) => return Ok(Err(e)),
         };
         let limit = page.limit.unwrap_or(50).clamp(1, 500);
-        let conn = self.conn();
+        let conn = self.read();
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLS} FROM transfers ORDER BY started_at DESC, rowid DESC LIMIT ?1 OFFSET ?2"
         ))?;
@@ -287,6 +287,48 @@ impl Store {
         Ok(())
     }
 
+    /// Record (or update) many files of a transfer in one transaction, as
+    /// [`Store::transfer_item_record`] does for one. Sharing batches its
+    /// per-file rows through this.
+    pub fn transfer_items_record_many(
+        &self,
+        transfer_id: &str,
+        items: &[TransferItemRow],
+        state: &str,
+    ) -> StoreResult<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let path =
+            |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO transfer_items(id, transfer_id, seq, rel_path, size_bytes, state, local_path, base_dir)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET rel_path = excluded.rel_path, size_bytes = excluded.size_bytes,
+                   state = excluded.state,
+                   local_path = COALESCE(excluded.local_path, local_path),
+                   base_dir = COALESCE(excluded.base_dir, base_dir)",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    format!("{transfer_id}/{}", item.item_id),
+                    transfer_id,
+                    item.seq,
+                    item.rel_path,
+                    item.size as i64,
+                    state,
+                    path(&item.local_path),
+                    path(&item.base_dir),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// One page of a transfer's recorded files, in item order, and the total.
     pub fn transfer_items_page(
         &self,
@@ -294,7 +336,7 @@ impl Store {
         offset: u32,
         limit: u32,
     ) -> StoreResult<(Vec<TransferItemRow>, u32)> {
-        let conn = self.conn();
+        let conn = self.read();
         let total: u32 = conn.query_row(
             "SELECT COUNT(*) FROM transfer_items WHERE transfer_id = ?1",
             params![transfer_id],
@@ -316,7 +358,7 @@ impl Store {
         item_id: &str,
     ) -> StoreResult<Option<TransferItemRow>> {
         Ok(self
-            .conn()
+            .read()
             .query_row(
                 &format!(
                     "SELECT {ITEM_COLS} FROM transfer_items WHERE id = ?1 AND transfer_id = ?2"
@@ -438,6 +480,37 @@ mod tests {
             "item-10"
         );
         assert!(s.transfer_item_get("b", "item-2").unwrap().is_none());
+    }
+
+    #[test]
+    fn many_items_in_one_transaction() {
+        let s = Store::open_in_memory().unwrap();
+        s.transfer_insert(&t("m", "2026-01-01T00:00:00Z")).unwrap();
+        let rows: Vec<TransferItemRow> = (0..1000u32)
+            .map(|n| TransferItemRow {
+                item_id: format!("item-{n}"),
+                seq: n,
+                rel_path: format!("d/{n}.txt"),
+                size: 1,
+                local_path: None,
+                base_dir: Some("/r".into()),
+            })
+            .collect();
+        s.transfer_items_record_many("m", &rows, "pending").unwrap();
+        s.transfer_items_record_many("m", &[], "done").unwrap();
+        // Updating keeps the earlier path, as one at a time does.
+        let mut later = rows[5].clone();
+        later.base_dir = None;
+        later.local_path = Some("/r/d/5.txt".into());
+        s.transfer_items_record_many("m", &[later], "done").unwrap();
+        let (_, total) = s.transfer_items_page("m", 0, 1).unwrap();
+        assert_eq!(total, 1000);
+        let got = s.transfer_item_get("m", "item-5").unwrap().unwrap();
+        assert_eq!(got.base_dir.as_deref(), Some(std::path::Path::new("/r")));
+        assert_eq!(
+            got.local_path.as_deref(),
+            Some(std::path::Path::new("/r/d/5.txt"))
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@ mod jobs;
 mod logging;
 mod platform;
 mod services;
+mod single_instance;
 mod state;
 
 use tauri::Manager;
@@ -47,6 +48,7 @@ macro_rules! with_commands {
             organize::history_prune,
             organize::overview_summary,
             organize::duplicates_find,
+            organize::duplicates_check_status,
             organize::duplicates_list,
             organize::duplicates_preview,
             organize::duplicates_keep_group,
@@ -145,10 +147,14 @@ fn data_dir_override() -> Option<std::path::PathBuf> {
 
 /// Start the sharing node. Failure doesn't stop the app: file features still
 /// work and sharing commands report the problem.
+/// `key_dir` names the keychain entry of the device key: the data folder
+/// the key was first stored for (see `run`), so it survives the folder
+/// moving.
 fn start_sharing<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     data_dir: &std::path::Path,
+    key_dir: &std::path::Path,
 ) -> Option<fp_net::Node> {
     let settings = state
         .store
@@ -178,7 +184,7 @@ fn start_sharing<R: tauri::Runtime>(
     };
     let key_store = if use_keychain {
         fp_net::KeyStore::Keychain {
-            service: format!("FilePorter device key ({})", data_dir.display()),
+            service: format!("FilePorter device key ({})", key_dir.display()),
         }
     } else {
         fp_net::KeyStore::File
@@ -208,19 +214,107 @@ fn start_sharing<R: tauri::Runtime>(
     }
 }
 
+/// Database clean-up that nothing at startup has to wait for, on its own
+/// thread so the window isn't held back: History journals past the
+/// retention setting, rows of scans replaced or interrupted before the last
+/// exit, then free pages. Each step takes the database writer only briefly.
+/// (Migrations and crash recovery stay in `AppState::open`: they must finish
+/// before anything reads the database.)
+fn start_maintenance(store: std::sync::Arc<fp_store::Store>) {
+    let spawned = std::thread::Builder::new()
+        .name("db-maintenance".into())
+        .spawn(move || {
+            // Let the first screen load before competing for the disk.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            state::prune_history(&store);
+            store.maintenance();
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "database maintenance not started");
+    }
+}
+
+/// Lock out a second copy of the app (same data folder) before anything
+/// opens the database. `Err`: another copy runs and was asked to show its
+/// window; exit. `Ok(None)`: no lock could be taken; run anyway.
+fn claim_single_instance(identifier: &str) -> Result<Option<single_instance::Instance>, ()> {
+    // Same folder as the data (Local AppData on Windows, Application
+    // Support on macOS), or the test/dev instance's own.
+    let dir = data_dir_override().or_else(|| dirs::data_local_dir().map(|d| d.join(identifier)));
+    let Some(dir) = dir else {
+        return Ok(None);
+    };
+    // Logging isn't set up yet (it lives in the data folder): stderr.
+    match single_instance::acquire(&dir) {
+        Ok(single_instance::Acquired::Primary(instance)) => Ok(Some(instance)),
+        Ok(single_instance::Acquired::Secondary { notified }) => {
+            eprintln!("FilePorter is already running (window shown: {notified}); exiting");
+            Err(())
+        }
+        Err(e) => {
+            eprintln!("FilePorter: single-instance lock unavailable ({e}); continuing");
+            Ok(None)
+        }
+    }
+}
+
+/// Bring the main window to the front (another copy was started).
+fn show_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = handle.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    });
+}
+
 pub fn run() {
+    let context = tauri::generate_context!();
+    let Ok(instance) = claim_single_instance(&context.config().identifier) else {
+        return;
+    };
     let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
     #[cfg(feature = "e2e")]
     let builder = e2e::install(builder);
     builder
-        .setup(|app| {
+        .setup(move |app| {
+            if let Some(instance) = instance {
+                let handle = app.handle().clone();
+                instance.on_show(move || show_main_window(&handle));
+                app.manage(instance);
+            }
             // Development and test builds can run a second, independent
             // instance (own identity, database and logs) to test sharing on
             // one computer.
             let data_override = data_dir_override();
+            let roaming = app.path().app_data_dir()?;
+            // Windows keeps the database in Local AppData (a roaming profile
+            // could sync it while in use), moved there once from Roaming. If
+            // the move fails, this run keeps using Roaming.
+            let mut legacy_move = None;
             let data_dir = match &data_override {
                 Some(d) => d.clone(),
-                None => app.path().app_data_dir()?,
+                None if cfg!(windows) => {
+                    let local = app.path().app_local_data_dir()?;
+                    let moved = state::move_legacy_data(&roaming, &local);
+                    let dir = if moved.is_ok() {
+                        local
+                    } else {
+                        roaming.clone()
+                    };
+                    legacy_move = Some(moved);
+                    dir
+                }
+                None => roaming.clone(),
+            };
+            // The keychain entry keeps the name it got under the original
+            // (Roaming on Windows) folder, so the device identity and its
+            // pairings survive the move.
+            let key_dir = match &data_override {
+                Some(d) => d.clone(),
+                None => roaming,
             };
             let log_dir = match &data_override {
                 Some(d) => d.join("logs"),
@@ -232,18 +326,63 @@ pub fn run() {
                 contract = fp_core::CONTRACT_VERSION,
                 "FilePorter starting"
             );
+            match legacy_move {
+                Some(Ok(moved)) if !moved.is_empty() => {
+                    tracing::info!(
+                        files = moved.len(),
+                        "data moved from Roaming to Local AppData"
+                    );
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "data not moved to Local AppData; using Roaming");
+                }
+                _ => {}
+            }
 
             let mut state = AppState::open(&data_dir, guard)?;
-            state.node = start_sharing(app.handle(), &state, &data_dir);
+            // Thumbnails: the OS cache folder (~/Library/Caches on macOS,
+            // Local AppData on Windows, ~/.cache on Linux), never the
+            // roaming data folder. A separate test instance keeps its own.
+            let thumbnail_dir = match &data_override {
+                Some(d) => Some(d.join("cache").join("thumbnails")),
+                None => app
+                    .path()
+                    .app_cache_dir()
+                    .ok()
+                    .map(|d| d.join("thumbnails")),
+            };
+            match thumbnail_dir {
+                Some(dir) => state.set_thumbnail_cache(dir),
+                None => tracing::warn!("no cache folder: thumbnails won't be cached"),
+            }
+            state.node = start_sharing(app.handle(), &state, &data_dir, &key_dir);
             state
                 .watch
                 .start(std::sync::Arc::new(events::TauriSink(app.handle().clone())));
+            start_maintenance(state.store.clone());
             app.manage(state);
             #[cfg(feature = "e2e")]
             e2e::listen(app);
             Ok(())
         })
         .invoke_handler(handlers())
-        .run(tauri::generate_context!())
-        .expect("error while running FilePorter");
+        .build(context)
+        .expect("error while running FilePorter")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                quit_sharing(app);
+            }
+        });
+}
+
+/// On exit: other computers drop this one from their lists at once, and
+/// running transfers save exactly where they stopped. Bounded, so quitting
+/// never hangs.
+fn quit_sharing<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    let Some(node) = app.try_state::<AppState>().and_then(|s| s.node.clone()) else {
+        return;
+    };
+    tauri::async_runtime::block_on(
+        node.shutdown_gracefully(std::time::Duration::from_millis(1500)),
+    );
 }

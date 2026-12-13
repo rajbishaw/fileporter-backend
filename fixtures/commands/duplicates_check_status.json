@@ -1,0 +1,37 @@
+{
+  "command": "duplicates_check_status",
+  "cases": [
+    {
+      "name": "running",
+      "request": {
+        "scanId": "scan-5b10e2d4"
+      },
+      "response": {
+        "operationId": "op-7c1d9e20",
+        "progress": {
+          "operationId": "op-7c1d9e20",
+          "phase": "hashing",
+          "completed": 1840,
+          "total": 5210
+        }
+      }
+    },
+    {
+      "name": "running_no_progress_yet",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "scope": "allFolders"
+      },
+      "response": {
+        "operationId": "op-7c1d9e21"
+      }
+    },
+    {
+      "name": "none_running",
+      "request": {
+        "scanId": "scan-5b10e2d4"
+      },
+      "response": null
+    }
+  ]
+}
