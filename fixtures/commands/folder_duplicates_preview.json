@@ -1,0 +1,53 @@
+{
+  "command": "folder_duplicates_preview",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "folderPaths": [
+          "site (1)"
+        ]
+      },
+      "response": {
+        "planId": "plan-d20a1b33",
+        "kind": "duplicates",
+        "title": "Move 1 duplicate folder to Trash",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "trashFolder",
+            "fileId": "site (1)",
+            "name": "site (1)",
+            "from": "/Users/alex/Downloads/site (1)",
+            "sizeBytes": 52000000
+          }
+        ],
+        "actionCount": 1,
+        "conflictCount": 0,
+        "totalBytes": 52000000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-13T09:40:00Z",
+        "expiresAt": "2026-12-13T10:10:00Z"
+      }
+    },
+    {
+      "name": "would_remove_every_copy",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "folderPaths": [
+          "site",
+          "site (1)"
+        ]
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "At least one copy of each folder must be kept.",
+        "retryable": false,
+        "details": {
+          "setId": "fdup-3c9a0d1e2f4b5a6c"
+        }
+      }
+    }
+  ]
+}

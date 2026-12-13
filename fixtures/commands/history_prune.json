@@ -1,0 +1,28 @@
+{
+  "command": "history_prune",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "olderThanDays": 90
+      },
+      "response": {
+        "pruned": 12
+      }
+    },
+    {
+      "name": "zero_days",
+      "request": {
+        "olderThanDays": 0
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Choose 1 day or more.",
+        "retryable": false,
+        "details": {
+          "field": "olderThanDays"
+        }
+      }
+    }
+  ]
+}

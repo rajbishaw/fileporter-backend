@@ -3,4 +3,9 @@ import type { ActionKind } from "./ActionKind";
 import type { AppError } from "./AppError";
 import type { ItemOutcome } from "./ItemOutcome";
 
-export type OperationItem = { action: ActionKind, name: string, from: string, to?: string, outcome: ItemOutcome, error?: AppError, };
+export type OperationItem = { 
+/**
+ * Stable within the operation; pass to `operation_undo { itemIds }` or
+ * `history_item_thumbnail`. Absent once the operation's journal was pruned.
+ */
+itemId?: string, action: ActionKind, name: string, from: string, to?: string, outcome: ItemOutcome, error?: AppError, };

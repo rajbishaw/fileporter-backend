@@ -15,61 +15,102 @@ use tauri::Manager;
 
 use crate::state::AppState;
 
-/// Every command the UI can call. A macro so the app and the IPC tests
-/// register exactly the same list.
-macro_rules! app_handlers {
-    () => {
-        tauri::generate_handler![
-            $crate::commands::app::app_ping,
-            $crate::commands::app::platform_capabilities,
-            $crate::commands::app::settings_get,
-            $crate::commands::app::settings_set,
-            $crate::commands::app::operation_cancel,
-            $crate::commands::app::dev_simulate_job,
-            $crate::commands::files::folders_grant,
-            $crate::commands::files::folders_list,
-            $crate::commands::files::folders_revoke,
-            $crate::commands::files::files_scan,
-            $crate::commands::files::files_cancel,
-            $crate::commands::files::scans_latest,
-            $crate::commands::files::files_list,
-            $crate::commands::files::files_get_metadata,
-            $crate::commands::files::files_thumbnail,
-            $crate::commands::files::files_reveal,
-            $crate::commands::organize::categories_summary,
-            $crate::commands::organize::categorize_preview,
-            $crate::commands::organize::operation_apply,
-            $crate::commands::organize::operation_apply_selected,
-            $crate::commands::organize::history_list,
-            $crate::commands::organize::operation_detail,
-            $crate::commands::organize::plan_actions,
-            $crate::commands::organize::operation_undo,
-            $crate::commands::organize::duplicates_find,
-            $crate::commands::organize::duplicates_list,
-            $crate::commands::organize::duplicates_preview,
-            $crate::commands::organize::rules_list,
-            $crate::commands::organize::rules_save,
-            $crate::commands::organize::rules_delete,
-            $crate::commands::organize::rules_preview,
-            $crate::commands::sharing::devices_discover_start,
-            $crate::commands::sharing::devices_discover_stop,
-            $crate::commands::sharing::devices_list,
-            $crate::commands::sharing::devices_add_manual,
-            $crate::commands::sharing::devices_forget,
-            $crate::commands::sharing::pair_request,
-            $crate::commands::sharing::pair_respond,
-            $crate::commands::sharing::pair_cancel,
-            $crate::commands::sharing::transfer_pick_items,
-            $crate::commands::sharing::transfer_send,
-            $crate::commands::sharing::transfer_cancel,
-            $crate::commands::sharing::transfer_retry,
-            $crate::commands::sharing::transfer_accept,
-            $crate::commands::sharing::transfer_decline,
-            $crate::commands::sharing::transfer_resolve_conflict,
-            $crate::commands::sharing::transfers_list,
-        ]
+/// Every command the UI can call, as `module::command`. The app, the IPC
+/// tests and `app_ping`'s `commands` list are all built from this one list.
+macro_rules! with_commands {
+    ($cb:ident) => {
+        $cb!(
+            app::app_ping,
+            app::platform_capabilities,
+            app::settings_get,
+            app::settings_set,
+            app::operation_cancel,
+            app::dev_simulate_job,
+            files::folders_grant,
+            files::folders_list,
+            files::folders_revoke,
+            files::files_scan,
+            files::files_cancel,
+            files::scans_latest,
+            files::files_list,
+            files::files_get_metadata,
+            files::files_thumbnail,
+            files::files_reveal,
+            organize::categories_summary,
+            organize::categorize_preview,
+            organize::operation_apply,
+            organize::operation_apply_selected,
+            organize::history_list,
+            organize::operation_detail,
+            organize::plan_actions,
+            organize::operation_undo,
+            organize::history_prune,
+            organize::overview_summary,
+            organize::duplicates_find,
+            organize::duplicates_list,
+            organize::duplicates_preview,
+            organize::duplicates_keep_group,
+            organize::duplicates_unkeep_group,
+            organize::regenerable_folders_list,
+            organize::regenerable_folders_preview,
+            organize::folder_duplicates_list,
+            organize::folder_duplicates_preview,
+            organize::rules_list,
+            organize::rules_save,
+            organize::rules_delete,
+            organize::rules_preview,
+            organize::rules_reorder,
+            organize::rules_suggestions,
+            sharing::device_self,
+            sharing::devices_discover_start,
+            sharing::devices_discover_stop,
+            sharing::devices_list,
+            sharing::devices_add_manual,
+            sharing::devices_forget,
+            sharing::pair_request,
+            sharing::pair_respond,
+            sharing::pair_cancel,
+            sharing::transfer_pick_items,
+            sharing::transfer_send,
+            sharing::transfer_cancel,
+            sharing::transfer_retry,
+            sharing::transfer_resume,
+            sharing::transfer_accept,
+            sharing::transfer_decline,
+            sharing::transfer_resolve_conflict,
+            sharing::transfers_list,
+            assist::suggestions_list,
+            assist::suggestions_dismiss,
+            assist::suggestions_restore,
+            assist::cleanup_preview,
+            assist::transfer_items,
+            assist::transfer_item_thumbnail,
+            assist::history_item_thumbnail
+        )
     };
 }
+
+macro_rules! handler_list {
+    ($($m:ident :: $f:ident),* $(,)?) => {
+        tauri::generate_handler![$($crate::commands::$m::$f),*]
+    };
+}
+
+macro_rules! name_list {
+    ($($m:ident :: $f:ident),* $(,)?) => {
+        &[$(stringify!($f)),*]
+    };
+}
+
+/// Registered handlers (see `with_commands!`).
+macro_rules! app_handlers {
+    () => {
+        with_commands!(handler_list)
+    };
+}
+
+/// Names of every command, in registration order (`app_ping.commands`).
+pub const COMMANDS: &[&str] = with_commands!(name_list);
 
 #[cfg(test)]
 mod ipc_tests;
@@ -121,7 +162,10 @@ fn start_sharing<R: tauri::Runtime>(
         trash: fp_net::Trash::System,
     };
     match tauri::async_runtime::block_on(fp_net::Node::start(cfg)) {
-        Ok(node) => Some(node),
+        Ok(node) => {
+            commands::sharing::apply_transfer_settings(&state.store, &node, &settings);
+            Some(node)
+        }
         Err(e) => {
             tracing::error!(error = %e.message, "sharing not started");
             None
@@ -155,6 +199,9 @@ pub fn run() {
 
             let mut state = AppState::open(&data_dir, guard)?;
             state.node = start_sharing(app.handle(), &state, &data_dir);
+            state
+                .watch
+                .start(std::sync::Arc::new(events::TauriSink(app.handle().clone())));
             app.manage(state);
             Ok(())
         })

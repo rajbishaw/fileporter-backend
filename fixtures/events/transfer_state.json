@@ -34,6 +34,23 @@
         "message": "The connection to DESKTOP-OPS-02 was lost. The partial file was removed on their side.",
         "retryable": true
       }
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "interrupted",
+      "error": {
+        "code": "E_PEER_DISCONNECTED",
+        "message": "Lost contact with DESKTOP-OPS-02: nothing was heard for a while. It can continue where it stopped.",
+        "retryable": true,
+        "details": {
+          "reason": "connectionLost"
+        }
+      },
+      "reason": "connectionLost"
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "state": "resuming"
     }
   ]
 }

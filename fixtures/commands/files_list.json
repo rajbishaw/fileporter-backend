@@ -75,7 +75,40 @@
             "isSymlink": false
           }
         ],
-        "nextCursor": "c-50"
+        "nextCursor": "c-50",
+        "total": 1284
+      }
+    },
+    {
+      "name": "largest_filtered",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "kind": "video",
+        "sort": "largest",
+        "minSize": 100000000,
+        "modifiedAfter": "2026-01-01T00:00:00Z",
+        "modifiedBefore": "2027-01-01T00:00:00Z",
+        "limit": 50
+      },
+      "response": {
+        "items": [
+          {
+            "id": "file-01",
+            "name": "Q3 Board Deck.pptx",
+            "path": "/Users/alex/Downloads/Work/Q3 Board Deck.pptx",
+            "location": [
+              "Work"
+            ],
+            "extension": "pptx",
+            "sizeBytes": 8400000,
+            "createdAt": "2026-10-02T08:15:00Z",
+            "modifiedAt": "2026-12-10T10:12:00Z",
+            "fileKind": "document",
+            "isPlaceholder": false,
+            "isSymlink": false
+          }
+        ],
+        "total": 1
       }
     },
     {

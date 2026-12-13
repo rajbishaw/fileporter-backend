@@ -9,6 +9,27 @@
       "response": {
         "items": [
           {
+            "transferId": "tx-18c",
+            "direction": "sent",
+            "deviceId": "dev-8b20e4f1",
+            "deviceName": "DESKTOP-OPS-02",
+            "title": "disk.img",
+            "fileCount": 1,
+            "totalBytes": 75161927680,
+            "state": "interrupted",
+            "verified": false,
+            "startedAt": "2026-12-10T08:00:00Z",
+            "error": {
+              "code": "E_PEER_DISCONNECTED",
+              "message": "This computer went to sleep during the transfer. It can continue where it stopped.",
+              "retryable": true,
+              "details": {
+                "reason": "slept"
+              }
+            },
+            "reason": "slept"
+          },
+          {
             "transferId": "tx-1a2",
             "direction": "sent",
             "deviceId": "dev-3f9a1c2b",

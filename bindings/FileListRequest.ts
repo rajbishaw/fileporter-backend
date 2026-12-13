@@ -10,7 +10,24 @@ export type FileListRequest = { scanId: string, kind?: FileKind,
 /**
  * Case-insensitive substring match on the file name.
  */
-query?: string, sort?: FileSortKey, direction?: SortDirection, cursor?: string, 
+query?: string, sort?: FileSortKey, direction?: SortDirection, 
+/**
+ * Only files of at least this many bytes.
+ */
+minSize?: number, 
+/**
+ * Only files of at most this many bytes.
+ */
+maxSize?: number, 
+/**
+ * Only files modified at or after this time (RFC 3339).
+ */
+modifiedAfter?: string, 
+/**
+ * Only files modified before this time (RFC 3339). Files without a
+ * modified time are left out when either date filter is set.
+ */
+modifiedBefore?: string, cursor?: string, 
 /**
  * Max items to return; the backend caps it (default 50, max 500).
  */

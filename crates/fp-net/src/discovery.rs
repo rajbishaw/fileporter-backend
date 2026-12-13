@@ -182,6 +182,15 @@ impl Discovery {
         Ok(())
     }
 
+    /// Ask the network again where a device is (after a dropped transfer,
+    /// in case it came back on a new address). Answers arrive as usual.
+    pub fn refresh(&self, device_id: &str) {
+        let name = format!("{device_id}.{SERVICE_TYPE}");
+        if let Err(e) = self.daemon.verify(name, std::time::Duration::from_secs(3)) {
+            tracing::debug!(error = %e, "mDNS refresh not sent");
+        }
+    }
+
     /// Advertise a new name (re-registers, so others see it at once).
     pub fn set_name(&mut self, name: &str) -> Result<(), AppError> {
         self.ad.name = name.to_string();

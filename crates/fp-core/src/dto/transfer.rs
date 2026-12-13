@@ -25,6 +25,29 @@ pub enum TransferState {
     Failed,
     Cancelled,
     Declined,
+    /// The connection dropped; partial data is kept and the transfer can be
+    /// resumed (automatically for a while, or with `transfer_resume`).
+    Interrupted,
+    /// Reconnecting and agreeing where to continue.
+    Resuming,
+}
+
+/// Why a transfer was interrupted (`TransferState::Interrupted`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum InterruptReason {
+    /// Nothing heard from the other computer for 20 seconds.
+    ConnectionLost,
+    /// This computer's network went away (Wi-Fi off, cable out).
+    NetworkLost,
+    /// The other computer closed the connection (FilePorter quit or the
+    /// computer shut down).
+    PeerQuit,
+    /// This computer was asleep.
+    Slept,
+    /// FilePorter on this computer was closed mid-transfer.
+    AppClosed,
 }
 
 /// `transfer_pick_items` response: the backend opens the native picker and
@@ -142,6 +165,10 @@ pub struct TransferSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<crate::AppError>,
+    /// Set while `state` is `interrupted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<InterruptReason>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]

@@ -1,0 +1,805 @@
+//! Project-aware duplicates, keep policies, exclusions, kept groups,
+//! regenerable folders, whole-folder duplicates and the cross-folder scope,
+//! against real temp folders.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use fp_core::dto::*;
+use fp_core::events::Recorder;
+use fp_core::ErrorCode;
+use fp_organize::apply::{self, Env};
+use fp_organize::{cleanup, duplicates, history, plan, undo};
+use fp_store::scans::ScanCounts;
+use fp_store::Store;
+use tokio_util::sync::CancellationToken;
+
+struct Fx {
+    _dirs: Vec<tempfile::TempDir>,
+    roots: Vec<PathBuf>,
+    store: Store,
+    scans: Vec<String>,
+    bin: tempfile::TempDir,
+    known: AtomicBool,
+    ops: std::sync::atomic::AtomicU32,
+}
+
+fn write(root: &Path, rel: &str, body: &[u8]) {
+    let p = root.join(rel);
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, body).unwrap();
+}
+
+fn set_age(p: &Path, days: u64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(p)
+        .unwrap()
+        .set_modified(t)
+        .unwrap();
+}
+
+/// Scan `root` (granting it if needed); returns the new scan id.
+fn scan(store: &Store, root: &Path) -> String {
+    let folder = match store
+        .folders_list()
+        .unwrap()
+        .into_iter()
+        .find(|f| f.path == root)
+    {
+        Some(f) => f,
+        None => store
+            .folder_grant(root, &root.file_name().unwrap().to_string_lossy())
+            .unwrap(),
+    };
+    let id = fp_core::ids::new_id("scan");
+    store
+        .scan_create(&id, "op-scan", &folder.id, false)
+        .unwrap();
+    let mut found = vec![];
+    fp_fs::scan(
+        root,
+        &Default::default(),
+        &|| false,
+        &mut |f| found.push(f),
+        &mut |_| {},
+    )
+    .unwrap();
+    store.files_insert(&id, &found).unwrap();
+    store
+        .scan_complete(
+            &id,
+            ScanCounts {
+                files: found.len() as u32,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    id
+}
+
+/// One folder per entry of `trees`, each scanned.
+fn fx(trees: &[&[(&str, Vec<u8>)]]) -> Fx {
+    let store = Store::open_in_memory().unwrap();
+    let mut dirs = vec![];
+    let mut roots = vec![];
+    let mut scans = vec![];
+    for files in trees {
+        let d = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(d.path()).unwrap();
+        for (rel, body) in files.iter() {
+            write(&root, rel, body);
+        }
+        dirs.push(d);
+        roots.push(root);
+    }
+    for r in &roots {
+        scans.push(scan(&store, r));
+    }
+    Fx {
+        _dirs: dirs,
+        roots,
+        store,
+        scans,
+        bin: tempfile::tempdir().unwrap(),
+        known: AtomicBool::new(true),
+        ops: std::sync::atomic::AtomicU32::new(0),
+    }
+}
+
+impl Fx {
+    fn root(&self) -> &Path {
+        &self.roots[0]
+    }
+    fn scan_id(&self) -> &str {
+        &self.scans[0]
+    }
+    fn find(&self, scope: DuplicateScope, ex: &DuplicateExclusions) {
+        let done = duplicates::find_scoped(
+            &self.store,
+            &Recorder::default(),
+            "op-find",
+            self.scan_id(),
+            scope,
+            ex,
+            &CancellationToken::new(),
+        );
+        assert_eq!(done.status, OperationStatus::Completed, "{done:?}");
+    }
+    fn rescan(&mut self) {
+        self.scans[0] = scan(&self.store, &self.roots[0].clone());
+    }
+    fn page(&self, f: impl FnOnce(&mut DuplicatesListRequest)) -> DuplicatesPage {
+        self.page_ex(f, &DuplicateExclusions::default()).unwrap()
+    }
+    fn page_ex(
+        &self,
+        f: impl FnOnce(&mut DuplicatesListRequest),
+        ex: &DuplicateExclusions,
+    ) -> Result<DuplicatesPage, fp_core::AppError> {
+        let mut r = DuplicatesListRequest {
+            scan_id: self.scan_id().to_string(),
+            ..Default::default()
+        };
+        f(&mut r);
+        duplicates::page_with(&self.store, &r, ex)
+    }
+    fn run<T>(&self, f: impl FnOnce(&Env<'_>) -> T) -> T {
+        let trash = |p: &Path| {
+            let at = fp_fs::trash::move_to_folder(self.bin.path(), p)?;
+            Ok(at.filter(|_| self.known.load(Ordering::SeqCst)))
+        };
+        let env = Env {
+            store: &self.store,
+            sink: &Recorder::default(),
+            trash: &trash,
+        };
+        f(&env)
+    }
+    /// Apply a plan; returns the operation id and its result.
+    fn apply(
+        &self,
+        sp: &plan::StoredPlan,
+    ) -> Result<(String, fp_core::events::OpCompleted), fp_core::AppError> {
+        let sp = plan::StoredPlan::load(&self.store, &sp.plan.plan_id)?;
+        apply::check_ready(&self.store, &sp, false)?;
+        assert!(self.store.plan_take(&sp.plan.plan_id).unwrap());
+        let n = self.ops.fetch_add(1, Ordering::SeqCst) + 1;
+        let op = format!("op-{n}");
+        let done = self.run(|env| apply::apply(env, &op, &sp, &CancellationToken::new()));
+        Ok((op, done))
+    }
+    fn undo(&self, op: &str) -> fp_core::events::OpCompleted {
+        let chk = undo::check(&self.store, op).unwrap();
+        self.run(|env| undo::undo(env, "op-undo", &chk, &CancellationToken::new()))
+    }
+    fn exists(&self, rel: &str) -> bool {
+        self.root().join(rel).exists()
+    }
+}
+
+fn bytes(n: usize, b: u8) -> Vec<u8> {
+    vec![b; n]
+}
+
+fn names(g: &DuplicateGroup) -> Vec<&str> {
+    g.files.iter().map(|f| f.name.as_str()).collect()
+}
+
+fn all_contexts() -> Option<Vec<CopyContext>> {
+    Some(vec![
+        CopyContext::User,
+        CopyContext::Project,
+        CopyContext::Dependency,
+    ])
+}
+
+// ------------------------------------------------------ project-aware
+
+fn project_tree() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("photo.jpg", bytes(100_000, 1)),
+        ("Pictures/photo.jpg", bytes(100_000, 1)),
+        ("report.pdf", bytes(90_000, 2)),
+        ("old/report (1).pdf", bytes(90_000, 2)),
+        ("a/tool.py", bytes(80_000, 3)),
+        ("b/helper.py", bytes(80_000, 3)),
+        ("web/package.json", b"{}".to_vec()),
+        ("web/src/logo.png", bytes(70_000, 4)),
+        ("api/go.mod", b"module api".to_vec()),
+        ("api/assets/logo.png", bytes(70_000, 4)),
+        ("web/node_modules/ms/LICENSE", bytes(1_000, 5)),
+        ("web/node_modules/debug/LICENSE", bytes(1_000, 5)),
+        ("web/node_modules/@s/x/LICENSE", bytes(1_000, 5)),
+        ("x.txt", bytes(10, 6)),
+        ("y.txt", bytes(10, 6)),
+    ]
+}
+
+#[test]
+fn groups_get_context_confidence_reason_and_default_filters() {
+    let f = fx(&[&project_tree()]);
+    f.find(DuplicateScope::Scan, &Default::default());
+
+    // Default: user files of at least 64 KB.
+    let p = f.page(|_| {});
+    assert!(p.checked);
+    assert_eq!(p.group_count, 3, "{:?}", p.items);
+    assert_eq!(p.file_count, 6);
+    assert_eq!(p.recoverable_bytes, 100_000 + 90_000 + 80_000);
+    assert_eq!(p.small_group_count, 1, "x.txt / y.txt hidden by size");
+    assert_eq!(p.kept_group_count, 0);
+    let counts: Vec<(CopyContext, u32, u32)> = p
+        .context_counts
+        .iter()
+        .map(|c| (c.context, c.group_count, c.file_count))
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            (CopyContext::User, 4, 8),
+            (CopyContext::Project, 1, 2),
+            (CopyContext::Dependency, 1, 3)
+        ]
+    );
+
+    let photo = &p.items[0];
+    assert_eq!(photo.context, CopyContext::User);
+    assert_eq!(photo.confidence, DuplicateConfidence::Safe);
+    assert!(photo.preselect);
+    assert_eq!(
+        photo.reason,
+        "Same photo saved twice in 2 different folders"
+    );
+    let report = &p.items[1];
+    assert_eq!(report.confidence, DuplicateConfidence::Safe);
+    assert_eq!(report.reason, "“report (1).pdf” is a copy of “report.pdf”");
+    let code = &p.items[2];
+    assert_eq!(code.confidence, DuplicateConfidence::Review);
+    assert!(!code.preselect);
+    assert_eq!(
+        code.reason,
+        "Same code file saved twice in 2 different folders"
+    );
+
+    // Project and dependency groups, every size.
+    let p = f.page(|r| {
+        r.contexts = Some(vec![CopyContext::Project, CopyContext::Dependency]);
+        r.min_size_bytes = Some(0);
+    });
+    assert_eq!(p.group_count, 2);
+    let proj = &p.items[0];
+    assert_eq!(proj.context, CopyContext::Project);
+    assert_eq!(proj.confidence, DuplicateConfidence::Keep);
+    assert!(!proj.preselect);
+    assert_eq!(
+        proj.reason,
+        "2 copies of logo.png in 2 different code projects"
+    );
+    let dep = &p.items[1];
+    assert_eq!(dep.context, CopyContext::Dependency);
+    assert_eq!(
+        dep.reason,
+        "3 copies of LICENSE, each inside a different npm package"
+    );
+    // Default selection is unchanged: oldest copy suggested, listed first.
+    assert_eq!(dep.files[0].id, dep.suggested_keep_id);
+
+    // minSizeBytes 0 shows the tiny user group too.
+    let p = f.page(|r| r.min_size_bytes = Some(0));
+    assert_eq!((p.group_count, p.small_group_count), (4, 0));
+    // Paging over the filtered set.
+    let p1 = f.page(|r| {
+        r.contexts = all_contexts();
+        r.min_size_bytes = Some(0);
+        r.page.limit = Some(4);
+    });
+    assert_eq!(p1.group_count, 6);
+    let p2 = f.page(|r| {
+        r.contexts = all_contexts();
+        r.min_size_bytes = Some(0);
+        r.page.limit = Some(4);
+        r.page.cursor = p1.next_cursor.clone();
+    });
+    assert_eq!((p1.items.len(), p2.items.len()), (4, 2));
+    assert!(p2.next_cursor.is_none());
+}
+
+#[test]
+fn applied_changes_rebuild_the_groups() {
+    let f = fx(&[&project_tree()]);
+    f.find(DuplicateScope::Scan, &Default::default());
+    let g = f.page(|_| {}).items.remove(0);
+    let extra: Vec<String> = g
+        .files
+        .iter()
+        .filter(|x| x.id != g.suggested_keep_id)
+        .map(|x| x.id.clone())
+        .collect();
+    let sp = duplicates::preview(
+        &f.store,
+        &DuplicatesPreviewRequest {
+            scan_id: f.scan_id().into(),
+            file_ids: extra,
+            action: DuplicateAction::Trash,
+            scope: None,
+        },
+    )
+    .unwrap();
+    let (op, _) = f.apply(&sp).unwrap();
+    assert_eq!(f.page(|_| {}).group_count, 2, "the photo group is gone");
+    f.undo(&op);
+    assert_eq!(f.page(|_| {}).group_count, 3, "and back after undo");
+}
+
+// --------------------------------------------------------- keep policy
+
+#[test]
+fn keep_policies_pick_the_copy_and_order() {
+    let f = fx(&[&[
+        ("zz/long/path/c.bin", bytes(70_000, 9)),
+        ("mid/a.bin", bytes(70_000, 9)),
+        ("b.bin", bytes(70_000, 9)),
+    ]]);
+    set_age(&f.root().join("zz/long/path/c.bin"), 30);
+    set_age(&f.root().join("b.bin"), 10);
+    let f = {
+        // Rescan so the new modified times are recorded.
+        let mut f = f;
+        f.rescan();
+        f
+    };
+    f.find(DuplicateScope::Scan, &Default::default());
+    let keep = |policy: KeepPolicy, folder: Option<String>| {
+        let p = f.page(|r| {
+            r.keep_policy = Some(policy);
+            r.keep_folder_path = folder;
+        });
+        let g = p.items[0].clone();
+        assert_eq!(g.files[0].id, g.suggested_keep_id, "suggested copy first");
+        g
+    };
+    assert_eq!(
+        names(&keep(KeepPolicy::Oldest, None)),
+        ["c.bin", "b.bin", "a.bin"],
+        "then by path"
+    );
+    assert_eq!(names(&keep(KeepPolicy::Newest, None))[0], "a.bin");
+    assert_eq!(names(&keep(KeepPolicy::ShortestPath, None))[0], "b.bin");
+    assert_eq!(
+        names(&keep(KeepPolicy::InFolder, Some("mid".into())))[0],
+        "a.bin"
+    );
+    let abs = f.root().join("zz").to_string_lossy().into_owned();
+    assert_eq!(names(&keep(KeepPolicy::InFolder, Some(abs)))[0], "c.bin");
+    let e = f
+        .page_ex(
+            |r| r.keep_policy = Some(KeepPolicy::InFolder),
+            &Default::default(),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidInput);
+    assert_eq!(e.details.unwrap()["field"], "keepFolderPath");
+    let e = f
+        .page_ex(
+            |r| {
+                r.keep_policy = Some(KeepPolicy::InFolder);
+                r.keep_folder_path = Some("/somewhere/else".into());
+            },
+            &Default::default(),
+        )
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidInput);
+}
+
+// ------------------------------------------------ exclusions and kept
+
+#[test]
+fn exclusions_and_kept_groups_survive_a_rescan() {
+    let mut f = fx(&[&[
+        ("a/main.tf", bytes(70_000, 1)),
+        ("b/main.tf", bytes(70_000, 1)),
+        ("one.bin", bytes(80_000, 2)),
+        ("two.bin", bytes(80_000, 2)),
+        ("skip/three.bin", bytes(80_000, 2)),
+        ("p.bin", bytes(90_000, 3)),
+        ("skip/q.bin", bytes(90_000, 3)),
+        ("k1.pdf", bytes(75_000, 4)),
+        ("k2.pdf", bytes(75_000, 4)),
+    ]]);
+    let ex = DuplicateExclusions {
+        folders: vec!["skip".into()],
+        patterns: vec!["*.TF".into()],
+    };
+    f.find(DuplicateScope::Scan, &ex);
+    let p = f.page_ex(|_| {}, &ex).unwrap();
+    let mut got: Vec<Vec<&str>> = p.items.iter().map(names).collect();
+    got.sort();
+    assert_eq!(got, [vec!["k1.pdf", "k2.pdf"], vec!["one.bin", "two.bin"]]);
+    // An excluded file can't be chosen.
+    let all = duplicates::list(&f.store, f.scan_id()).unwrap();
+    let three = all
+        .iter()
+        .flat_map(|g| &g.files)
+        .find(|x| x.name == "three.bin")
+        .unwrap()
+        .id
+        .clone();
+    let e = duplicates::preview_with(
+        &f.store,
+        &DuplicatesPreviewRequest {
+            scan_id: f.scan_id().into(),
+            file_ids: vec![three],
+            action: DuplicateAction::Trash,
+            scope: None,
+        },
+        &ex,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidInput);
+
+    // Keep the pdf group: hidden by default, listed with includeKept.
+    let pdf = p
+        .items
+        .iter()
+        .find(|g| g.files[0].name.ends_with(".pdf"))
+        .unwrap()
+        .group_id
+        .clone();
+    let r = DuplicateGroupRef {
+        scan_id: f.scan_id().into(),
+        group_id: pdf.clone(),
+    };
+    duplicates::keep_group(&f.store, &r, true).unwrap();
+    let p = f.page_ex(|_| {}, &ex).unwrap();
+    assert_eq!((p.group_count, p.kept_group_count), (1, 1));
+    assert_eq!(p.context_counts[0].group_count, 1, "kept not counted");
+
+    // Rescan and check again: still kept, still excluded.
+    f.rescan();
+    f.find(DuplicateScope::Scan, &ex);
+    let p = f.page_ex(|_| {}, &ex).unwrap();
+    assert_eq!((p.group_count, p.kept_group_count), (1, 1));
+    let p = f.page_ex(|r| r.include_kept = Some(true), &ex).unwrap();
+    assert_eq!(p.group_count, 2);
+    assert!(p.items.iter().any(|g| g.kept && g.group_id == pdf));
+
+    // Unkeep (with the new scan id) brings it back.
+    let r = DuplicateGroupRef {
+        scan_id: f.scan_id().into(),
+        group_id: pdf,
+    };
+    duplicates::keep_group(&f.store, &r, false).unwrap();
+    assert_eq!(f.page_ex(|_| {}, &ex).unwrap().group_count, 2);
+    let e = duplicates::keep_group(
+        &f.store,
+        &DuplicateGroupRef {
+            scan_id: f.scan_id().into(),
+            group_id: "dup-nope".into(),
+        },
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::NotFound);
+
+    // Changing the exclusions rebuilds the groups.
+    let none = DuplicateExclusions::default();
+    let p = f.page_ex(|_| {}, &none).unwrap();
+    assert_eq!(p.group_count, 3, "p/q is back");
+    // Folders holding *.tf files are Terraform projects.
+    assert_eq!(
+        p.context_counts[1].group_count, 1,
+        "main.tf is back, as a project file"
+    );
+}
+
+// ------------------------------------------------- regenerable folders
+
+fn regen_tree() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("web/package.json", b"{}".to_vec()),
+        ("web/yarn.lock", b"".to_vec()),
+        ("web/node_modules/a/index.js", bytes(500, 1)),
+        ("web/node_modules/a/node_modules/b/x.js", bytes(300, 2)),
+        ("tool/Cargo.toml", b"[package]".to_vec()),
+        ("tool/target/debug/app", bytes(2_000, 3)),
+        ("py/requirements.txt", b"requests".to_vec()),
+        ("py/venv/pyvenv.cfg", b"home".to_vec()),
+        ("py/venv/lib/x.py", bytes(100, 4)),
+        ("notes/build/readme.txt", bytes(50, 5)),
+        ("rust-less/target/out.bin", bytes(50, 6)),
+    ]
+}
+
+#[test]
+fn regenerable_folders_list_preview_apply_and_undo() {
+    let f = fx(&[&regen_tree()]);
+    let list = cleanup::regenerable_list(&f.store, f.scan_id()).unwrap();
+    let got: Vec<(&str, RegenerableKind, &str, u32)> = list
+        .items
+        .iter()
+        .map(|i| {
+            (
+                i.rel_path.as_str(),
+                i.kind,
+                i.restore_hint.as_str(),
+                i.file_count,
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                "tool/target",
+                RegenerableKind::BuildOutput,
+                "cargo build",
+                1
+            ),
+            (
+                "web/node_modules",
+                RegenerableKind::Packages,
+                "yarn install",
+                2
+            ),
+            (
+                "py/venv",
+                RegenerableKind::PythonEnv,
+                "python -m venv venv, then pip install -r requirements.txt",
+                2
+            ),
+        ],
+        "top-most only; build/target without a project marker left out"
+    );
+    assert_eq!(list.items[1].size_bytes, 800);
+    assert_eq!(list.items[1].project_name, "web");
+    assert_eq!(list.total_bytes, 2_000 + 800 + 104);
+
+    let req = |paths: &[&str]| FolderPathsRequest {
+        scan_id: f.scan_id().into(),
+        folder_paths: paths.iter().map(|p| p.to_string()).collect(),
+    };
+    for bad in [
+        vec!["web/node_modules/a"],
+        vec!["web/node_modules", "web/node_modules"],
+        vec!["../x"],
+        vec![],
+    ] {
+        let e = cleanup::regenerable_preview(&f.store, &req(&bad)).unwrap_err();
+        assert_eq!(e.code, ErrorCode::InvalidInput, "{bad:?}");
+    }
+    let abs = f.root().join("tool/target").to_string_lossy().into_owned();
+    let sp = cleanup::regenerable_preview(&f.store, &req(&["web/node_modules", &abs])).unwrap();
+    assert_eq!(sp.plan.title, "Move 2 dependency folders to Trash");
+    assert!(sp
+        .plan
+        .actions
+        .iter()
+        .all(|a| a.action == ActionKind::TrashFolder));
+    assert_eq!(sp.plan.total_bytes, 2_800);
+    assert!(f.exists("web/node_modules"), "preview changes nothing");
+
+    let (op, done) = f.apply(&sp).unwrap();
+    assert_eq!(done.status, OperationStatus::Completed, "{done:?}");
+    assert_eq!(done.detail, "2 folders moved to the Trash.");
+    assert!(!f.exists("web/node_modules") && !f.exists("tool/target"));
+    assert!(f.exists("web/package.json"));
+    let left: Vec<String> = f
+        .store
+        .files_for_scan(f.scan_id())
+        .unwrap()
+        .into_iter()
+        .map(|x| x.rel_path)
+        .collect();
+    assert!(!left.iter().any(|r| r.starts_with("web/node_modules/")));
+    let row = &history::list(&f.store, &Default::default()).unwrap().items[0];
+    assert!(row.undoable, "{row:?}");
+    assert_eq!(row.item_count, 2);
+
+    let u = f.undo(&op);
+    assert_eq!(
+        (u.status, u.succeeded),
+        (OperationStatus::Completed, 2),
+        "{u:?}"
+    );
+    assert_eq!(u.detail, "2 folders put back.");
+    assert!(f.exists("web/node_modules/a/node_modules/b/x.js"));
+    assert!(f.exists("tool/target/debug/app"));
+    assert_eq!(
+        cleanup::regenerable_list(&f.store, f.scan_id())
+            .unwrap()
+            .items
+            .len(),
+        3,
+        "records follow the restore"
+    );
+}
+
+#[test]
+fn regenerable_folder_plan_is_refused_when_stale_and_undo_needs_location() {
+    let f = fx(&[&regen_tree()]);
+    let req = FolderPathsRequest {
+        scan_id: f.scan_id().into(),
+        folder_paths: vec!["py/venv".into()],
+    };
+    let sp = cleanup::regenerable_preview(&f.store, &req).unwrap();
+    fs::remove_dir_all(f.root().join("py/venv")).unwrap();
+    assert_eq!(f.apply(&sp).unwrap_err().code, ErrorCode::PlanStale);
+
+    // Without a known Trash location (Windows/Linux), undo explains why not.
+    f.known.store(false, Ordering::SeqCst);
+    let req = FolderPathsRequest {
+        scan_id: f.scan_id().into(),
+        folder_paths: vec!["tool/target".into()],
+    };
+    let sp = cleanup::regenerable_preview(&f.store, &req).unwrap();
+    let (op, _) = f.apply(&sp).unwrap();
+    let e = undo::check(&f.store, &op).unwrap_err();
+    assert_eq!(e.code, ErrorCode::UndoUnavailable);
+    assert!(e.message.contains("Restore it from there"), "{}", e.message);
+}
+
+// ------------------------------------------------- folder duplicates
+
+#[test]
+fn folder_duplicates_collapse_nested_and_keep_one_copy() {
+    let tree: Vec<(&str, Vec<u8>)> = vec![
+        ("proj/src/a.txt", bytes(1_000, 1)),
+        ("proj/src/b.txt", bytes(2_000, 2)),
+        ("proj/README.md", bytes(300, 3)),
+        ("proj copy/src/a.txt", bytes(1_000, 1)),
+        ("proj copy/src/b.txt", bytes(2_000, 2)),
+        ("proj copy/README.md", bytes(300, 3)),
+        // Same names, one byte different: not a duplicate folder.
+        ("near/src/a.txt", bytes(1_000, 1)),
+        ("near/src/b.txt", bytes(2_000, 7)),
+        ("lonely/x.bin", bytes(5_000, 8)),
+        ("lonely/y.bin", bytes(6_000, 8)),
+    ];
+    let f = fx(&[&tree]);
+    let req = FolderDuplicatesListRequest {
+        scan_id: f.scan_id().into(),
+        page: Default::default(),
+    };
+    let p = cleanup::folder_duplicates_page(&f.store, &req).unwrap();
+    assert!(
+        !p.checked && p.items.is_empty(),
+        "needs the duplicate check"
+    );
+
+    f.find(DuplicateScope::Scan, &Default::default());
+    let p = cleanup::folder_duplicates_page(&f.store, &req).unwrap();
+    assert!(p.checked);
+    assert_eq!(
+        p.set_count, 1,
+        "proj/src inside proj collapses: {:?}",
+        p.items
+    );
+    let set = &p.items[0];
+    let rels: Vec<&str> = set.folders.iter().map(|x| x.rel_path.as_str()).collect();
+    assert_eq!(rels, ["proj", "proj copy"]);
+    assert_eq!(set.suggested_keep_rel_path, "proj");
+    assert_eq!((set.size_bytes, set.file_count), (3_300, 3));
+    assert_eq!(set.recoverable_bytes, 3_300);
+
+    let preq = |paths: &[&str]| FolderPathsRequest {
+        scan_id: f.scan_id().into(),
+        folder_paths: paths.iter().map(|p| p.to_string()).collect(),
+    };
+    let e =
+        cleanup::folder_duplicates_preview(&f.store, &preq(&["proj", "proj copy"])).unwrap_err();
+    assert_eq!(e.code, ErrorCode::InvalidInput);
+    assert_eq!(e.details.unwrap()["setId"], set.set_id.as_str());
+    let e = cleanup::folder_duplicates_preview(&f.store, &preq(&["proj/src"])).unwrap_err();
+    assert_eq!(
+        e.code,
+        ErrorCode::InvalidInput,
+        "nested copies aren't listed"
+    );
+
+    let sp = cleanup::folder_duplicates_preview(&f.store, &preq(&["proj copy"])).unwrap();
+    assert_eq!(sp.plan.title, "Move 1 duplicate folder to Trash");
+    // The kept copy must still be there at apply time.
+    fs::rename(f.root().join("proj"), f.root().join("proj-moved")).unwrap();
+    assert_eq!(f.apply(&sp).unwrap_err().code, ErrorCode::PlanStale);
+    fs::rename(f.root().join("proj-moved"), f.root().join("proj")).unwrap();
+
+    let sp = cleanup::folder_duplicates_preview(&f.store, &preq(&["proj copy"])).unwrap();
+    let (op, done) = f.apply(&sp).unwrap();
+    assert_eq!(done.detail, "1 folder moved to the Trash.");
+    assert!(!f.exists("proj copy") && f.exists("proj/src/a.txt"));
+    assert_eq!(
+        cleanup::folder_duplicates_page(&f.store, &req)
+            .unwrap()
+            .set_count,
+        0
+    );
+    f.undo(&op);
+    assert!(f.exists("proj copy/src/b.txt"));
+    assert_eq!(
+        cleanup::folder_duplicates_page(&f.store, &req)
+            .unwrap()
+            .set_count,
+        1
+    );
+}
+
+// --------------------------------------------------------- cross-folder
+
+#[test]
+fn cross_folder_scope_finds_and_removes_safely() {
+    let f = fx(&[
+        &[("photo.jpg", bytes(70_000, 1)), ("a.bin", bytes(71_000, 2))],
+        &[
+            ("Saved/photo.jpg", bytes(70_000, 1)),
+            ("b.bin", bytes(72_000, 3)),
+        ],
+    ]);
+    f.find(DuplicateScope::Scan, &Default::default());
+    assert_eq!(f.page(|_| {}).group_count, 0, "nothing within one folder");
+    let all = |r: &mut DuplicatesListRequest| r.scope = Some(DuplicateScope::AllFolders);
+    assert!(!f.page(all).checked, "cross-folder check not run yet");
+
+    f.find(DuplicateScope::AllFolders, &Default::default());
+    let p = f.page(all);
+    assert!(p.checked);
+    assert_eq!(p.group_count, 1);
+    let g = &p.items[0];
+    assert_eq!(g.reason, "Same photo saved twice in 2 different folders");
+    let paths: Vec<&str> = g.files.iter().map(|x| x.path.as_str()).collect();
+    assert!(
+        paths[0].starts_with(&*f.roots[0].to_string_lossy())
+            || paths[1].starts_with(&*f.roots[0].to_string_lossy())
+    );
+    assert!(paths
+        .iter()
+        .any(|x| x.starts_with(&*f.roots[1].to_string_lossy())));
+    // The per-folder view still has none.
+    assert_eq!(f.page(|_| {}).group_count, 0);
+
+    let in_b = g
+        .files
+        .iter()
+        .find(|x| x.path.starts_with(&*f.roots[1].to_string_lossy()))
+        .unwrap()
+        .id
+        .clone();
+    let req = |ids: Vec<String>, scope| DuplicatesPreviewRequest {
+        scan_id: f.scan_id().into(),
+        file_ids: ids,
+        action: DuplicateAction::Trash,
+        scope,
+    };
+    // In the per-folder scope that file isn't a duplicate.
+    assert_eq!(
+        duplicates::preview(&f.store, &req(vec![in_b.clone()], None))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    let every: Vec<String> = g.files.iter().map(|x| x.id.clone()).collect();
+    assert_eq!(
+        duplicates::preview(&f.store, &req(every, Some(DuplicateScope::AllFolders)))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput,
+        "at least one copy stays, across folders too"
+    );
+    let sp =
+        duplicates::preview(&f.store, &req(vec![in_b], Some(DuplicateScope::AllFolders))).unwrap();
+    assert_eq!(sp.folder_ids.len(), 2);
+    let (op, done) = f.apply(&sp).unwrap();
+    assert_eq!(done.succeeded, 1, "{done:?}");
+    assert!(!f.roots[1].join("Saved/photo.jpg").exists());
+    assert!(f.roots[0].join("photo.jpg").exists());
+    assert_eq!(
+        f.page(all).group_count,
+        0,
+        "folder B's records were updated"
+    );
+    f.undo(&op);
+    assert!(f.roots[1].join("Saved/photo.jpg").exists());
+    assert_eq!(f.page(all).group_count, 1);
+}

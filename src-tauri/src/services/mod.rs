@@ -4,3 +4,4 @@
 pub mod scan;
 #[cfg(test)]
 mod scan_bench;
+pub mod watch;

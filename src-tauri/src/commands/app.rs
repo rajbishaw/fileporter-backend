@@ -25,6 +25,7 @@ pub fn ping_response(state: &AppState) -> PingResponse {
         os: Os::current(),
         os_version: platform::os_version(),
         db_ready: state.store.schema_version().is_ok(),
+        commands: Some(crate::COMMANDS.iter().map(|c| (*c).to_string()).collect()),
     }
 }
 
@@ -49,6 +50,22 @@ pub async fn settings_get(state: State<'_, AppState>) -> AppResult<Settings> {
 }
 
 pub fn validate_settings_patch(patch: &mut SettingsPatch) -> AppResult<()> {
+    if let Some(map) = patch.category_extensions.as_mut() {
+        *map = fp_fs::categorize::normalize_overrides(map).map_err(|(ext, msg)| {
+            AppError::invalid_input(msg).with_details(
+                serde_json::json!({ "field": "categoryExtensions", "extension": ext }),
+            )
+        })?;
+    }
+    if patch.history_retention_days.is_some_and(|d| d > 36_500) {
+        return Err(AppError::invalid_input(
+            "Keep History for at most 100 years, or 0 for forever.",
+        )
+        .with_details(serde_json::json!({ "field": "historyRetentionDays" })));
+    }
+    if let Some(id) = patch.default_receive_folder_id.as_mut() {
+        *id = id.trim().to_string();
+    }
     if let Some(name) = patch.device_name.as_mut() {
         *name = name.trim().to_string();
         if name.is_empty() || name.chars().count() > 63 {
@@ -65,16 +82,75 @@ pub fn validate_settings_patch(patch: &mut SettingsPatch) -> AppResult<()> {
     Ok(())
 }
 
+/// Trim the exclusion lists, drop empty entries, and refuse absolute folders
+/// outside the granted folders.
+fn validate_exclusions(
+    store: &fp_store::Store,
+    ex: &mut fp_core::dto::DuplicateExclusions,
+) -> AppResult<()> {
+    let clean = |v: &mut Vec<String>| {
+        for s in v.iter_mut() {
+            *s = s.trim().to_string();
+        }
+        v.retain(|s| !s.is_empty());
+        v.dedup();
+    };
+    clean(&mut ex.folders);
+    clean(&mut ex.patterns);
+    let roots: Vec<std::path::PathBuf> = store
+        .folders_list()?
+        .into_iter()
+        .map(|f| std::fs::canonicalize(&f.path).unwrap_or(f.path))
+        .collect();
+    for f in &ex.folders {
+        let p = std::path::Path::new(f);
+        let bad = if p.is_absolute() {
+            let c = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            !roots.iter().any(|r| c.starts_with(r))
+        } else {
+            f.split(['/', '\\']).any(|s| s == "..")
+        };
+        if bad {
+            return Err(AppError::new(
+                ErrorCode::PathNotAllowed,
+                "Exclude folders inside the folders you've given FilePorter access to.",
+            )
+            .with_details(
+                serde_json::json!({ "field": "duplicateExclusions.folders", "folder": f }),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn settings_set(state: State<'_, AppState>, req: SettingsPatch) -> AppResult<Settings> {
     let mut patch = req;
     validate_settings_patch(&mut patch)?;
     let store = state.store.clone();
     let defaults = state.default_settings.clone();
-    let saved = blocking(move || Ok(store.settings_update(&defaults, patch)?)).await?;
+    let watch = state.watch.clone();
+    let saved = blocking(move || {
+        if let Some(ex) = patch.duplicate_exclusions.as_mut() {
+            validate_exclusions(&store, ex)?;
+        }
+        // The default receive folder must be a granted folder.
+        if let Some(id) = patch.default_receive_folder_id.as_deref() {
+            if !id.is_empty() && store.folder_get(id)?.is_none() {
+                return Err(AppError::not_found(
+                    "That folder is no longer in FilePorter. Add it again or pick another.",
+                ));
+            }
+        }
+        let saved = store.settings_update(&defaults, patch)?;
+        watch.refresh();
+        Ok(saved)
+    })
+    .await?;
     if let Some(node) = &state.node {
         node.set_name(&saved.device_name);
         node.set_discoverable(saved.discoverable);
+        crate::commands::sharing::apply_transfer_settings(&state.store, node, &saved);
     }
     Ok(saved)
 }

@@ -4,4 +4,9 @@
  * One page of a cursor-paginated list. Pass `nextCursor` back to get the next
  * page; it is absent on the last page.
  */
-export type Page<T> = { items: Array<T>, nextCursor?: string, };
+export type Page<T> = { items: Array<T>, nextCursor?: string, 
+/**
+ * How many items the whole list has (all pages). Only some lists fill
+ * it in, and `files_list` only on the first page (no cursor).
+ */
+total?: number, };

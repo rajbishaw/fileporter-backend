@@ -82,6 +82,34 @@ pub fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// Move a whole folder to `dst` (same volume only) without replacing an
+/// existing `dst`. Returns `AlreadyExists` if `dst` exists. Folders are never
+/// copied across volumes: that could leave half a folder behind.
+pub fn move_dir(src: &Path, dst: &Path) -> io::Result<()> {
+    if !fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) {
+        return Err(io::Error::from(ErrorKind::NotFound));
+    }
+    if fs::symlink_metadata(dst).is_ok() {
+        return Err(io::Error::from(ErrorKind::AlreadyExists));
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::rename(src, dst)
+}
+
+/// Give the finished temp file `tmp` its real name `dst`, never replacing an
+/// existing `dst` (`AlreadyExists`). A hard link where supported, otherwise a
+/// checked rename.
+pub fn place_no_clobber(tmp: &Path, dst: &Path) -> io::Result<()> {
+    match fs::hard_link(tmp, dst) {
+        Ok(()) => fs::remove_file(tmp),
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(e),
+        Err(_) if fs::symlink_metadata(dst).is_err() => fs::rename(tmp, dst),
+        Err(_) => Err(io::Error::from(ErrorKind::AlreadyExists)),
+    }
+}
+
 /// Copy `src` to `dst` (which must not exist) via a temp file, keeping the
 /// modified time. The copy is fsynced and its size checked before it appears
 /// under its real name.
@@ -108,13 +136,7 @@ pub fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
         if fs::metadata(&tmp)?.len() != meta.len() {
             return Err(io::Error::other("copy size mismatch"));
         }
-        // No-clobber placement of the finished copy.
-        match fs::hard_link(&tmp, dst) {
-            Ok(()) => fs::remove_file(&tmp),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(e),
-            Err(_) if fs::symlink_metadata(dst).is_err() => fs::rename(&tmp, dst),
-            Err(_) => Err(io::Error::from(ErrorKind::AlreadyExists)),
-        }
+        place_no_clobber(&tmp, dst)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

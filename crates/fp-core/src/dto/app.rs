@@ -34,6 +34,11 @@ pub struct PingResponse {
     pub os_version: String,
     /// `true` once the local database opened and migrated.
     pub db_ready: bool,
+    /// Every command this backend accepts, so the UI can feature-detect
+    /// instead of comparing versions. Absent from backends before 0.7.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commands: Option<Vec<String>>,
 }
 
 /// `platform_capabilities` response. The UI must hide or explain features
@@ -51,8 +56,11 @@ pub struct Capabilities {
     pub lan_discovery: bool,
     /// Background folder monitoring (P1; `false` in the first release).
     pub folder_monitoring: bool,
-    /// Resumable transfers (P1; `false` in the first release).
+    /// Interrupted transfers continue from the last verified byte.
     pub resumable_transfers: bool,
+    /// The computer is kept awake while a transfer runs (see the
+    /// `keepAwakeDuringTransfers` setting).
+    pub keep_awake: bool,
     /// Paths longer than 260 characters work (Windows long-path support).
     pub long_paths: bool,
     /// Name of the OS bin, for UI copy: "Trash" or "Recycle Bin".

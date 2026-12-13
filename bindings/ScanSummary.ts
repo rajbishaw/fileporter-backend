@@ -3,4 +3,14 @@
 /**
  * Summary of the most recent completed scan (used by Overview).
  */
-export type ScanSummary = { scanId: string, folderId: string, folderName: string, filesScanned: number, foldersScanned: number, totalBytes: number, finishedAt: string, };
+export type ScanSummary = { scanId: string, folderId: string, folderName: string, filesScanned: number, foldersScanned: number, totalBytes: number, finishedAt: string, 
+/**
+ * `true` once a watched folder changed after this scan finished (or
+ * while it ran). Rescan to refresh. Best effort: watching may be off.
+ */
+stale: boolean, 
+/**
+ * How many changed paths the watcher reported since the scan (best
+ * effort; one file can count more than once).
+ */
+changedSinceScan: number, };

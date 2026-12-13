@@ -57,12 +57,16 @@ fn summarize(
 }
 
 pub fn list(store: &Store, req: &HistoryListRequest) -> Result<Page<OperationSummary>, AppError> {
-    let (ops, next_cursor) = store.operations_list(&req.page)??;
+    let (ops, next_cursor) = store.operations_filtered(req)??;
     let mut items = Vec::with_capacity(ops.len());
     for op in ops {
         items.push(summarize(store, op, false)?);
     }
-    Ok(Page { items, next_cursor })
+    Ok(Page {
+        items,
+        next_cursor,
+        total: None,
+    })
 }
 
 const DETAIL_PAGE: u32 = 100;
@@ -86,6 +90,7 @@ pub fn detail(store: &Store, req: &OperationDetailRequest) -> Result<OperationDe
         .iter()
         .take(limit as usize)
         .map(|r| OperationItem {
+            item_id: Some(crate::undo::item_id(r.seq)),
             action: r.action,
             name: file_name(&r.src),
             from: r.src.clone(),
@@ -113,4 +118,51 @@ fn error_for(code: &str) -> AppError {
         _ => "This file couldn't be changed.",
     };
     AppError::new(code, msg)
+}
+
+/// Preview of one item of an operation (`itemId` from `operation_detail`):
+/// the file where it is now if the change still stands (moved, renamed or
+/// copied: the destination; not done or undone: the original place). `None`
+/// for files in the Trash, an archive's zip, files no longer inside a granted
+/// folder, or formats without a preview.
+pub fn item_thumbnail(
+    store: &Store,
+    operation_id: &str,
+    item_id: &str,
+) -> Result<Option<String>, AppError> {
+    use fp_core::dto::{ActionKind, ItemOutcome};
+    let seq = crate::undo::parse_item_id(item_id).ok_or_else(|| {
+        AppError::invalid_input("That item ID isn't valid.")
+            .with_details(serde_json::json!({ "field": "itemId" }))
+    })?;
+    store
+        .operation_get(operation_id)?
+        .ok_or_else(|| AppError::not_found("That operation isn't in History any more."))?;
+    let row = store
+        .journal_row(operation_id, seq)?
+        .ok_or_else(|| AppError::not_found("That item isn't part of this operation."))?;
+    let path = match (row.action, row.status) {
+        (ActionKind::Trash | ActionKind::Archive, ItemOutcome::Done) => return Ok(None),
+        (ActionKind::Move | ActionKind::Rename | ActionKind::Copy, ItemOutcome::Done) => {
+            match row.dst {
+                Some(d) => d,
+                None => return Ok(None),
+            }
+        }
+        _ => row.src,
+    };
+    let path = Path::new(&path);
+    for f in store.folders_list()? {
+        let Ok(root) = std::fs::canonicalize(&f.path) else {
+            continue;
+        };
+        if path.starts_with(&root) {
+            return match fp_fs::thumbnail::preview_at(&root, path) {
+                // Moved or deleted since: no preview rather than an error.
+                Err(e) if e.code == ErrorCode::PathNotFound => Ok(None),
+                r => r,
+            };
+        }
+    }
+    Ok(None)
 }

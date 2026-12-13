@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::dto::{
-    Device, OperationStatus, ScanSummary, Timestamp, TransferItemSummary, TransferState,
+    Device, InterruptReason, OperationStatus, ScanSummary, Timestamp, TransferItemSummary,
+    TransferState,
 };
 use crate::AppError;
 
@@ -80,6 +81,8 @@ pub const TRANSFER_INCOMING: &str = "transfer://incoming";
 pub const TRANSFER_STATE: &str = "transfer://state";
 pub const TRANSFER_PROGRESS: &str = "transfer://progress";
 pub const TRANSFER_CONFLICT: &str = "transfer://conflict";
+pub const FOLDER_CHANGED: &str = "folder://changed";
+pub const RULE_SUGGESTED: &str = "rule://suggested";
 
 /// Every event name, for docs/tests.
 pub const ALL: &[&str] = &[
@@ -96,6 +99,8 @@ pub const ALL: &[&str] = &[
     TRANSFER_STATE,
     TRANSFER_PROGRESS,
     TRANSFER_CONFLICT,
+    FOLDER_CHANGED,
+    RULE_SUGGESTED,
 ];
 
 /// `scan://progress`
@@ -138,6 +143,8 @@ pub enum OpPhase {
     Trashing,
     Verifying,
     Undoing,
+    /// Writing a zip (`cleanup_preview` with `archive`).
+    Archiving,
 }
 
 /// `op://progress`
@@ -256,6 +263,10 @@ pub struct TransferStateChanged {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub error: Option<AppError>,
+    /// Set when `state` is `interrupted`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub reason: Option<InterruptReason>,
 }
 
 /// `transfer://progress`
@@ -271,10 +282,23 @@ pub struct TransferProgress {
     pub total_bytes: u64,
     pub files_done: u32,
     pub file_count: u32,
+    /// Smoothed speed. Present on every event once any data has moved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     #[ts(type = "number")]
     pub bytes_per_second: Option<u64>,
+    /// Estimated seconds left at the smoothed speed; present with
+    /// `bytesPerSecond`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub seconds_left: Option<u64>,
+    /// On a resumed transfer: bytes that were already there when it resumed
+    /// (included in `bytesDone`), for "resumed at 60 GB".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[ts(type = "number")]
+    pub resumed_from_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub current_item: Option<String>,
@@ -297,4 +321,40 @@ pub struct TransferConflict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub existing_modified_at: Option<Timestamp>,
+}
+
+/// Most paths listed in one `folder://changed`.
+pub const FOLDER_CHANGED_PATHS: usize = 50;
+
+/// `folder://changed` — files in a watched granted folder changed. The
+/// folder's latest scan is now `stale`; files are identified by
+/// `folderId` + relative path, and file IDs from an older scan stay
+/// `E_NOT_FOUND` after a rescan (never reused).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FolderChanged {
+    pub folder_id: String,
+    /// Changed paths relative to the folder (`/`-separated): the first
+    /// [`FOLDER_CHANGED_PATHS`]. Absent when unknown (e.g. the OS only said
+    /// "rescan"). `count` is the real number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub paths: Option<Vec<String>>,
+    /// How many paths changed in this batch.
+    pub count: u32,
+    pub changed_at: Timestamp,
+}
+
+/// `rule://suggested` — a triggered rule found files to tidy. Nothing was
+/// changed: show the plan and let the user apply it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct RuleSuggested {
+    pub rule_id: String,
+    pub rule_name: String,
+    pub folder_id: String,
+    pub plan_id: String,
+    pub action_count: u32,
 }

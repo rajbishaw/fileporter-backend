@@ -51,7 +51,7 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 | `categories_summary` | `ScanRef { scanId }` | `CategorySummary[]` | `E_NOT_FOUND` | ✅ |
 | `categorize_preview` | `CategorizePreviewRequest { scanId, destFolderId?, kinds?, conflictPolicy? }` | `Plan` (first 100 actions; see `plan_actions`) | `E_NOT_FOUND`, `E_PATH_NOT_ALLOWED`, `E_DEST_UNAVAILABLE` | ✅ |
 | `duplicates_find` | `ScanRef { scanId }` | `JobStarted`; then `op://progress` (phase `hashing`), `op://completed` | `E_NOT_FOUND` | ✅ |
-| `duplicates_list` | `DuplicatesListRequest { scanId, cursor?, limit? }` (default 50 groups, max 200) | `DuplicatesPage { items: DuplicateGroup[], nextCursor?, groupCount, fileCount, recoverableBytes }` (totals cover all groups; empty until `duplicates_find` has run for this scan) | `E_NOT_FOUND`, `E_INVALID_INPUT` (bad cursor) | ✅ |
+| `duplicates_list` | `DuplicatesListRequest { scanId, cursor?, limit? }` (default 50 groups, max 200) | `DuplicatesPage { items: DuplicateGroup[], nextCursor?, groupCount, fileCount, recoverableBytes, checked }` (totals cover all groups; `checked: false` and empty until `duplicates_find` has finished for this scan; kept across restarts) | `E_NOT_FOUND`, `E_INVALID_INPUT` (bad cursor) | ✅ |
 | `duplicates_preview` | `DuplicatesPreviewRequest { scanId, fileIds, action }` | `Plan` (first 100 actions; see `plan_actions`) | `E_INVALID_INPUT` (would remove every copy in a group: `details.groupId`) | ✅ |
 | `rules_list` | — | `Rule[]` | — | ✅ |
 | `rules_save` | `Rule` (no `id` = create) | `Rule` (with `id`) | `E_INVALID_INPUT` (`details.field`), `E_PATH_NOT_ALLOWED`, `E_NOT_FOUND` (unknown `id`) | ✅ |
@@ -139,3 +139,16 @@ A plan expires 30 minutes after it's created. Applying checks that every file st
 - **Added `transfer_pick_items` and `folders_grant`** so the UI never sends paths (security requirement in §9 of the docx).
 - **Added `scans_latest`** for the Overview screen.
 - **Transfer progress** uses `bytesDone` rather than the docx's `bytesSent`, because the receiver emits it too.
+
+## Added in 0.7.0
+
+Full request and response details for each command are in [`0.7.0/`](0.7.0), with an example of each in `fixtures/commands/<name>.json`.
+
+| Command | Area | Doc |
+|---|---|---|
+| `device_self`, `transfer_resume` | Sharing | [sharing](0.7.0/sharing.md) |
+| `duplicates_keep_group`, `duplicates_unkeep_group`, `regenerable_folders_list`, `regenerable_folders_preview`, `folder_duplicates_list`, `folder_duplicates_preview` | Duplicates | [duplicates](0.7.0/duplicates.md) |
+| `overview_summary`, `rules_reorder`, `rules_suggestions`, `history_prune` | Overview, Rules, History | [tabs](0.7.0/tabs.md) |
+| `suggestions_list`, `suggestions_dismiss`, `suggestions_restore`, `cleanup_preview`, `transfer_items`, `transfer_item_thumbnail`, `history_item_thumbnail` | Assistant, cleanup, previews | [frontend requests](0.7.0/frontend-requests.md) |
+
+Changed in 0.7.0 (additive): `duplicates_find`, `duplicates_list` (new defaults), `duplicates_preview`, `files_list`, `categorize_preview`, `operation_undo`, `history_list`, `rules_save`, `transfer_accept`, `settings_get`/`settings_set`, `platform_capabilities` and `app_ping`. New events: `folder://changed` and `rule://suggested`. Transfer events gain `reason`, `resumedFromBytes` and `secondsLeft`.

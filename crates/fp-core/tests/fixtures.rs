@@ -140,13 +140,23 @@ fn command_fixtures_match_dtos() {
     check_command::<FileListRequest, Page<FileItem>>("files_list", &mut s);
     check_command::<IdRequest, FileDetail>("files_get_metadata", &mut s);
     check_command::<IdRequest, ()>("files_reveal", &mut s);
+    check_command::<IdRequest, Option<String>>("files_thumbnail", &mut s);
     check_command::<NoArgs, Option<ScanSummary>>("scans_latest", &mut s);
     // organize
     check_command::<ScanRef, Vec<CategorySummary>>("categories_summary", &mut s);
     check_command::<CategorizePreviewRequest, Plan>("categorize_preview", &mut s);
-    check_command::<ScanRef, JobStarted>("duplicates_find", &mut s);
+    check_command::<DuplicatesFindRequest, JobStarted>("duplicates_find", &mut s);
     check_command::<DuplicatesListRequest, DuplicatesPage>("duplicates_list", &mut s);
     check_command::<DuplicatesPreviewRequest, Plan>("duplicates_preview", &mut s);
+    check_command::<DuplicateGroupRef, ()>("duplicates_keep_group", &mut s);
+    check_command::<DuplicateGroupRef, ()>("duplicates_unkeep_group", &mut s);
+    check_command::<ScanRef, RegenerableFolders>("regenerable_folders_list", &mut s);
+    check_command::<FolderPathsRequest, Plan>("regenerable_folders_preview", &mut s);
+    check_command::<FolderDuplicatesListRequest, FolderDuplicatesPage>(
+        "folder_duplicates_list",
+        &mut s,
+    );
+    check_command::<FolderPathsRequest, Plan>("folder_duplicates_preview", &mut s);
     check_command::<NoArgs, Vec<Rule>>("rules_list", &mut s);
     check_command::<Rule, Rule>("rules_save", &mut s);
     check_command::<IdRequest, ()>("rules_delete", &mut s);
@@ -156,8 +166,21 @@ fn command_fixtures_match_dtos() {
     check_command::<HistoryListRequest, Page<OperationSummary>>("history_list", &mut s);
     check_command::<OperationDetailRequest, OperationDetail>("operation_detail", &mut s);
     check_command::<PlanActionsRequest, Page<PlannedAction>>("plan_actions", &mut s);
-    check_command::<IdRequest, JobStarted>("operation_undo", &mut s);
+    check_command::<UndoRequest, JobStarted>("operation_undo", &mut s);
+    check_command::<HistoryPruneRequest, HistoryPruneResult>("history_prune", &mut s);
+    check_command::<NoArgs, OverviewSummary>("overview_summary", &mut s);
+    check_command::<RulesReorderRequest, Vec<Rule>>("rules_reorder", &mut s);
+    check_command::<NoArgs, Vec<RuleSuggestion>>("rules_suggestions", &mut s);
+    // assistant & cleanup, item previews
+    check_command::<SuggestionsListRequest, SuggestionsPage>("suggestions_list", &mut s);
+    check_command::<SuggestionIdsRequest, DismissalsChanged>("suggestions_dismiss", &mut s);
+    check_command::<SuggestionsRestoreRequest, DismissalsChanged>("suggestions_restore", &mut s);
+    check_command::<CleanupPreviewRequest, Plan>("cleanup_preview", &mut s);
+    check_command::<TransferItemsRequest, Page<TransferItem>>("transfer_items", &mut s);
+    check_command::<TransferItemRef, Option<String>>("transfer_item_thumbnail", &mut s);
+    check_command::<HistoryItemRef, Option<String>>("history_item_thumbnail", &mut s);
     // devices & pairing
+    check_command::<NoArgs, DeviceSelf>("device_self", &mut s);
     check_command::<NoArgs, ()>("devices_discover_start", &mut s);
     check_command::<NoArgs, ()>("devices_discover_stop", &mut s);
     check_command::<NoArgs, Vec<Device>>("devices_list", &mut s);
@@ -171,6 +194,7 @@ fn command_fixtures_match_dtos() {
     check_command::<SendRequest, TransferStarted>("transfer_send", &mut s);
     check_command::<TransferRef, ()>("transfer_cancel", &mut s);
     check_command::<TransferRef, TransferStarted>("transfer_retry", &mut s);
+    check_command::<TransferRef, ()>("transfer_resume", &mut s);
     check_command::<AcceptTransferRequest, ()>("transfer_accept", &mut s);
     check_command::<TransferRef, ()>("transfer_decline", &mut s);
     check_command::<ResolveConflictRequest, ()>("transfer_resolve_conflict", &mut s);
@@ -199,6 +223,8 @@ fn event_fixtures_match_payloads() {
     check_event::<TransferStateChanged>(events::TRANSFER_STATE, &mut s);
     check_event::<TransferProgress>(events::TRANSFER_PROGRESS, &mut s);
     check_event::<TransferConflict>(events::TRANSFER_CONFLICT, &mut s);
+    check_event::<FolderChanged>(events::FOLDER_CHANGED, &mut s);
+    check_event::<RuleSuggested>(events::RULE_SUGGESTED, &mut s);
 
     let all: BTreeSet<String> = events::ALL.iter().map(|e| e.to_string()).collect();
     assert_eq!(s, all, "every event in events::ALL needs a fixture check");

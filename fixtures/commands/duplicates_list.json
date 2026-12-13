@@ -40,12 +40,40 @@
             ],
             "suggestedKeepId": "file-02",
             "recoverableBytes": 3100000,
-            "fileCount": 2
+            "fileCount": 2,
+            "context": "user",
+            "confidence": "safe",
+            "reason": "“IMG_4021 (1).HEIC” is a copy of “IMG_4021.HEIC”",
+            "preselect": true,
+            "kept": false
           }
         ],
         "groupCount": 1,
         "fileCount": 2,
-        "recoverableBytes": 3100000
+        "recoverableBytes": 3100000,
+        "checked": true,
+        "contextCounts": [
+          {
+            "context": "user",
+            "groupCount": 1,
+            "fileCount": 2,
+            "recoverableBytes": 3100000
+          },
+          {
+            "context": "project",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          },
+          {
+            "context": "dependency",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          }
+        ],
+        "keptGroupCount": 0,
+        "smallGroupCount": 0
       }
     },
     {
@@ -53,7 +81,13 @@
       "request": {
         "scanId": "scan-5b10e2d4",
         "cursor": "o50",
-        "limit": 50
+        "limit": 50,
+        "contexts": [
+          "user",
+          "project",
+          "dependency"
+        ],
+        "minSizeBytes": 0
       },
       "response": {
         "items": [
@@ -89,13 +123,41 @@
             ],
             "suggestedKeepId": "file-02",
             "recoverableBytes": 3100000,
-            "fileCount": 2
+            "fileCount": 2,
+            "context": "user",
+            "confidence": "safe",
+            "reason": "“IMG_4021 (1).HEIC” is a copy of “IMG_4021.HEIC”",
+            "preselect": true,
+            "kept": false
           }
         ],
         "nextCursor": "o100",
         "groupCount": 32618,
         "fileCount": 125100,
-        "recoverableBytes": 1600313388
+        "recoverableBytes": 1600313388,
+        "checked": true,
+        "contextCounts": [
+          {
+            "context": "user",
+            "groupCount": 130,
+            "fileCount": 262,
+            "recoverableBytes": 410000000
+          },
+          {
+            "context": "project",
+            "groupCount": 1824,
+            "fileCount": 5020,
+            "recoverableBytes": 98000000
+          },
+          {
+            "context": "dependency",
+            "groupCount": 30664,
+            "fileCount": 119818,
+            "recoverableBytes": 1092313388
+          }
+        ],
+        "keptGroupCount": 0,
+        "smallGroupCount": 0
       }
     },
     {
@@ -107,7 +169,247 @@
         "items": [],
         "groupCount": 0,
         "fileCount": 0,
-        "recoverableBytes": 0
+        "recoverableBytes": 0,
+        "checked": true,
+        "contextCounts": [
+          {
+            "context": "user",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          },
+          {
+            "context": "project",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          },
+          {
+            "context": "dependency",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          }
+        ],
+        "keptGroupCount": 0,
+        "smallGroupCount": 0
+      }
+    },
+    {
+      "name": "not_checked_yet",
+      "request": {
+        "scanId": "scan-7c21aa90"
+      },
+      "response": {
+        "items": [],
+        "groupCount": 0,
+        "fileCount": 0,
+        "recoverableBytes": 0,
+        "checked": false,
+        "contextCounts": [
+          {
+            "context": "user",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          },
+          {
+            "context": "project",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          },
+          {
+            "context": "dependency",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          }
+        ],
+        "keptGroupCount": 0,
+        "smallGroupCount": 0
+      }
+    },
+    {
+      "name": "project_aware_filters",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "limit": 50,
+        "contexts": [
+          "dependency"
+        ],
+        "minSizeBytes": 0,
+        "keepPolicy": "shortestPath",
+        "includeKept": true,
+        "scope": "scan"
+      },
+      "response": {
+        "items": [
+          {
+            "groupId": "dup-4a1b2c3d4e5f6071",
+            "contentHash": "4a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+            "sizeBytes": 1067,
+            "files": [
+              {
+                "sizeBytes": 1067,
+                "modifiedAt": "2026-10-02T08:00:00Z",
+                "fileKind": "other",
+                "isPlaceholder": false,
+                "isSymlink": false,
+                "id": "file-l0",
+                "name": "LICENSE",
+                "path": "/Users/alex/Downloads/web/node_modules/ms/LICENSE",
+                "location": [
+                  "web",
+                  "node_modules",
+                  "ms"
+                ]
+              },
+              {
+                "sizeBytes": 1067,
+                "modifiedAt": "2026-10-02T08:00:00Z",
+                "fileKind": "other",
+                "isPlaceholder": false,
+                "isSymlink": false,
+                "id": "file-l1",
+                "name": "LICENSE",
+                "path": "/Users/alex/Downloads/web/node_modules/debug/LICENSE",
+                "location": [
+                  "web",
+                  "node_modules",
+                  "debug"
+                ]
+              }
+            ],
+            "suggestedKeepId": "file-l0",
+            "recoverableBytes": 1411641,
+            "fileCount": 1324,
+            "context": "dependency",
+            "confidence": "keep",
+            "reason": "1,324 copies of LICENSE, each inside a different npm package",
+            "preselect": false,
+            "kept": true
+          }
+        ],
+        "groupCount": 1,
+        "fileCount": 1324,
+        "recoverableBytes": 1411641,
+        "checked": true,
+        "contextCounts": [
+          {
+            "context": "user",
+            "groupCount": 1,
+            "fileCount": 2,
+            "recoverableBytes": 3100000
+          },
+          {
+            "context": "project",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          },
+          {
+            "context": "dependency",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          }
+        ],
+        "keptGroupCount": 1,
+        "smallGroupCount": 0
+      }
+    },
+    {
+      "name": "in_folder_needs_path",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "keepPolicy": "inFolder"
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Choose a folder inside the scanned folder to keep copies in.",
+        "retryable": false,
+        "details": {
+          "field": "keepFolderPath"
+        }
+      }
+    },
+    {
+      "name": "all_folders_in_folder",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "scope": "allFolders",
+        "keepPolicy": "inFolder",
+        "keepFolderPath": "Photos"
+      },
+      "response": {
+        "items": [
+          {
+            "groupId": "dup-1",
+            "contentHash": "9f2c4e1ab07d3c58e6b2d40f8a1c9e7b5d3f2a1c0e9b8d7f6a5c4b3a2e1d0f9c",
+            "sizeBytes": 3100000,
+            "files": [
+              {
+                "id": "file-02",
+                "name": "IMG_4021.HEIC",
+                "path": "/Users/alex/Downloads/IMG_4021.HEIC",
+                "location": [],
+                "extension": "heic",
+                "sizeBytes": 3100000,
+                "modifiedAt": "2026-11-28T17:40:00Z",
+                "fileKind": "image",
+                "isPlaceholder": false,
+                "isSymlink": false
+              },
+              {
+                "id": "file-03",
+                "name": "IMG_4021 (1).HEIC",
+                "path": "/Users/alex/Downloads/IMG_4021 (1).HEIC",
+                "location": [],
+                "extension": "heic",
+                "sizeBytes": 3100000,
+                "modifiedAt": "2026-12-01T09:02:00Z",
+                "fileKind": "image",
+                "isPlaceholder": false,
+                "isSymlink": false
+              }
+            ],
+            "suggestedKeepId": "file-02",
+            "recoverableBytes": 3100000,
+            "fileCount": 2,
+            "context": "user",
+            "confidence": "safe",
+            "reason": "“IMG_4021 (1).HEIC” is a copy of “IMG_4021.HEIC”",
+            "preselect": true,
+            "kept": false
+          }
+        ],
+        "groupCount": 1,
+        "fileCount": 2,
+        "recoverableBytes": 3100000,
+        "checked": true,
+        "contextCounts": [
+          {
+            "context": "user",
+            "groupCount": 1,
+            "fileCount": 2,
+            "recoverableBytes": 3100000
+          },
+          {
+            "context": "project",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          },
+          {
+            "context": "dependency",
+            "groupCount": 0,
+            "fileCount": 0,
+            "recoverableBytes": 0
+          }
+        ],
+        "keptGroupCount": 0,
+        "smallGroupCount": 0
       }
     }
   ]

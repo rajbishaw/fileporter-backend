@@ -9,7 +9,20 @@
       "filesDone": 30,
       "fileCount": 49,
       "bytesPerSecond": 48200000,
+      "secondsLeft": 3,
       "currentItem": "Design assets/hero@2x.png"
+    },
+    {
+      "transferId": "tx-1a2b3c4d",
+      "deviceId": "dev-8b20e4f1",
+      "bytesDone": 64424509440,
+      "totalBytes": 75161927680,
+      "filesDone": 0,
+      "fileCount": 1,
+      "bytesPerSecond": 61000000,
+      "secondsLeft": 176,
+      "resumedFromBytes": 64424509440,
+      "currentItem": "Backups/disk.img"
     }
   ]
 }

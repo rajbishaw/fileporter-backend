@@ -248,7 +248,7 @@ fn app_commands_ping_capabilities_settings() {
 
     let caps = h.ok("platform_capabilities", None);
     assert!(caps["trashLabel"].is_string());
-    assert_eq!(caps["folderMonitoring"], false);
+    assert_eq!(caps["folderMonitoring"], true);
 
     let s = h.ok("settings_get", None);
     assert_eq!(s["pathDisplayMode"], "friendly");
@@ -789,6 +789,40 @@ fn sharing_commands_pair_send_and_receive() {
         .iter()
         .all(|t| t["verified"] == true && t["state"] == "completed"));
 
+    // With a default receive folder set, accepting without a folder uses it.
+    h.ok(
+        "settings_set",
+        Some(json!({ "defaultReceiveFolderId": folder })),
+    );
+    std::fs::write(src.path().join("second.txt"), b"two").unwrap();
+    let sel = pc
+        .node
+        .add_selection(fp_net::Selection::build(&[src.path().join("second.txt")]).unwrap());
+    let third = tauri::async_runtime::block_on(
+        pc.node
+            .send(node.device_id(), sel.selection_id.as_deref().unwrap()),
+    )
+    .unwrap();
+    let inc = h.wait_where("transfer://incoming", |v| {
+        v["transferId"] == third.transfer_id.as_str()
+    });
+    assert_eq!(
+        std::fs::canonicalize(inc["defaultDest"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(inbox.path()).unwrap(),
+        "the card shows the default folder"
+    );
+    h.ok(
+        "transfer_accept",
+        Some(json!({ "transferId": third.transfer_id })),
+    );
+    h.wait_where("transfer://state", |v| {
+        v["transferId"] == third.transfer_id.as_str() && v["state"] == "completed"
+    });
+    assert_eq!(
+        std::fs::read(inbox.path().join("second.txt")).unwrap(),
+        b"two"
+    );
+
     // Errors keep the contract shape.
     assert_error(
         &h.err(
@@ -827,10 +861,71 @@ fn sharing_commands_pair_send_and_receive() {
 }
 
 #[test]
+fn transfer_settings_device_self_and_resume() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let dir = tempfile::tempdir().unwrap();
+    let h = harness_with(Some(dir.path()));
+
+    let caps = h.ok("platform_capabilities", None);
+    assert_eq!(caps["resumableTransfers"], true);
+    assert!(caps["keepAwake"].is_boolean());
+
+    let s = h.ok("settings_get", None);
+    assert_eq!(s["keepAwakeDuringTransfers"], true);
+    assert_eq!(s["bandwidthLimitKbps"], 0);
+    assert!(s.get("defaultReceiveFolderId").is_none());
+
+    assert_error(
+        &h.err(
+            "settings_set",
+            Some(json!({ "defaultReceiveFolderId": "fld-nope" })),
+        ),
+        "E_NOT_FOUND",
+        false,
+    );
+    let inbox = tempfile::tempdir().unwrap();
+    let folder = h.grant(inbox.path());
+    let s = h.ok(
+        "settings_set",
+        Some(json!({
+            "keepAwakeDuringTransfers": false,
+            "bandwidthLimitKbps": 8000,
+            "defaultReceiveFolderId": folder
+        })),
+    );
+    assert_eq!(s["keepAwakeDuringTransfers"], false);
+    assert_eq!(s["bandwidthLimitKbps"], 8000);
+    assert_eq!(s["defaultReceiveFolderId"], folder.as_str());
+    let s = h.ok(
+        "settings_set",
+        Some(json!({ "defaultReceiveFolderId": "" })),
+    );
+    assert!(
+        s.get("defaultReceiveFolderId").is_none(),
+        "back to Downloads"
+    );
+    assert_eq!(s["bandwidthLimitKbps"], 8000);
+
+    let me = h.ok("device_self", None);
+    let node = h.webview.state::<AppState>().node.clone().unwrap();
+    assert_eq!(me["deviceId"], node.device_id());
+    assert_eq!(me["port"], node.port());
+    assert_eq!(me["name"], s["deviceName"], "the name others see");
+    assert!(me["addresses"].is_array());
+
+    assert_error(
+        &h.err("transfer_resume", Some(json!({ "transferId": "tx-nope" }))),
+        "E_NOT_FOUND",
+        false,
+    );
+}
+
+#[test]
 fn sharing_commands_report_when_sharing_is_off() {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let h = harness();
     assert_error(&h.err("devices_list", None), "E_INTERNAL", false);
+    assert_error(&h.err("device_self", None), "E_INTERNAL", false);
     // History still works without the node.
     assert_eq!(h.ok("transfers_list", None)["items"], json!([]));
 }
@@ -1021,10 +1116,16 @@ fn duplicates_and_rules_through_ipc() {
     let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
 
     // Duplicates.
-    assert_eq!(
-        h.ok("duplicates_list", Some(json!({ "scanId": scan_id }))),
-        json!({ "items": [], "groupCount": 0, "fileCount": 0, "recoverableBytes": 0 })
-    );
+    let empty = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    for (k, v) in [
+        ("items", json!([])),
+        ("groupCount", json!(0)),
+        ("fileCount", json!(0)),
+        ("recoverableBytes", json!(0)),
+        ("checked", json!(false)),
+    ] {
+        assert_eq!(empty[k], v, "{k}");
+    }
     let op = h.ok("duplicates_find", Some(json!({ "scanId": scan_id })))["operationId"]
         .as_str()
         .unwrap()
@@ -1036,6 +1137,7 @@ fn duplicates_and_rules_through_ipc() {
         "hashing"
     );
     let page = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    assert_eq!(page["checked"], true, "kept once the check finished");
     assert_eq!(page["groupCount"], 1);
     assert_eq!(page["fileCount"], 2);
     assert_eq!(page["recoverableBytes"], 70_000);
@@ -1136,4 +1238,748 @@ fn duplicates_and_rules_through_ipc() {
         false,
     );
     std::env::remove_var("FILEPORTER_TRASH_DIR");
+}
+
+#[test]
+fn project_aware_duplicates_and_folder_cleanups_through_ipc() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let trash = tempfile::tempdir().unwrap();
+    std::env::set_var("FILEPORTER_TRASH_DIR", trash.path());
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let w = |rel: &str, body: &[u8]| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+    w("photo.jpg", &[1u8; 70_000]);
+    w("Saved/photo (1).jpg", &[1u8; 70_000]);
+    w("web/package.json", b"{}");
+    w("web/node_modules/a/LICENSE", &[2u8; 900]);
+    w("web/node_modules/b/LICENSE", &[2u8; 900]);
+    w("site/a.txt", &[3u8; 400]);
+    w("site/b.txt", &[4u8; 500]);
+    w("site copy/a.txt", &[3u8; 400]);
+    w("site copy/b.txt", &[4u8; 500]);
+    let folder = h.grant(&root);
+    let (_, done) = h.scan(&folder);
+    let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
+    let op = h.ok(
+        "duplicates_find",
+        Some(json!({ "scanId": scan_id, "scope": "scan" })),
+    )["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.wait_event("op://completed", &op)["status"], "completed");
+
+    // Default view: only the user photo group.
+    let page = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    assert_eq!(page["groupCount"], 1, "{page}");
+    let g = &page["items"][0];
+    assert_eq!(g["context"], "user");
+    assert_eq!(g["confidence"], "safe");
+    assert_eq!(g["preselect"], true);
+    assert_eq!(g["reason"], "“photo (1).jpg” is a copy of “photo.jpg”");
+    assert_eq!(page["contextCounts"][2]["context"], "dependency");
+    assert_eq!(page["contextCounts"][2]["groupCount"], 1);
+    let dep = h.ok(
+        "duplicates_list",
+        Some(json!({ "scanId": scan_id, "contexts": ["dependency"], "minSizeBytes": 0, "keepPolicy": "newest" })),
+    );
+    assert_eq!(dep["items"][0]["confidence"], "keep");
+
+    // Keep and unkeep.
+    let gid = g["groupId"].clone();
+    assert_eq!(
+        h.ok(
+            "duplicates_keep_group",
+            Some(json!({ "scanId": scan_id, "groupId": gid }))
+        ),
+        Value::Null
+    );
+    let page = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    assert_eq!(
+        (page["groupCount"].clone(), page["keptGroupCount"].clone()),
+        (json!(0), json!(1))
+    );
+    h.ok(
+        "duplicates_unkeep_group",
+        Some(json!({ "scanId": scan_id, "groupId": gid })),
+    );
+    assert_error(
+        &h.err(
+            "duplicates_keep_group",
+            Some(json!({ "scanId": scan_id, "groupId": "dup-x" })),
+        ),
+        "E_NOT_FOUND",
+        false,
+    );
+
+    // Exclusions from Settings apply to the list.
+    let outside = tempfile::tempdir().unwrap();
+    assert_error(
+        &h.err(
+            "settings_set",
+            Some(json!({ "duplicateExclusions": { "folders": [outside.path()], "patterns": [] } })),
+        ),
+        "E_PATH_NOT_ALLOWED",
+        false,
+    );
+    let s = h.ok(
+        "settings_set",
+        Some(json!({ "duplicateExclusions": { "folders": ["Saved"], "patterns": [" "] } })),
+    );
+    assert_eq!(
+        s["duplicateExclusions"],
+        json!({ "folders": ["Saved"], "patterns": [] })
+    );
+    let page = h.ok("duplicates_list", Some(json!({ "scanId": scan_id })));
+    assert_eq!(page["groupCount"], 0, "the copy in Saved is excluded");
+    h.ok(
+        "settings_set",
+        Some(json!({ "duplicateExclusions": { "folders": [], "patterns": [] } })),
+    );
+    assert!(h
+        .ok("settings_get", None)
+        .get("duplicateExclusions")
+        .is_none());
+
+    // Whole-folder duplicates.
+    let fd = h.ok("folder_duplicates_list", Some(json!({ "scanId": scan_id })));
+    assert_eq!(fd["setCount"], 1, "{fd}");
+    assert_eq!(fd["items"][0]["suggestedKeepRelPath"], "site");
+    assert_error(
+        &h.err(
+            "folder_duplicates_preview",
+            Some(json!({ "scanId": scan_id, "folderPaths": ["site", "site copy"] })),
+        ),
+        "E_INVALID_INPUT",
+        false,
+    );
+    let plan = h.ok(
+        "folder_duplicates_preview",
+        Some(json!({ "scanId": scan_id, "folderPaths": ["site copy"] })),
+    );
+    assert_eq!(plan["actions"][0]["action"], "trashFolder");
+    let op = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        h.wait_event("op://completed", &op)["detail"],
+        "1 folder moved to the Trash."
+    );
+    assert!(!root.join("site copy").exists());
+
+    // Regenerable folders, then undo.
+    let r = h.ok(
+        "regenerable_folders_list",
+        Some(json!({ "scanId": scan_id })),
+    );
+    assert_eq!(r["items"][0]["relPath"], "web/node_modules", "{r}");
+    assert_eq!(r["items"][0]["restoreHint"], "npm install");
+    let plan = h.ok(
+        "regenerable_folders_preview",
+        Some(json!({ "scanId": scan_id, "folderPaths": ["web/node_modules"] })),
+    );
+    assert_eq!(plan["title"], "Move 1 dependency folder to Trash");
+    let op = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.wait_event("op://completed", &op)["status"], "completed");
+    assert!(!root.join("web/node_modules").exists());
+    let u = h.ok("operation_undo", Some(json!({ "id": op })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.wait_event("op://completed", &u)["status"], "completed");
+    assert!(root.join("web/node_modules/a/LICENSE").exists());
+    assert_error(
+        &h.err(
+            "regenerable_folders_preview",
+            Some(json!({ "scanId": scan_id, "folderPaths": ["web"] })),
+        ),
+        "E_INVALID_INPUT",
+        false,
+    );
+    std::env::remove_var("FILEPORTER_TRASH_DIR");
+}
+
+/// Contract 0.7.0: Overview, Scan filters and totals, category overrides,
+/// Organise by date with exclusions, partial undo, History filters and
+/// clean-up, rule order and suggestions.
+#[test]
+fn tabs_commands_through_ipc() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let w = |rel: &str, bytes: usize| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![b'x'; bytes]).unwrap();
+    };
+    w("big.mp4", 5_000);
+    w("report.pdf", 300);
+    w("server.log", 200);
+    w("photo.jpg", 100);
+    w("Clients/contract.pdf", 50);
+    w("site/package.json", 10);
+    w("site/index.js", 10);
+
+    // Overview before any scan.
+    let ov = h.ok("overview_summary", None);
+    assert!(ov.get("latestScan").is_none());
+    assert_eq!(ov["categories"], json!([]));
+    assert_eq!(ov["devices"], json!({ "paired": 0, "online": 0 }));
+    assert_eq!(ov["lifetime"]["filesOrganised"], 0);
+
+    // Category overrides apply to the next scan.
+    let e = h.err(
+        "settings_set",
+        Some(json!({ "categoryExtensions": { "code": ["log"], "document": [".LOG"] } })),
+    );
+    assert_error(&e, "E_INVALID_INPUT", false);
+    assert_eq!(e["details"]["extension"], "log");
+    let s = h.ok(
+        "settings_set",
+        Some(json!({ "categoryExtensions": { "code": [" .LOG"] }, "historyRetentionDays": 30 })),
+    );
+    assert_eq!(s["categoryExtensions"], json!({ "code": ["log"] }));
+    assert_eq!(s["historyRetentionDays"], 30);
+    assert_eq!(s["watchFolders"], true);
+    assert_error(
+        &h.err(
+            "settings_set",
+            Some(json!({ "historyRetentionDays": 99999 })),
+        ),
+        "E_INVALID_INPUT",
+        false,
+    );
+
+    let folder = h.grant(&root);
+    let (_, done) = h.scan(&folder);
+    assert_eq!(done["summary"]["stale"], false);
+    assert_eq!(done["summary"]["changedSinceScan"], 0);
+    let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
+    let logs = h.list_all(&scan_id, json!({ "kind": "code" }));
+    assert!(logs.iter().any(|f| f["name"] == "server.log"), "{logs:?}");
+
+    // Totals, largest first, size and date filters.
+    let page = h.ok("files_list", Some(json!({ "scanId": scan_id, "limit": 2 })));
+    assert_eq!(page["total"], 7);
+    assert_eq!(page["items"].as_array().unwrap().len(), 2);
+    let next = h.ok(
+        "files_list",
+        Some(json!({ "scanId": scan_id, "limit": 2, "cursor": page["nextCursor"] })),
+    );
+    assert!(next.get("total").is_none(), "total on the first page only");
+    let big = h.ok(
+        "files_list",
+        Some(json!({ "scanId": scan_id, "sort": "largest", "limit": 1 })),
+    );
+    assert_eq!(big["items"][0]["name"], "big.mp4");
+    let mid = h.ok(
+        "files_list",
+        Some(json!({ "scanId": scan_id, "minSize": 100, "maxSize": 300 })),
+    );
+    assert_eq!(mid["total"], 3);
+    let future = h.ok(
+        "files_list",
+        Some(json!({ "scanId": scan_id, "modifiedAfter": "2999-01-01T00:00:00Z" })),
+    );
+    assert_eq!(future["total"], 0);
+    assert_error(
+        &h.err(
+            "files_list",
+            Some(json!({ "scanId": scan_id, "modifiedBefore": "soon" })),
+        ),
+        "E_INVALID_INPUT",
+        false,
+    );
+
+    // Overview after the scan.
+    let ov = h.ok("overview_summary", None);
+    assert_eq!(ov["latestScan"]["scanId"], scan_id.as_str());
+    assert!(!ov["categories"].as_array().unwrap().is_empty());
+    assert_eq!(ov["folders"][0]["available"], true);
+    assert!(ov["folders"][0]["freeBytes"].as_u64().unwrap() > 0);
+    assert!(ov.get("duplicates").is_none(), "no duplicate check yet");
+
+    // Organise by date, leaving out Clients/ and the site project.
+    let plan = h.ok(
+        "categorize_preview",
+        Some(json!({ "scanId": scan_id, "layout": "date", "excludePaths": ["Clients"] })),
+    );
+    assert_eq!(plan["actionCount"], 4, "{plan}");
+    assert_eq!(plan["skippedProjects"], 1);
+    assert!(plan["title"].as_str().unwrap().ends_with("by date"));
+    assert_error(
+        &h.err(
+            "categorize_preview",
+            Some(json!({ "scanId": scan_id, "excludePaths": ["../x"] })),
+        ),
+        "E_INVALID_INPUT",
+        false,
+    );
+    let started = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })));
+    let op = started["operationId"].as_str().unwrap().to_string();
+    assert_eq!(h.wait_event("op://completed", &op)["status"], "completed");
+    assert!(!root.join("big.mp4").exists());
+
+    // Undo only big.mp4.
+    let det = h.ok("operation_detail", Some(json!({ "id": op })));
+    let item = det["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "big.mp4")
+        .unwrap()
+        .clone();
+    assert_error(
+        &h.err("operation_undo", Some(json!({ "id": op, "itemIds": [] }))),
+        "E_INVALID_INPUT",
+        false,
+    );
+    let started = h.ok(
+        "operation_undo",
+        Some(json!({ "id": op, "itemIds": [item["itemId"]] })),
+    );
+    let u = started["operationId"].as_str().unwrap().to_string();
+    let end = h.wait_event("op://completed", &u);
+    assert_eq!(
+        (end["status"].clone(), end["succeeded"].clone()),
+        (json!("completed"), json!(1))
+    );
+    assert!(root.join("big.mp4").exists() && !root.join("report.pdf").exists());
+
+    // History: filters see the partly undone operation.
+    let hist = h.ok(
+        "history_list",
+        Some(json!({ "status": "partiallyUndone", "query": "BY DATE" })),
+    );
+    assert_eq!(hist["items"].as_array().unwrap().len(), 1, "{hist}");
+    assert_eq!(hist["items"][0]["undoable"], true);
+    let undos = h.ok("history_list", Some(json!({ "kind": "undo" })));
+    assert_eq!(undos["items"].as_array().unwrap().len(), 1);
+    assert_error(
+        &h.err("history_list", Some(json!({ "from": "last week" }))),
+        "E_INVALID_INPUT",
+        false,
+    );
+    let ov = h.ok("overview_summary", None);
+    assert_eq!(
+        ov["lifetime"]["filesOrganised"], 3,
+        "undone files don't count"
+    );
+    assert_eq!(ov["recentHistory"].as_array().unwrap().len(), 2);
+
+    // History clean-up: recent operations stay; nothing older than a day.
+    assert_error(
+        &h.err("history_prune", Some(json!({ "olderThanDays": 0 }))),
+        "E_INVALID_INPUT",
+        false,
+    );
+    assert_eq!(
+        h.ok("history_prune", Some(json!({ "olderThanDays": 1 })))["pruned"],
+        0
+    );
+
+    // Rules: order and suggestions.
+    let mk = |name: &str| {
+        h.ok(
+            "rules_save",
+            Some(json!({
+                "name": name, "enabled": true, "match": "any",
+                "conditions": [{ "type": "extension", "values": ["pdf"] }],
+                "action": { "type": "rename", "pattern": "{n} {name}" },
+                "trigger": { "type": "onChange" }
+            })),
+        )
+    };
+    let a = mk("A");
+    let b = mk("B");
+    assert_eq!(
+        (a["order"].clone(), b["order"].clone()),
+        (json!(1), json!(2))
+    );
+    assert_eq!(a["match"], "any");
+    assert_eq!(a["trigger"]["type"], "onChange");
+    let re = h.ok("rules_reorder", Some(json!({ "ids": [b["id"], a["id"]] })));
+    assert_eq!(re[0]["id"], b["id"]);
+    assert_eq!(re[0]["order"], 1);
+    assert_eq!(h.ok("rules_list", None)[1]["id"], a["id"]);
+    assert_error(
+        &h.err("rules_reorder", Some(json!({ "ids": [a["id"]] }))),
+        "E_INVALID_INPUT",
+        false,
+    );
+    assert_eq!(h.ok("rules_suggestions", None), json!([]));
+}
+
+/// Regression: a trash-only operation (duplicates to the Trash) used to show
+/// `itemCount 0, succeeded 0` in History because trash rows were never
+/// counted as items.
+#[test]
+fn duplicates_trash_counts_in_history_and_undo() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let trash = tempfile::tempdir().unwrap();
+    std::env::set_var("FILEPORTER_TRASH_DIR", trash.path());
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    for rel in ["a.bin", "b/a copy.bin", "c/a (2).bin"] {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, [7u8; 40_000]).unwrap();
+    }
+    let folder = h.grant(&root);
+    let (_, done) = h.scan(&folder);
+    let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
+    let op = h.ok("duplicates_find", Some(json!({ "scanId": scan_id })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.wait_event("op://completed", &op)["status"], "completed");
+    let g = h.ok(
+        "duplicates_list",
+        Some(json!({ "scanId": scan_id, "minSizeBytes": 0 })),
+    )["items"][0]
+        .clone();
+    let extra: Vec<Value> = g["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["id"].clone())
+        .filter(|id| *id != g["suggestedKeepId"])
+        .collect();
+    assert_eq!(extra.len(), 2);
+    let plan = h.ok(
+        "duplicates_preview",
+        Some(json!({ "scanId": scan_id, "fileIds": extra, "action": "trash" })),
+    );
+    let op = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let end = h.wait_event("op://completed", &op);
+    assert_eq!(end["status"], "completed", "{end}");
+
+    let row = h.ok("history_list", None)["items"][0].clone();
+    assert_eq!(row["operationId"], op.as_str());
+    assert_eq!(row["kind"], "duplicates");
+    assert_eq!(
+        (row["itemCount"].clone(), row["succeeded"].clone()),
+        (json!(2), json!(2)),
+        "{row}"
+    );
+    assert_eq!(row["failed"], 0);
+    assert_eq!(row["undoable"], true, "{row}");
+    let det = h.ok("operation_detail", Some(json!({ "id": op })));
+    assert_eq!(det["summary"]["itemCount"], 2);
+    assert_eq!(det["summary"]["succeeded"], 2);
+    let items = det["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items
+        .iter()
+        .all(|i| i["action"] == "trash" && i["outcome"] == "done"));
+
+    // Undo puts both copies back; the History row then reads as undone.
+    let undo = h.ok("operation_undo", Some(json!({ "id": op })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let end = h.wait_event("op://completed", &undo);
+    assert_eq!(end["status"], "completed", "{end}");
+    assert!(root.join("b/a copy.bin").exists() && root.join("c/a (2).bin").exists());
+    let hist = h.ok("history_list", None);
+    assert_eq!(hist["items"][0]["kind"], "undo");
+    assert_eq!(hist["items"][0]["itemCount"], 2, "{}", hist["items"][0]);
+    assert_eq!(hist["items"][1]["status"], "undone");
+    assert_eq!(hist["items"][1]["succeeded"], 2);
+    std::env::remove_var("FILEPORTER_TRASH_DIR");
+}
+
+#[test]
+fn ping_lists_every_command_and_each_has_a_fixture() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let h = harness();
+    let ping = h.ok("app_ping", None);
+    let listed: Vec<String> = serde_json::from_value(ping["commands"].clone()).unwrap();
+    assert_eq!(listed, crate::COMMANDS);
+    let mut names: Vec<String> = listed.clone();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), listed.len(), "no duplicates");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../fixtures/commands");
+    let mut fixtures: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+        .collect();
+    fixtures.sort();
+    assert_eq!(
+        names, fixtures,
+        "every registered command needs a fixture, and vice versa"
+    );
+}
+
+fn png(path: &Path) {
+    image::RgbImage::from_pixel(64, 48, image::Rgb([200, 40, 40]))
+        .save(path)
+        .unwrap();
+}
+
+fn is_png_url(v: &Value) -> bool {
+    v.as_str()
+        .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+}
+
+#[test]
+fn assistant_suggestions_cleanup_archive_and_history_previews() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let trash = tempfile::tempdir().unwrap();
+    std::env::set_var("FILEPORTER_TRASH_DIR", trash.path());
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    std::fs::write(root.join("movie.mov"), vec![0u8; 1_500_000]).unwrap();
+    std::fs::write(root.join("setup.crdownload"), b"partial").unwrap();
+    std::fs::create_dir(root.join("pics")).unwrap();
+    png(&root.join("pics/red.png"));
+    let folder = h.grant(&root);
+    let (_, done) = h.scan(&folder);
+    let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
+
+    // Suggestions.
+    let req = json!({ "scanId": scan_id, "largeFileBytes": 1_000_000 });
+    let page = h.ok("suggestions_list", Some(req.clone()));
+    assert_eq!(page["duplicatesChecked"], false);
+    assert_eq!(
+        page["totals"][0],
+        json!({ "kind": "large", "count": 1, "bytes": 1_500_000 })
+    );
+    assert_eq!(page["totals"][1]["count"], 1);
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["name"], "movie.mov");
+    assert_eq!(items[1]["reason"], "Temporary or incomplete download");
+    let sid = items[0]["suggestionId"].clone();
+    assert_eq!(
+        h.ok(
+            "suggestions_dismiss",
+            Some(json!({ "suggestionIds": [sid] }))
+        ),
+        json!({ "changed": 1, "dismissedTotal": 1 })
+    );
+    assert_eq!(
+        h.ok("suggestions_list", Some(req.clone()))["totals"][0]["count"],
+        0
+    );
+    assert_eq!(
+        h.ok("suggestions_restore", Some(json!({ "all": true }))),
+        json!({ "changed": 1, "dismissedTotal": 0 })
+    );
+    assert_error(
+        &h.err(
+            "suggestions_list",
+            Some(json!({ "scanId": scan_id, "olderThanDays": 1 })),
+        ),
+        "E_INVALID_INPUT",
+        false,
+    );
+
+    // Archive both suggestions through the normal plan → apply flow.
+    let ids: Vec<Value> = items.iter().map(|i| i["fileId"].clone()).collect();
+    let plan = h.ok(
+        "cleanup_preview",
+        Some(json!({ "scanId": scan_id, "fileIds": ids, "action": "archive", "archiveName": "Cleanup" })),
+    );
+    assert_eq!(plan["kind"], "cleanup");
+    assert_eq!(plan["actions"][0]["action"], "archive");
+    let op = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let end = h.wait_event("op://completed", &op);
+    assert_eq!(end["status"], "completed", "{end}");
+    assert_eq!(end["detail"], "2 files archived into “Cleanup.zip”.");
+    assert!(root.join("Cleanup.zip").exists() && !root.join("movie.mov").exists());
+    let row = h.ok("history_list", None)["items"][0].clone();
+    assert_eq!(
+        (row["kind"].clone(), row["itemCount"].clone()),
+        (json!("cleanup"), json!(2))
+    );
+    let det = h.ok("operation_detail", Some(json!({ "id": op })));
+    assert_eq!(det["items"][0]["itemId"], "i0");
+    assert_eq!(det["items"][0]["action"], "archive");
+    assert_eq!(
+        h.ok(
+            "history_item_thumbnail",
+            Some(json!({ "operationId": op, "itemId": "i0" }))
+        ),
+        Value::Null
+    );
+
+    // Move the image to the review folder; its History item previews from
+    // where it is now.
+    let pid = h
+        .list_all(&scan_id, json!({}))
+        .into_iter()
+        .find(|f| f["name"] == "red.png")
+        .unwrap()["id"]
+        .clone();
+    let plan = h.ok(
+        "cleanup_preview",
+        Some(json!({ "scanId": scan_id, "fileIds": [pid], "action": "moveToFolder" })),
+    );
+    let op2 = h.ok("operation_apply", Some(json!({ "planId": plan["planId"] })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.wait_event("op://completed", &op2)["status"], "completed");
+    assert!(root.join("FilePorter Review/red.png").exists());
+    let item = h.ok("operation_detail", Some(json!({ "id": op2 })))["items"][0]["itemId"].clone();
+    let thumb = h.ok(
+        "history_item_thumbnail",
+        Some(json!({ "operationId": op2, "itemId": item })),
+    );
+    assert!(is_png_url(&thumb), "{thumb}");
+    assert_error(
+        &h.err(
+            "history_item_thumbnail",
+            Some(json!({ "operationId": "op-nope", "itemId": "i0" })),
+        ),
+        "E_NOT_FOUND",
+        false,
+    );
+
+    // Undo the archive: originals back, zip to the Trash.
+    let u = h.ok("operation_undo", Some(json!({ "id": op })))["operationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(h.wait_event("op://completed", &u)["status"], "completed");
+    assert!(root.join("movie.mov").exists() && !root.join("Cleanup.zip").exists());
+    std::env::remove_var("FILEPORTER_TRASH_DIR");
+}
+
+#[test]
+fn transfer_items_and_previews() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    png(&root.join("sent.png"));
+    std::fs::create_dir(root.join("Album")).unwrap();
+    let t = |id: &str, direction| fp_core::dto::TransferSummary {
+        transfer_id: id.into(),
+        direction,
+        device_id: "dev-1".into(),
+        device_name: "Desk PC".into(),
+        title: "2 items".into(),
+        file_count: 2,
+        total_bytes: 10,
+        state: fp_core::dto::TransferState::Completed,
+        verified: true,
+        started_at: "2026-12-13T09:00:00Z".into(),
+        finished_at: None,
+        error: None,
+        reason: None,
+    };
+    // A sent transfer with no per-file rows lists what was chosen to send.
+    h.store
+        .transfer_insert(&t("xfer-s", fp_core::dto::TransferDirection::Sent))
+        .unwrap();
+    h.store
+        .transfer_set_source("xfer-s", &[root.join("sent.png"), root.join("Album")])
+        .unwrap();
+    let page = h.ok("transfer_items", Some(json!({ "transferId": "xfer-s" })));
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["itemId"], "src-0");
+    assert_eq!(items[1]["name"], "Album");
+    let thumb = h.ok(
+        "transfer_item_thumbnail",
+        Some(json!({ "transferId": "xfer-s", "itemId": "src-0" })),
+    );
+    assert!(is_png_url(&thumb), "{thumb}");
+    assert_eq!(
+        h.ok(
+            "transfer_item_thumbnail",
+            Some(json!({ "transferId": "xfer-s", "itemId": "src-1" }))
+        ),
+        Value::Null,
+        "a folder has no preview"
+    );
+
+    // A received transfer with recorded rows (what sharing records after
+    // commit): paged, numeric order; only recorded paths are previewed.
+    h.store
+        .transfer_insert(&t("xfer-r", fp_core::dto::TransferDirection::Received))
+        .unwrap();
+    for n in 0..3u32 {
+        let local = (n == 0).then(|| root.join("sent.png"));
+        h.store
+            .transfer_item_record(
+                "xfer-r",
+                &fp_store::transfers::TransferItemRow {
+                    item_id: format!("item-{n}"),
+                    seq: n,
+                    rel_path: format!("Album/{n}.png"),
+                    size: 10,
+                    local_path: local,
+                    base_dir: Some(root.clone()),
+                },
+                "done",
+            )
+            .unwrap();
+    }
+    let p1 = h.ok(
+        "transfer_items",
+        Some(json!({ "transferId": "xfer-r", "limit": 2 })),
+    );
+    assert_eq!(p1["items"][1]["relPath"], "Album/1.png");
+    assert_eq!(p1["items"][1]["name"], "1.png");
+    let p2 = h.ok(
+        "transfer_items",
+        Some(json!({ "transferId": "xfer-r", "cursor": p1["nextCursor"] })),
+    );
+    assert_eq!(p2["items"].as_array().unwrap().len(), 1);
+    assert!(is_png_url(&h.ok(
+        "transfer_item_thumbnail",
+        Some(json!({ "transferId": "xfer-r", "itemId": "item-0" }))
+    )));
+    assert_eq!(
+        h.ok(
+            "transfer_item_thumbnail",
+            Some(json!({ "transferId": "xfer-r", "itemId": "item-1" }))
+        ),
+        Value::Null
+    );
+    assert_error(
+        &h.err(
+            "transfer_item_thumbnail",
+            Some(json!({ "transferId": "xfer-r", "itemId": "item-9" })),
+        ),
+        "E_NOT_FOUND",
+        false,
+    );
+    assert_error(
+        &h.err("transfer_items", Some(json!({ "transferId": "xfer-nope" }))),
+        "E_NOT_FOUND",
+        false,
+    );
+    // A received transfer with nothing recorded: an empty list, not an error.
+    h.store
+        .transfer_insert(&t("xfer-old", fp_core::dto::TransferDirection::Received))
+        .unwrap();
+    assert_eq!(
+        h.ok("transfer_items", Some(json!({ "transferId": "xfer-old" })))["items"],
+        json!([])
+    );
 }

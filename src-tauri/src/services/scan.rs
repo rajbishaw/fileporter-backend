@@ -14,7 +14,7 @@ use fp_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::{emit, EventSink};
-use crate::jobs::Throttle;
+use crate::jobs::{JobRegistry, Throttle};
 
 /// Rows written per database transaction. Benchmarked in `scan_bench`.
 pub(crate) static BATCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(5000);
@@ -28,6 +28,8 @@ pub struct ScanJob<'a> {
     pub operation_id: &'a str,
     pub root: &'a Path,
     pub include_hidden: bool,
+    /// Extension → kind with the user's category overrides.
+    pub classifier: fp_fs::Classifier,
 }
 
 /// Run a scan to the end (blocking). The scan row must already exist.
@@ -35,6 +37,7 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
     let started = Instant::now();
     let opts = ScanOptions {
         include_hidden: job.include_hidden,
+        classifier: job.classifier.clone(),
         ..Default::default()
     };
     let batch_len = batch_size();
@@ -163,6 +166,53 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
     }
 }
 
+/// The scan settings the user chose: category overrides.
+pub fn classifier(store: &Store) -> fp_fs::Classifier {
+    let defaults = fp_core::dto::Settings::defaults("");
+    store
+        .settings_get(&defaults)
+        .map(|s| fp_fs::Classifier::new(&s.category_extensions))
+        .unwrap_or_default()
+}
+
+/// Scan a granted folder now, on this thread (triggered rules). Emits the
+/// usual scan events and can be cancelled by its operation ID. `Ok(None)`
+/// if a scan of it is already running or this one didn't complete.
+pub fn rescan_blocking(
+    store: &Store,
+    sink: &dyn EventSink,
+    jobs: &JobRegistry,
+    folder_id: &str,
+) -> Result<Option<String>, AppError> {
+    let folder = store
+        .folder_get(folder_id)?
+        .ok_or_else(|| AppError::not_found("That folder is no longer in FilePorter."))?;
+    if store.scan_running_for(folder_id)?.is_some() {
+        return Ok(None);
+    }
+    let scan_id = fp_core::ids::new_id(fp_core::ids::SCAN);
+    let op = fp_core::ids::new_id(fp_core::ids::OPERATION);
+    store.scan_create(&scan_id, &op, folder_id, false)?;
+    let token = jobs.start(&op);
+    run(
+        store,
+        sink,
+        ScanJob {
+            scan_id: &scan_id,
+            operation_id: &op,
+            root: &folder.path,
+            include_hidden: false,
+            classifier: classifier(store),
+        },
+        &token,
+    );
+    jobs.finish(&op);
+    let done = store
+        .scan_get(&scan_id)?
+        .is_some_and(|s| s.status == "completed");
+    Ok(done.then_some(scan_id))
+}
+
 /// User-facing error for a folder that can't be read at all.
 pub fn root_error(io: &std::io::Error) -> AppError {
     match io.kind() {
@@ -229,6 +279,7 @@ mod tests {
                 cursor: None,
                 limit: Some(500),
             },
+            ..Default::default()
         };
         let mut n = 0;
         let mut page = store.files_list(&req).unwrap().unwrap();
@@ -257,6 +308,7 @@ mod tests {
                 operation_id: "op-a",
                 root: dir.path(),
                 include_hidden: false,
+                classifier: Default::default(),
             },
             &CancellationToken::new(),
         );
@@ -291,6 +343,7 @@ mod tests {
                 operation_id: "op-b",
                 root: dir.path(),
                 include_hidden: false,
+                classifier: Default::default(),
             },
             &token,
         );
@@ -316,6 +369,7 @@ mod tests {
                 operation_id: "op-c",
                 root: &gone,
                 include_hidden: false,
+                classifier: Default::default(),
             },
             &CancellationToken::new(),
         );

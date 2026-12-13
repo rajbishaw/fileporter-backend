@@ -1,0 +1,39 @@
+{
+  "command": "suggestions_restore",
+  "cases": [
+    {
+      "name": "some",
+      "request": {
+        "suggestionIds": [
+          "sg-3f0c9a5d2b7e41c8a6d09e1f5b2c7a44"
+        ]
+      },
+      "response": {
+        "changed": 1,
+        "dismissedTotal": 6
+      }
+    },
+    {
+      "name": "all",
+      "request": {
+        "all": true
+      },
+      "response": {
+        "changed": 6,
+        "dismissedTotal": 0
+      }
+    },
+    {
+      "name": "nothing_given",
+      "request": {},
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Pass the suggestion IDs to restore, or all: true.",
+        "retryable": false,
+        "details": {
+          "field": "suggestionIds"
+        }
+      }
+    }
+  ]
+}

@@ -6,10 +6,27 @@
       "response": {
         "appVersion": "0.1.0",
         "contractVersion": "0.5.0",
-        "protocolVersion": 1,
+        "protocolVersion": 2,
         "os": "macos",
         "osVersion": "Mac OS 15.2.0",
         "dbReady": true
+      }
+    },
+    {
+      "name": "with_commands",
+      "response": {
+        "appVersion": "0.1.0",
+        "contractVersion": "0.5.0",
+        "protocolVersion": 1,
+        "os": "macos",
+        "osVersion": "Mac OS 15.2.0",
+        "dbReady": true,
+        "commands": [
+          "app_ping",
+          "platform_capabilities",
+          "suggestions_list",
+          "cleanup_preview"
+        ]
       }
     }
   ]

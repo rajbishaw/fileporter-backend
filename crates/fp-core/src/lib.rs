@@ -16,7 +16,11 @@ pub use error::{AppError, AppResult, ErrorCode};
 
 /// Version of the command/event contract. Bump on every breaking DTO change
 /// and record it in `docs/contracts/CHANGELOG.md`.
-pub const CONTRACT_VERSION: &str = "0.6.0";
+pub const CONTRACT_VERSION: &str = "0.7.0";
 
-/// Version of the device-to-device wire protocol (sharing).
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Version of the device-to-device wire protocol (sharing). 2 adds
+/// heartbeats and resume; a version 1 peer still works (full sends only).
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// Oldest wire protocol this build still talks to.
+pub const MIN_PROTOCOL_VERSION: u32 = 1;

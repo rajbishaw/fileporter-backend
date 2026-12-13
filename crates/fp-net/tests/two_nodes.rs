@@ -240,6 +240,18 @@ async fn folder_transfer_arrives_verified_with_progress() {
         assert_eq!(t.file_count, 4);
         assert_eq!(t.title, "Design assets and 1 more");
     }
+    // Both sides recorded each file (for transfer_items and previews):
+    // the sender its source file, the receiver where it was saved.
+    for s in [&a, &b] {
+        let (rows, total) = s.store.transfer_items_page(&tid, 0, 50).unwrap();
+        assert_eq!(total, 4);
+        for r in &rows {
+            let p = r.local_path.as_ref().expect("path recorded");
+            assert!(p.is_file(), "{p:?}");
+            assert!(p.ends_with(&r.rel_path), "{p:?} ends with {}", r.rel_path);
+            assert_eq!(r.base_dir.as_ref().unwrap().join(&r.rel_path), *p);
+        }
+    }
     let last = b
         .events
         .all(ev::TRANSFER_PROGRESS)
@@ -800,4 +812,464 @@ async fn transfer_bench() {
         200,
     )
     .await;
+}
+
+// ---------------------------------------------------------------- resume
+
+const MB: usize = 1024 * 1024;
+
+/// Short heartbeat and back-off so drop tests run in seconds. A long
+/// `backoff` effectively turns automatic resume off.
+fn fast(s: &Side, backoff: Duration) {
+    s.node.set_tuning(fp_net::Tuning {
+        heartbeat: Duration::from_millis(100),
+        silence: Duration::from_millis(800),
+        backoff_first: backoff,
+        backoff_max: backoff,
+        ..Default::default()
+    });
+}
+
+/// Pick `paths`, send them from A to B, and accept into B's Downloads.
+async fn send_accepted(a: &Side, b: &Side, paths: &[PathBuf]) -> String {
+    let sel = a
+        .node
+        .add_selection(Selection::build(paths).unwrap())
+        .selection_id
+        .unwrap();
+    let tid = a
+        .node
+        .send(b.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    wait_for(b, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == tid.as_str()
+    })
+    .await;
+    b.node.transfer_accept(&tid, b.downloads.clone()).unwrap();
+    tid
+}
+
+fn no_parts(dir: &Path) {
+    let parts: Vec<_> = walk(dir)
+        .into_iter()
+        .filter(|p| p.to_string_lossy().ends_with(".fporter-part"))
+        .collect();
+    assert!(parts.is_empty(), "partial files left: {parts:?}");
+}
+
+/// The first progress event of a resumed session, on side `s`.
+fn resumed_from(s: &Side, tid: &str) -> u64 {
+    s.events
+        .all(ev::TRANSFER_PROGRESS)
+        .into_iter()
+        .find(|v| v["transferId"] == tid && v["resumedFromBytes"].is_u64())
+        .unwrap_or_else(|| panic!("no resumed progress on {tid}"))["resumedFromBytes"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_mid_file_resumes_and_lands_byte_exact() {
+    let (a, b) = paired().await;
+    fast(&a, Duration::from_millis(100));
+    fast(&b, Duration::from_millis(100));
+    let src = tempfile::tempdir().unwrap();
+    let big = pattern(8 * MB + 123, 2);
+    write(&src.path().join("big.bin"), &big);
+    write(&src.path().join("small.txt"), b"small");
+    a.node
+        .set_fault(Some(fp_net::Fault::DropAfterBytes(3 * MB as u64)));
+    let tid = send_accepted(
+        &a,
+        &b,
+        &[src.path().join("big.bin"), src.path().join("small.txt")],
+    )
+    .await;
+
+    // B sees the socket close, unless A's quick reconnect takes over first.
+    let st = wait_state(&b, &tid, "interrupted").await;
+    assert!(
+        st["reason"] == "peerQuit" || st["reason"] == "connectionLost",
+        "{st}"
+    );
+    let st = wait_state(&a, &tid, "interrupted").await;
+    assert_eq!(st["reason"], "connectionLost", "{st}");
+    assert_eq!(st["error"]["code"], "E_PEER_DISCONNECTED");
+    wait_state(&a, &tid, "resuming").await;
+    wait_state(&a, &tid, "completed").await;
+    wait_state(&b, &tid, "completed").await;
+
+    assert_eq!(std::fs::read(b.downloads.join("big.bin")).unwrap(), big);
+    assert_eq!(
+        std::fs::read(b.downloads.join("small.txt")).unwrap(),
+        b"small"
+    );
+    no_parts(&b.downloads);
+    let from = resumed_from(&a, &tid);
+    assert!(from > 0 && from <= 3 * MB as u64, "resumed at {from}");
+    assert_eq!(resumed_from(&b, &tid), from, "both sides agree");
+    assert_eq!(
+        b.events
+            .all(ev::TRANSFER_INCOMING)
+            .iter()
+            .filter(|v| v["transferId"] == tid.as_str())
+            .count(),
+        1,
+        "no second approval"
+    );
+    // Resume data is gone once complete.
+    assert!(a.store.resume_get(&tid).unwrap().is_none());
+    assert!(b.store.resume_get(&tid).unwrap().is_none());
+    // Progress always carried a speed and time left once data moved.
+    let last = b
+        .events
+        .all(ev::TRANSFER_PROGRESS)
+        .into_iter()
+        .rev()
+        .find(|v| v["transferId"] == tid.as_str())
+        .unwrap();
+    assert!(
+        last["bytesPerSecond"].is_u64() && last["secondsLeft"] == 0,
+        "{last}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_between_files_resumes_with_the_next_file() {
+    let (a, b) = paired().await;
+    fast(&a, Duration::from_millis(100));
+    fast(&b, Duration::from_millis(100));
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("set");
+    for (i, n) in ["a.bin", "b.bin", "c.bin"].iter().enumerate() {
+        write(&dir.join(n), &pattern(MB, i as u8));
+    }
+    a.node.set_fault(Some(fp_net::Fault::DropAfterFiles(1)));
+    let tid = send_accepted(&a, &b, std::slice::from_ref(&dir)).await;
+    wait_state(&a, &tid, "interrupted").await;
+    wait_state(&a, &tid, "completed").await;
+    wait_state(&b, &tid, "completed").await;
+    for (i, n) in ["a.bin", "b.bin", "c.bin"].iter().enumerate() {
+        assert_eq!(
+            std::fs::read(b.downloads.join("set").join(n)).unwrap(),
+            pattern(MB, i as u8)
+        );
+    }
+    assert_eq!(
+        resumed_from(&a, &tid),
+        MB as u64,
+        "the first file wasn't sent again"
+    );
+    no_parts(&b.downloads);
+    assert!(!b.downloads.join("set/a (1).bin").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sender_restart_then_resume() {
+    let (a, b) = paired().await;
+    fast(&b, Duration::from_millis(100));
+    let src = tempfile::tempdir().unwrap();
+    let big = pattern(6 * MB, 7);
+    write(&src.path().join("movie.mov"), &big);
+    a.node.set_bandwidth_limit_kbps(16_000); // 2 MB/s, to stop it mid-way
+    let tid = send_accepted(&a, &b, &[src.path().join("movie.mov")]).await;
+    wait_for(&b, ev::TRANSFER_PROGRESS, |v| {
+        v["transferId"] == tid.as_str() && v["bytesDone"].as_u64() > Some(MB as u64)
+    })
+    .await;
+
+    // FilePorter quits on A.
+    a.node.shutdown();
+    let st = wait_state(&a, &tid, "interrupted").await;
+    assert_eq!(st["reason"], "appClosed", "{st}");
+    let st = wait_state(&b, &tid, "interrupted").await;
+    assert_eq!(st["reason"], "peerQuit", "{st}");
+    assert!(b.downloads.join("movie.mov.fporter-part").exists());
+
+    // Restarted: same identity, database and resume data.
+    let a2 = Node::start(NodeConfig {
+        data_dir: a._dir.path().join("data"),
+        key_store: fp_net::KeyStore::File,
+        store: a.store.clone(),
+        events: a.events.clone(),
+        name: "Studio Mac".into(),
+        os_version: None,
+        port: 0,
+        downloads_dir: a.downloads.clone(),
+        discovery: false,
+        discoverable: true,
+        trash: fp_net::Trash::Folder(a._dir.path().join("Trash")),
+    })
+    .await
+    .unwrap();
+    a2.transfer_resume(&tid).await.unwrap();
+    wait_state(&b, &tid, "completed").await;
+    wait_state(&a, &tid, "completed").await;
+    assert_eq!(std::fs::read(b.downloads.join("movie.mov")).unwrap(), big);
+    assert!(resumed_from(&a, &tid) > MB as u64);
+    no_parts(&b.downloads);
+    a2.shutdown();
+}
+
+/// Drop mid-way through the second file with automatic resume off, and
+/// wait until both sides are interrupted.
+async fn interrupted_in_second_file(a: &Side, b: &Side, dir: &Path) -> String {
+    fast(a, Duration::from_secs(3600));
+    fast(b, Duration::from_secs(3600));
+    a.node
+        .set_fault(Some(fp_net::Fault::DropAfterBytes(3 * MB as u64)));
+    let tid = send_accepted(a, b, &[dir.to_path_buf()]).await;
+    wait_state(a, &tid, "interrupted").await;
+    wait_state(b, &tid, "interrupted").await;
+    tid
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_source_file_restarts_only_that_file() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("d");
+    write(&dir.join("a.bin"), &pattern(MB, 1));
+    write(&dir.join("x.bin"), &pattern(6 * MB, 2));
+    let tid = interrupted_in_second_file(&a, &b, &dir).await;
+
+    // Same size, new content and modified time.
+    let new = pattern(6 * MB, 99);
+    std::fs::write(dir.join("x.bin"), &new).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(dir.join("x.bin"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3600))
+        .unwrap();
+    a.node.transfer_resume(&tid).await.unwrap();
+    wait_state(&b, &tid, "completed").await;
+    wait_state(&a, &tid, "completed").await;
+    assert_eq!(std::fs::read(b.downloads.join("d/x.bin")).unwrap(), new);
+    assert_eq!(
+        std::fs::read(b.downloads.join("d/a.bin")).unwrap(),
+        pattern(MB, 1)
+    );
+    assert_eq!(resumed_from(&a, &tid), MB as u64, "only x.bin started over");
+    no_parts(&b.downloads);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tampered_partial_file_is_caught_and_restarts() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("d");
+    write(&dir.join("a.bin"), &pattern(MB, 1));
+    write(&dir.join("x.bin"), &pattern(6 * MB, 2));
+    let tid = interrupted_in_second_file(&a, &b, &dir).await;
+
+    let part = b.downloads.join("d/x.bin.fporter-part");
+    let mut bytes = std::fs::read(&part).unwrap();
+    assert!(bytes.len() > 1000, "partial data kept: {}", bytes.len());
+    bytes[500] ^= 0xFF;
+    std::fs::write(&part, &bytes).unwrap();
+
+    // The receiver asks for the resume this time.
+    b.node.transfer_resume(&tid).await.unwrap();
+    wait_state(&b, &tid, "completed").await;
+    wait_state(&a, &tid, "completed").await;
+    assert_eq!(
+        std::fs::read(b.downloads.join("d/x.bin")).unwrap(),
+        pattern(6 * MB, 2)
+    );
+    assert_eq!(resumed_from(&a, &tid), MB as u64, "x.bin started over");
+    no_parts(&b.downloads);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_after_the_approval_window_asks_again() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("d");
+    write(&dir.join("a.bin"), &pattern(MB, 1));
+    write(&dir.join("x.bin"), &pattern(6 * MB, 2));
+    let tid = interrupted_in_second_file(&a, &b, &dir).await;
+    b.node.set_tuning(fp_net::Tuning {
+        reapprove_after: Duration::ZERO,
+        ..b.node.tuning()
+    });
+    a.node.transfer_resume(&tid).await.unwrap();
+    let cards = || {
+        b.events
+            .all(ev::TRANSFER_INCOMING)
+            .into_iter()
+            .filter(|v| v["transferId"] == tid.as_str())
+            .count()
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cards() < 2 {
+        assert!(Instant::now() < deadline, "no second approval card");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The folder can't change on resume; whatever is passed, it stays.
+    b.node
+        .transfer_accept(&tid, b.downloads.join("elsewhere"))
+        .unwrap();
+    wait_state(&b, &tid, "completed").await;
+    assert_eq!(
+        std::fs::read(b.downloads.join("d/x.bin")).unwrap(),
+        pattern(6 * MB, 2)
+    );
+    assert!(!b.downloads.join("elsewhere").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_or_expiry_while_interrupted_deletes_partials() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    let dir = src.path().join("d");
+    write(&dir.join("a.bin"), &pattern(MB, 1));
+    write(&dir.join("x.bin"), &pattern(6 * MB, 2));
+
+    // The sender cancels: both sides end cancelled, the partial file goes.
+    let tid = interrupted_in_second_file(&a, &b, &dir).await;
+    let part = b.downloads.join("d/x.bin.fporter-part");
+    assert!(part.exists());
+    a.node.transfer_cancel(&tid);
+    wait_state(&a, &tid, "cancelled").await;
+    wait_state(&b, &tid, "cancelled").await;
+    assert!(!part.exists());
+    assert!(b.store.resume_get(&tid).unwrap().is_none());
+
+    // Expired on the receiver: deleted, and a later resume is refused.
+    std::fs::remove_dir_all(b.downloads.join("d")).unwrap();
+    let tid = interrupted_in_second_file(&a, &b, &dir).await;
+    assert!(part.exists());
+    b.node.set_tuning(fp_net::Tuning {
+        keep_partial_for: Duration::ZERO,
+        ..b.node.tuning()
+    });
+    tokio::time::sleep(Duration::from_millis(1100)).await; // timestamps have 1 s steps
+    assert_eq!(b.node.purge_expired(), 1);
+    assert!(!part.exists());
+    wait_state(&b, &tid, "failed").await;
+    a.node.transfer_resume(&tid).await.unwrap();
+    let st = wait_state(&a, &tid, "failed").await;
+    assert_eq!(st["error"]["code"], "E_NOT_FOUND", "{st}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heartbeat_silence_marks_interrupted_then_resumes() {
+    let (a, b) = paired().await;
+    fast(&a, Duration::from_millis(100));
+    fast(&b, Duration::from_millis(100));
+    let src = tempfile::tempdir().unwrap();
+    let data = pattern(4 * MB, 5);
+    write(&src.path().join("f.bin"), &data);
+    // A goes silent mid-file but keeps the connection open.
+    a.node
+        .set_fault(Some(fp_net::Fault::StallAfterBytes(MB as u64)));
+    let tid = send_accepted(&a, &b, &[src.path().join("f.bin")]).await;
+    let st = wait_state(&b, &tid, "interrupted").await;
+    assert_eq!(st["reason"], "connectionLost", "{st}");
+    wait_state(&b, &tid, "completed").await;
+    assert_eq!(std::fs::read(b.downloads.join("f.bin")).unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn not_enough_free_space_is_refused_before_accepting() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("r.pdf"), &pattern(300_000, 3));
+    b.node
+        .set_free_space_provider(Arc::new(|_: &Path| Some(1000)));
+    let sel = a
+        .node
+        .add_selection(Selection::build(&[src.path().join("r.pdf")]).unwrap())
+        .selection_id
+        .unwrap();
+    let tid = a
+        .node
+        .send(b.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    wait_for(&b, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == tid.as_str()
+    })
+    .await;
+    let e = b
+        .node
+        .transfer_accept(&tid, b.downloads.clone())
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::DiskFull);
+    assert_eq!(e.details.as_ref().unwrap()["neededBytes"], 300_000);
+    assert_eq!(e.details.as_ref().unwrap()["freeBytes"], 1000);
+    // Still waiting: the user can free space or pick another folder.
+    b.node.set_free_space_provider(Arc::new(|_: &Path| None));
+    b.node.transfer_accept(&tid, b.downloads.clone()).unwrap();
+    wait_state(&b, &tid, "completed").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bandwidth_limit_is_roughly_respected() {
+    let (a, b) = paired().await;
+    let src = tempfile::tempdir().unwrap();
+    write(&src.path().join("f.bin"), &pattern(4 * MB, 8));
+    a.node.set_bandwidth_limit_kbps(16_000); // 2,000,000 bytes/s
+    let t0 = Instant::now();
+    let tid = send_accepted(&a, &b, &[src.path().join("f.bin")]).await;
+    wait_state(&b, &tid, "completed").await;
+    let secs = t0.elapsed().as_secs_f64();
+    // 4 MiB at 2 MB/s ≈ 2.1 s (minus a quarter second of burst).
+    assert!((1.6..15.0).contains(&secs), "took {secs} s");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_self_reports_id_and_port() {
+    let a = side("Studio Mac").await;
+    let me = a.node.device_self();
+    assert_eq!(me.port, a.node.port());
+    assert_eq!(me.device_id, a.node.device_id());
+    assert_eq!(me.name, "Studio Mac");
+    assert!(me.addresses.iter().all(|ip| ip != "127.0.0.1"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protocol_1_peer_still_sends_and_receives() {
+    let (a, b) = paired().await;
+    b.node.set_legacy_protocol(true);
+    let src = tempfile::tempdir().unwrap();
+    let data = pattern(2 * MB, 4);
+    write(&src.path().join("to-old.bin"), &data);
+    write(&src.path().join("from-old.bin"), b"hello");
+
+    // New sender, old receiver: falls back to a full protocol 1 send.
+    let tid = send_accepted(&a, &b, &[src.path().join("to-old.bin")]).await;
+    wait_state(&a, &tid, "completed").await;
+    assert_eq!(std::fs::read(b.downloads.join("to-old.bin")).unwrap(), data);
+    assert!(
+        a.store.resume_get(&tid).unwrap().is_none(),
+        "nothing to resume with an old peer"
+    );
+
+    // Old sender, new receiver.
+    let sel = b
+        .node
+        .add_selection(Selection::build(&[src.path().join("from-old.bin")]).unwrap())
+        .selection_id
+        .unwrap();
+    let back = b
+        .node
+        .send(a.node.device_id(), &sel)
+        .await
+        .unwrap()
+        .transfer_id;
+    wait_for(&a, ev::TRANSFER_INCOMING, |v| {
+        v["transferId"] == back.as_str()
+    })
+    .await;
+    a.node.transfer_accept(&back, a.downloads.clone()).unwrap();
+    wait_state(&b, &back, "completed").await;
+    assert_eq!(
+        std::fs::read(a.downloads.join("from-old.bin")).unwrap(),
+        b"hello"
+    );
 }

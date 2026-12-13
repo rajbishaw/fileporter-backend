@@ -8,19 +8,23 @@
 //! - IDs are opaque strings (see [`crate::ids`]).
 
 pub mod app;
+pub mod assist;
 pub mod common;
 pub mod devices;
 pub mod files;
 pub mod folders;
 pub mod organize;
+pub mod overview;
 pub mod settings;
 pub mod transfer;
 
 pub use app::*;
+pub use assist::*;
 pub use common::*;
 pub use devices::*;
 pub use files::*;
 pub use folders::*;
 pub use organize::*;
+pub use overview::*;
 pub use settings::*;
 pub use transfer::*;

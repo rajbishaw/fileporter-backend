@@ -29,6 +29,21 @@
           "neededBytes": 318400000
         }
       }
+    },
+    {
+      "name": "not_enough_space",
+      "request": {
+        "transferId": "tx-1a2b3c4d"
+      },
+      "error": {
+        "code": "E_DISK_FULL",
+        "message": "There isn't enough free space for this transfer: it needs 4.2 GB and 1.1 GB is free. Free up space or choose another folder.",
+        "retryable": true,
+        "details": {
+          "neededBytes": 4200000000,
+          "freeBytes": 1100000000
+        }
+      }
     }
   ]
 }

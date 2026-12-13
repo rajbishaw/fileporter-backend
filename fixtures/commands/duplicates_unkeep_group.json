@@ -1,0 +1,28 @@
+{
+  "command": "duplicates_unkeep_group",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "groupId": "dup-4a1b2c3d4e5f6071"
+      },
+      "response": null
+    },
+    {
+      "name": "unknown_group",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "groupId": "dup-0000000000000000"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That duplicate group isn't listed any more. Check for duplicates again.",
+        "retryable": false,
+        "details": {
+          "groupId": "dup-0000000000000000"
+        }
+      }
+    }
+  ]
+}

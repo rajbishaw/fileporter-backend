@@ -43,6 +43,7 @@ pub async fn folders_grant<R: Runtime>(
         .map_err(|_| AppError::invalid_input("Choose a folder on this computer."))?;
 
     let store = state.store.clone();
+    let watch = state.watch.clone();
     blocking(move || {
         let canonical = std::fs::canonicalize(&path).map_err(|e| root_error(&e))?;
         if !canonical.is_dir() {
@@ -56,6 +57,7 @@ pub async fn folders_grant<R: Runtime>(
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| canonical.to_string_lossy().into_owned());
         let rec = store.folder_grant(&canonical, &display_name)?;
+        watch.refresh();
         tracing::info!(folder_id = %rec.id, path = %fp_core::redact::path(&canonical), "folder granted");
         Ok(GrantFolderResponse { folder: Some(rec.to_dto()) })
     })
@@ -71,8 +73,10 @@ pub async fn folders_list(state: State<'_, AppState>) -> AppResult<Vec<GrantedFo
 #[tauri::command]
 pub async fn folders_revoke(state: State<'_, AppState>, req: IdRequest) -> AppResult<()> {
     let store = state.store.clone();
+    let watch = state.watch.clone();
     blocking(move || {
         if store.folder_revoke(&req.id)? {
+            watch.refresh();
             Ok(())
         } else {
             Err(folder_not_found())
@@ -108,7 +112,12 @@ pub async fn files_scan<R: Runtime>(
         let scan_id = ids::new_id(ids::SCAN);
         let operation_id = ids::new_id(ids::OPERATION);
         store.scan_create(&scan_id, &operation_id, &folder.id, req.include_hidden)?;
-        Ok(((folder, req.include_hidden), scan_id, operation_id))
+        let classifier = scan_service::classifier(&store);
+        Ok((
+            (folder, req.include_hidden, classifier),
+            scan_id,
+            operation_id,
+        ))
     })
     .await?;
 
@@ -122,6 +131,7 @@ pub async fn files_scan<R: Runtime>(
             operation_id: &op,
             root: &folder.0.path,
             include_hidden: folder.1,
+            classifier: folder.2,
         };
         scan_service::run(&store, &crate::events::TauriSink(app.clone()), job, &token);
         app.state::<AppState>().jobs.finish(&op);
@@ -182,7 +192,9 @@ pub async fn files_get_metadata(
         let is_read_only = std::fs::symlink_metadata(rec.abs_path())
             .map(|m| m.permissions().readonly())
             .unwrap_or(false);
+        let added_at = fp_fs::platform::added_time(&rec.abs_path()).map(fp_core::time::to_rfc3339);
         Ok(FileDetail {
+            added_at,
             is_hidden: rec.is_hidden,
             is_read_only,
             content_hash: rec.content_hash.clone(),

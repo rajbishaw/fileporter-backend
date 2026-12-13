@@ -44,7 +44,7 @@ fn kind_str(k: FileKind) -> &'static str {
     }
 }
 
-fn kind_from(s: &str) -> FileKind {
+pub(crate) fn kind_from(s: &str) -> FileKind {
     match s {
         "document" => FileKind::Document,
         "image" => FileKind::Image,
@@ -57,7 +57,7 @@ fn kind_from(s: &str) -> FileKind {
 }
 
 /// Columns read by [`file_from_row`], in order.
-const SELECT: &str =
+pub(crate) const SELECT: &str =
     "SELECT fl.id, fl.name, fl.rel_path, fl.extension, fl.size_bytes, fl.created_at,
         fl.modified_at, fl.file_kind, fl.is_placeholder, fl.is_symlink, fl.is_hidden,
         fl.content_hash, g.id, g.path, fl.partial_hash
@@ -65,7 +65,7 @@ const SELECT: &str =
     JOIN scans s ON s.id = fl.scan_id
     JOIN granted_folders g ON g.id = s.folder_id";
 
-fn file_from_row(r: &Row<'_>) -> rusqlite::Result<FileRecord> {
+pub(crate) fn file_from_row(r: &Row<'_>) -> rusqlite::Result<FileRecord> {
     let rel_path: String = r.get(2)?;
     let root = PathBuf::from(r.get::<_, String>(13)?);
     let mut location: Vec<String> = rel_path.split('/').map(str::to_string).collect();
@@ -99,8 +99,14 @@ const DUP_KEYS: &str = "SELECT size_bytes, content_hash, COUNT(*) AS n FROM file
     WHERE scan_id = ?1 AND removed_at IS NULL AND content_hash IS NOT NULL
     GROUP BY size_bytes, content_hash HAVING COUNT(*) > 1";
 
+/// Order of a duplicate group's files: the first is the copy suggested to
+/// keep (oldest modified, then shortest path). Shared by `duplicates_list`
+/// and the duplicate suggestions so both pick the same copy.
+pub const KEEP_ORDER: &str =
+    "fl.modified_at IS NULL, fl.modified_at, length(fl.rel_path), fl.rel_path";
+
 /// Escape `%`, `_` and `\` for a `LIKE … ESCAPE '\'` pattern.
-fn like_escape(s: &str) -> String {
+pub(crate) fn like_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     for ch in s.chars() {
         if matches!(ch, '%' | '_' | '\\') {
@@ -109,6 +115,71 @@ fn like_escape(s: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// A timestamp filter in the stored form (RFC 3339 UTC, whole seconds), so
+/// it compares correctly as text.
+fn time_filter(v: Option<&str>, field: &str) -> Result<Option<String>, AppError> {
+    let Some(v) = v.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    fp_core::time::parse(v)
+        .map(|t| Some(fp_core::time::to_rfc3339(t)))
+        .ok_or_else(|| {
+            AppError::invalid_input("Dates must look like 2026-03-31T00:00:00Z.")
+                .with_details(serde_json::json!({ "field": field }))
+        })
+}
+
+type SqlArgs = Vec<Box<dyn ToSql>>;
+
+/// WHERE clause (over `files fl`) and its arguments for a listing.
+fn list_filter(req: &FileListRequest) -> Result<(String, SqlArgs), AppError> {
+    let mut sql = String::from("fl.scan_id = ? AND fl.removed_at IS NULL");
+    let mut args: SqlArgs = vec![Box::new(req.scan_id.clone())];
+    if let Some(kind) = req.kind {
+        sql.push_str(" AND fl.file_kind = ?");
+        args.push(Box::new(kind_str(kind)));
+    }
+    if let Some(q) = req
+        .query
+        .as_deref()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+    {
+        sql.push_str(" AND fl.name_key LIKE ? ESCAPE '\\'");
+        args.push(Box::new(format!(
+            "%{}%",
+            like_escape(&fp_core::text::name_key(q))
+        )));
+    }
+    if let (Some(lo), Some(hi)) = (req.min_size, req.max_size) {
+        if lo > hi {
+            return Err(AppError::invalid_input(
+                "The smallest size must not be bigger than the largest.",
+            )
+            .with_details(serde_json::json!({ "field": "minSize" })));
+        }
+    }
+    if let Some(lo) = req.min_size {
+        sql.push_str(" AND fl.size_bytes >= ?");
+        args.push(Box::new(lo.min(i64::MAX as u64) as i64));
+    }
+    if let Some(hi) = req.max_size {
+        sql.push_str(" AND fl.size_bytes <= ?");
+        args.push(Box::new(hi.min(i64::MAX as u64) as i64));
+    }
+    let after = time_filter(req.modified_after.as_deref(), "modifiedAfter")?;
+    let before = time_filter(req.modified_before.as_deref(), "modifiedBefore")?;
+    if let Some(a) = after {
+        sql.push_str(" AND fl.modified_at >= ?");
+        args.push(Box::new(a));
+    }
+    if let Some(b) = before {
+        sql.push_str(" AND fl.modified_at < ?");
+        args.push(Box::new(b));
+    }
+    Ok((sql, args))
 }
 
 /// Cursors are opaque to the UI; internally `o<offset>`. Scan results don't
@@ -158,6 +229,10 @@ impl Store {
 
     /// One page of a scan's files. Returns `Ok(Err(..))` for bad input so the
     /// caller can tell validation errors from database errors.
+    ///
+    /// The first page (no cursor) also carries `total`: how many files match
+    /// the filters. It's one `COUNT(*)` with the same conditions, answered
+    /// from the scan's indexes; later pages leave it out to stay fast.
     pub fn files_list(
         &self,
         req: &FileListRequest,
@@ -167,25 +242,11 @@ impl Store {
             Err(e) => return Ok(Err(e)),
         };
         let limit = req.page.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+        let (cond, mut args) = match list_filter(req) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
 
-        let mut sql = format!("{SELECT} WHERE fl.scan_id = ? AND fl.removed_at IS NULL");
-        let mut args: Vec<Box<dyn ToSql>> = vec![Box::new(req.scan_id.clone())];
-        if let Some(kind) = req.kind {
-            sql.push_str(" AND fl.file_kind = ?");
-            args.push(Box::new(kind_str(kind)));
-        }
-        if let Some(q) = req
-            .query
-            .as_deref()
-            .map(str::trim)
-            .filter(|q| !q.is_empty())
-        {
-            sql.push_str(" AND fl.name_key LIKE ? ESCAPE '\\'");
-            args.push(Box::new(format!(
-                "%{}%",
-                like_escape(&fp_core::text::name_key(q))
-            )));
-        }
         let dir = match req.direction.unwrap_or(SortDirection::Asc) {
             SortDirection::Asc => "ASC",
             SortDirection::Desc => "DESC",
@@ -194,17 +255,28 @@ impl Store {
             FileSortKey::Name => format!("fl.name_key {dir}"),
             FileSortKey::Kind => format!("fl.file_kind {dir}, fl.name_key ASC"),
             FileSortKey::Size => format!("fl.size_bytes {dir}, fl.name_key ASC"),
+            FileSortKey::Largest => "fl.size_bytes DESC, fl.name_key ASC".to_string(),
             // Files without a timestamp sort last either way. Written as
             // NULLS LAST (not `modified_at IS NULL, …`) so the index is used.
             FileSortKey::Modified => format!("fl.modified_at {dir} NULLS LAST, fl.name_key ASC"),
             FileSortKey::Location => format!("fl.rel_path {dir}"),
         };
+        let conn = self.conn();
+        let total = if req.page.cursor.is_none() {
+            let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
+            let n: i64 = conn.query_row(
+                &format!("SELECT COUNT(*) FROM files fl WHERE {cond}"),
+                refs.as_slice(),
+                |r| r.get(0),
+            )?;
+            Some(n as u64)
+        } else {
+            None
+        };
         // Fetch one extra row to know whether there is a next page.
-        sql.push_str(&format!(" ORDER BY {order}, fl.id ASC LIMIT ? OFFSET ?"));
+        let sql = format!("{SELECT} WHERE {cond} ORDER BY {order}, fl.id ASC LIMIT ? OFFSET ?");
         args.push(Box::new(limit + 1));
         args.push(Box::new(offset));
-
-        let conn = self.conn();
         let mut stmt = conn.prepare(&sql)?;
         let refs: Vec<&dyn ToSql> = args.iter().map(|a| a.as_ref()).collect();
         let mut items: Vec<FileItem> = stmt
@@ -215,7 +287,11 @@ impl Store {
             items.truncate(limit as usize);
             format!("o{}", offset + limit)
         });
-        Ok(Ok(Page { items, next_cursor }))
+        Ok(Ok(Page {
+            items,
+            next_cursor,
+            total,
+        }))
     }
 
     /// A file by ID, only if its folder is still granted.
@@ -414,9 +490,7 @@ impl Store {
             "{SELECT} WHERE fl.scan_id = ?1 AND fl.size_bytes = ?2 AND fl.content_hash = ?3
                AND fl.removed_at IS NULL"
         );
-        let mut keep = conn.prepare_cached(&format!(
-            "{base} ORDER BY fl.modified_at IS NULL, fl.modified_at, length(fl.rel_path), fl.rel_path LIMIT 1"
-        ))?;
+        let mut keep = conn.prepare_cached(&format!("{base} ORDER BY {KEEP_ORDER} LIMIT 1"))?;
         let Some(first) = keep
             .query_row(params![scan_id, size as i64, hash], file_from_row)
             .optional()?
@@ -525,6 +599,27 @@ impl Store {
                 file_from_row,
             )
             .optional()?)
+    }
+
+    /// The given files of one scan, in request order; `None` for an ID that
+    /// isn't a current file of that scan (or whose folder was revoked).
+    pub fn files_get_in_scan(
+        &self,
+        scan_id: &str,
+        file_ids: &[String],
+    ) -> StoreResult<Vec<Option<FileRecord>>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare_cached(&format!(
+            "{SELECT} WHERE fl.id = ?1 AND fl.scan_id = ?2 AND fl.removed_at IS NULL AND g.revoked_at IS NULL"
+        ))?;
+        let mut out = Vec::with_capacity(file_ids.len());
+        for id in file_ids {
+            out.push(
+                stmt.query_row(params![id, scan_id], file_from_row)
+                    .optional()?,
+            );
+        }
+        Ok(out)
     }
 
     pub fn files_count(&self, scan_id: &str) -> StoreResult<u32> {
@@ -701,11 +796,8 @@ mod tests {
     fn req(f: impl FnOnce(&mut FileListRequest)) -> FileListRequest {
         let mut r = FileListRequest {
             scan_id: "scan-1".into(),
-            kind: None,
-            query: None,
-            sort: None,
-            direction: None,
             page: PageRequest::default(),
+            ..Default::default()
         };
         f(&mut r);
         r
@@ -773,6 +865,70 @@ mod tests {
             vec!["100%_done.txt"]
         );
         assert!(names(&s, req(|r| r.query = Some("zzz".into()))).is_empty());
+    }
+
+    #[test]
+    fn size_and_date_filters_largest_and_total() {
+        let (s, _) = setup();
+        let page = |f: &dyn Fn(&mut FileListRequest)| {
+            let mut r = req(|_| {});
+            f(&mut r);
+            s.files_list(&r).unwrap()
+        };
+        // Total on the first page counts every match, not just the page.
+        let p = page(&|r| r.page.limit = Some(2)).unwrap();
+        assert_eq!((p.items.len(), p.total), (2, Some(5)));
+        let p2 = page(&|r| {
+            r.page.limit = Some(2);
+            r.page.cursor = p.next_cursor.clone();
+        })
+        .unwrap();
+        assert_eq!(p2.total, None, "only the first page counts");
+        // Total follows kind, search and size filters.
+        let p = page(&|r| r.kind = Some(FileKind::Document)).unwrap();
+        assert_eq!(p.total, Some(4));
+        let p = page(&|r| r.query = Some("txt".into())).unwrap();
+        assert_eq!(p.total, Some(2));
+        let p = page(&|r| {
+            r.min_size = Some(20);
+            r.max_size = Some(3_100_000);
+        })
+        .unwrap();
+        let mut got: Vec<_> = p.items.iter().map(|i| i.name.as_str()).collect();
+        got.sort();
+        assert_eq!(
+            got,
+            ["IMG_4021.heic", "Re\u{301}sume\u{301}.pdf", "notes.txt"]
+        );
+        assert_eq!(p.total, Some(3));
+        assert!(page(&|r| r.min_size = Some(4_000_000)).unwrap().items.len() == 1);
+        assert!(page(&|r| {
+            r.min_size = Some(10);
+            r.max_size = Some(1);
+        })
+        .is_err());
+        // Dates: after is inclusive, before exclusive, undated files left out.
+        let p = page(&|r| {
+            r.modified_after = Some("1970-01-01T00:01:40Z".into());
+            r.modified_before = Some("1970-01-01T00:05:00Z".into());
+        })
+        .unwrap();
+        let mut got: Vec<_> = p.items.iter().map(|i| i.name.as_str()).collect();
+        got.sort();
+        assert_eq!(got, ["100%_done.txt", "IMG_4021.heic"]);
+        // Other offsets are normalised to UTC.
+        let p = page(&|r| r.modified_after = Some("1970-01-01T01:03:00+01:00".into())).unwrap();
+        assert_eq!(p.items.len(), 2, "200 s and 300 s");
+        let e = page(&|r| r.modified_before = Some("last tuesday".into())).unwrap_err();
+        assert_eq!(e.details.unwrap()["field"], "modifiedBefore");
+        // "largest" ignores the direction.
+        let p = page(&|r| {
+            r.sort = Some(FileSortKey::Largest);
+            r.direction = Some(SortDirection::Asc);
+        })
+        .unwrap();
+        assert_eq!(p.items[0].name, "Q3 Board Deck.pptx");
+        assert_eq!(p.items[4].name, "100%_done.txt");
     }
 
     #[test]

@@ -74,6 +74,41 @@ fn decode_image<R: std::io::BufRead + std::io::Seek>(input: R) -> AppResult<Opti
     )))
 }
 
+/// Best preview for `relative_path` under `root`: decoded for common image
+/// formats, otherwise the platform's native preview (Quick Look on macOS;
+/// none elsewhere). Symlinks, placeholders and paths outside `root` give
+/// `None` or `E_PATH_NOT_ALLOWED`, as for [`image`].
+pub fn preview(root: &Path, relative_path: &str) -> AppResult<Option<String>> {
+    let ext = relative_path
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        if let Some(p) = image(root, relative_path)? {
+            return Ok(Some(p));
+        }
+    }
+    native(root, relative_path)
+}
+
+/// [`preview`] for an absolute path recorded by FilePorter itself (a
+/// transferred or changed file): checked against `root`, the folder it must
+/// be inside. `None` if `path` isn't under `root`.
+pub fn preview_at(root: &Path, path: &Path) -> AppResult<Option<String>> {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let rel = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel.is_empty() {
+        return Ok(None);
+    }
+    preview(root, &rel)
+}
+
 /// Use Quick Look only for formats with native visual previews. Other platforms
 /// and formats continue to use file-type icons.
 pub fn native(root: &Path, relative_path: &str) -> AppResult<Option<String>> {

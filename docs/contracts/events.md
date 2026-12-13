@@ -29,3 +29,9 @@ Listen with `listen(name, ({ payload }) => …)` from `@tauri-apps/api/event`. P
 
 **Send:** `transfer_send` → `transfer://state` `connecting` → `awaitingApproval` → `transferring` (+ `transfer://progress`*) → `verifying` → `completed` | `failed` | `cancelled` | `declined`.
 **Receive:** `transfer://incoming` → `transfer_accept` → `transfer://state` `transferring` (+ progress, + `transfer://conflict` as needed) → `verifying` → `completed` | `failed` | `cancelled`.
+
+## Added in 0.7.0
+
+- `folder://changed { folderId, paths?, changedAt }`: a watched granted folder changed, so its latest scan is now stale. See [tabs](0.7.0/tabs.md).
+- `rule://suggested { ruleId, planId, actionCount }`: a triggered rule prepared a preview for the user to review. Nothing has changed yet. See [tabs](0.7.0/tabs.md).
+- `transfer://state` gains `reason`, and the new states `interrupted` and `resuming`. `transfer://progress` gains `resumedFromBytes` and `secondsLeft`. See [sharing](0.7.0/sharing.md).

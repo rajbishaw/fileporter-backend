@@ -10,7 +10,23 @@
         "filesScanned": 1284,
         "foldersScanned": 37,
         "totalBytes": 18400000000,
-        "finishedAt": "2026-12-12T09:31:12Z"
+        "finishedAt": "2026-12-12T09:31:12Z",
+        "stale": false,
+        "changedSinceScan": 0
+      }
+    },
+    {
+      "name": "stale",
+      "response": {
+        "scanId": "scan-5b10e2d4",
+        "folderId": "fld-downloads",
+        "folderName": "Downloads",
+        "filesScanned": 1284,
+        "foldersScanned": 37,
+        "totalBytes": 18400000000,
+        "finishedAt": "2026-12-12T09:31:12Z",
+        "stale": true,
+        "changedSinceScan": 7
       }
     },
     {

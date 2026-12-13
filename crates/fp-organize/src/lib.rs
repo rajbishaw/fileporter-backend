@@ -8,13 +8,20 @@
 //! - `undo`: reverses an operation if every file is still where it was left.
 //! - `history`: summaries for the History screen.
 //! - `recover`: settles operations a crash interrupted.
+//! - `cleanup`: whole-folder cleanups (regenerable and duplicate folders).
+//! - `file_cleanup`: trash, move or archive explicitly chosen files.
 
 pub mod apply;
+pub mod cleanup;
+pub mod context;
 pub mod duplicates;
+pub mod dupsets;
+pub mod file_cleanup;
 pub mod history;
 pub mod plan;
 pub mod recover;
 pub mod rules;
+pub mod suggest;
 pub mod undo;
 
 pub use plan::StoredPlan;

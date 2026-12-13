@@ -65,6 +65,38 @@
       }
     },
     {
+      "name": "all_folders",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "fileIds": [
+          "file-03"
+        ],
+        "action": "trash",
+        "scope": "allFolders"
+      },
+      "response": {
+        "planId": "plan-c41f0a77",
+        "kind": "duplicates",
+        "title": "Move 1 duplicate to Trash",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "trash",
+            "fileId": "file-03",
+            "name": "IMG_4021 (1).HEIC",
+            "from": "/Users/alex/Downloads/IMG_4021 (1).HEIC",
+            "sizeBytes": 3100000
+          }
+        ],
+        "actionCount": 1,
+        "conflictCount": 0,
+        "totalBytes": 3100000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-12T09:40:00Z",
+        "expiresAt": "2026-12-12T10:10:00Z"
+      }
+    },
+    {
       "name": "would_remove_every_copy",
       "request": {
         "scanId": "scan-5b10e2d4",

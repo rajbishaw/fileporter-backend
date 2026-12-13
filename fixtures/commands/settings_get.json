@@ -8,7 +8,37 @@
         "defaultConflictPolicy": "keepBoth",
         "defaultDuplicateAction": "trash",
         "deviceName": "Alex's MacBook Air",
-        "discoverable": true
+        "discoverable": true,
+        "watchFolders": true,
+        "historyRetentionDays": 0,
+        "categoryExtensions": {},
+        "keepAwakeDuringTransfers": true,
+        "bandwidthLimitKbps": 0
+      }
+    },
+    {
+      "name": "with_duplicate_exclusions",
+      "response": {
+        "pathDisplayMode": "friendly",
+        "defaultConflictPolicy": "keepBoth",
+        "defaultDuplicateAction": "trash",
+        "deviceName": "Alex's MacBook Air",
+        "discoverable": true,
+        "duplicateExclusions": {
+          "folders": [
+            "code/archive",
+            "/Users/alex/Downloads/old"
+          ],
+          "patterns": [
+            "*.tf",
+            "LICENSE"
+          ]
+        },
+        "keepAwakeDuringTransfers": true,
+        "bandwidthLimitKbps": 0,
+        "watchFolders": true,
+        "historyRetentionDays": 0,
+        "categoryExtensions": {}
       }
     },
     {

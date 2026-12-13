@@ -74,6 +74,7 @@ fn list(
             cursor,
             limit: Some(100),
         },
+        ..Default::default()
     };
     store.files_list(&req).unwrap().unwrap().next_cursor
 }
@@ -195,6 +196,7 @@ fn scan_bench() {
                 operation_id: "op",
                 root: &root,
                 include_hidden: false,
+                classifier: Default::default(),
             },
             &CancellationToken::new(),
         );
@@ -249,10 +251,11 @@ fn scan_bench() {
     println!("WALK files={n} secs={:.2}", t.elapsed().as_secs_f64());
 }
 
-/// Every screen's read path against a real database copy, run by hand:
-/// `FP_BENCH_DB=/path/copy.db cargo test -p fileporter --release --lib tabs_bench -- --ignored --nocapture`
-/// (the copy is migrated in place). Prints time and response size per call:
-/// response size is what the window has to parse and draw.
+/// Every screen's read path against a real database, run by hand:
+/// `FP_BENCH_DB=/path/fileporter.db cargo test -p fileporter --release --lib tabs_bench -- --ignored --nocapture`
+/// The file is only read (`Store::open_snapshot`), never changed. Prints
+/// time and response size per call: response size is what the window has
+/// to parse and draw.
 #[test]
 #[ignore]
 fn tabs_bench() {
@@ -261,9 +264,9 @@ fn tabs_bench() {
         return;
     };
     let t = Instant::now();
-    let store = Store::open(std::path::Path::new(&db)).unwrap();
+    let store = Store::open_snapshot(std::path::Path::new(&db)).unwrap();
     println!(
-        "TAB open+migrate {:>8.1} ms",
+        "TAB open (read-only) {:>8.1} ms",
         t.elapsed().as_secs_f64() * 1e3
     );
     let row = |name: &str, f: &mut dyn FnMut() -> serde_json::Value| {
@@ -303,6 +306,7 @@ fn tabs_bench() {
                     cursor: None,
                     limit: Some(50),
                 },
+                ..Default::default()
             };
             serde_json::to_value(store.files_list(&req).unwrap().unwrap()).unwrap()
         });
@@ -316,6 +320,7 @@ fn tabs_bench() {
                         cursor: None,
                         limit: Some(50),
                     },
+                    ..Default::default()
                 },
             )
             .unwrap(),
@@ -328,6 +333,7 @@ fn tabs_bench() {
             cursor,
             limit: Some(50),
         },
+        ..Default::default()
     };
     let p = row("duplicates_list page 1", &mut || {
         serde_json::to_value(fp_organize::duplicates::page(&store, &dup(None)).unwrap()).unwrap()
@@ -350,8 +356,118 @@ fn tabs_bench() {
                 dest_folder_id: None,
                 conflict_policy: None,
                 kinds: None,
+                include_projects: Some(true),
+                ..Default::default()
             };
             serde_json::to_value(fp_organize::plan::categorize(&store, &req).unwrap().plan).unwrap()
+        });
+    }
+    // 0.7.0 additions.
+    let files = |f: &dyn Fn(&mut FileListRequest)| {
+        let mut req = FileListRequest {
+            scan_id: scan_id.clone(),
+            page: PageRequest {
+                cursor: None,
+                limit: Some(50),
+            },
+            ..Default::default()
+        };
+        f(&mut req);
+        serde_json::to_value(store.files_list(&req).unwrap().unwrap()).unwrap()
+    };
+    let v = row("files_list total (first page)", &mut || files(&|_| {}));
+    println!("    total={}", v["total"]);
+    let v = row("files_list images, total", &mut || {
+        files(&|r| r.kind = Some(FileKind::Image))
+    });
+    println!("    total={}", v["total"]);
+    row("files_list largest", &mut || {
+        files(&|r| r.sort = Some(FileSortKey::Largest))
+    });
+    let v = row("files_list >=10 MB, last 365 days", &mut || {
+        files(&|r| {
+            r.min_size = Some(10 << 20);
+            r.modified_after = Some(fp_core::time::to_rfc3339(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(365 * 86_400),
+            ));
+        })
+    });
+    println!("    total={}", v["total"]);
+    row("history_list kind+query filter", &mut || {
+        serde_json::to_value(
+            fp_organize::history::list(
+                &store,
+                &HistoryListRequest {
+                    kind: Some(OperationKind::Categorize),
+                    query: Some("downloads".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap()
+    });
+    row("lifetime totals (Overview)", &mut || {
+        serde_json::to_value(store.lifetime_totals().unwrap()).unwrap()
+    });
+    row("overview_summary", &mut || {
+        serde_json::to_value(
+            crate::commands::organize::overview(&store, DeviceCounts::default()).unwrap(),
+        )
+        .unwrap()
+    });
+    let v = row("categorize_preview by date, projects out", &mut || {
+        let req = CategorizePreviewRequest {
+            scan_id: scan_id.clone(),
+            layout: Some(OrganizeLayout::Date),
+            ..Default::default()
+        };
+        serde_json::to_value(
+            fp_organize::plan::categorize(&store, &req)
+                .unwrap()
+                .into_preview(),
+        )
+        .unwrap()
+    });
+    println!(
+        "    actions={} skippedProjects={}",
+        v["actionCount"], v["skippedProjects"]
+    );
+    // Faster rescans (not shipped): a rescan must still stat every file
+    // (an edit in place doesn't change its folder's modified time), so
+    // skipping folders could only save the directory reads. Compare a full
+    // walk with metadata against reading the directories alone.
+    let root = store
+        .scan_get(&scan_id)
+        .unwrap()
+        .map(|s| s.folder.path)
+        .filter(|p| p.is_dir());
+    if let Some(root) = root {
+        row("RESCAN walk with metadata (no DB)", &mut || {
+            let mut n = 0u64;
+            fp_fs::scan(
+                &root,
+                &Default::default(),
+                &|| false,
+                &mut |_| n += 1,
+                &mut |_| {},
+            )
+            .unwrap();
+            serde_json::json!(n)
+        });
+        row("RESCAN directory reads only", &mut || {
+            fn walk(p: &std::path::Path, n: &mut u64) {
+                let Ok(rd) = std::fs::read_dir(p) else { return };
+                for e in rd.flatten() {
+                    *n += 1;
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        walk(&e.path(), n);
+                    }
+                }
+            }
+            let mut n = 0u64;
+            walk(&root, &mut n);
+            serde_json::json!(n)
         });
     }
     let mut plan_id = String::new();
@@ -361,6 +477,8 @@ fn tabs_bench() {
             dest_folder_id: None,
             conflict_policy: None,
             kinds: None,
+            include_projects: Some(true),
+            ..Default::default()
         };
         let p = fp_organize::plan::categorize(&store, &req)
             .unwrap()
@@ -378,4 +496,121 @@ fn tabs_bench() {
         };
         serde_json::to_value(fp_organize::plan::actions_page(&store, &req).unwrap()).unwrap()
     });
+}
+
+/// Duplicates tab on a real database, opened read-only: the scans are
+/// copied into an in-memory database (nothing is written to the file).
+/// `FP_BENCH_DB=/path/to.db cargo test -p fileporter --release --lib dupes_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn dupes_bench() {
+    use fp_core::dto::*;
+    let Some(db) = std::env::var_os("FP_BENCH_DB") else {
+        return;
+    };
+    let t = Instant::now();
+    let store = Store::open_in_memory().unwrap();
+    store
+        .import_scans_read_only(std::path::Path::new(&db))
+        .unwrap();
+    println!(
+        "DUP import (read-only)          {:>8.1} ms  rss {} MB",
+        t.elapsed().as_secs_f64() * 1e3,
+        rss_mb()
+    );
+    // The biggest scan.
+    let scan_id = store
+        .scans_completed_ids()
+        .unwrap()
+        .into_iter()
+        .max_by_key(|s| store.files_count(s).unwrap())
+        .expect("a completed scan");
+    println!(
+        "DUP scan {scan_id}: {} files",
+        store.files_count(&scan_id).unwrap()
+    );
+    let row = |name: &str, f: &mut dyn FnMut() -> serde_json::Value| {
+        let t = Instant::now();
+        let v = f();
+        println!(
+            "DUP {name:<34} {:>8.1} ms {:>9.1} KB",
+            t.elapsed().as_secs_f64() * 1e3,
+            v.to_string().len() as f64 / 1024.0
+        );
+        v
+    };
+    let list = |f: &dyn Fn(&mut DuplicatesListRequest)| {
+        let mut r = DuplicatesListRequest {
+            scan_id: scan_id.clone(),
+            page: PageRequest {
+                cursor: None,
+                limit: Some(50),
+            },
+            ..Default::default()
+        };
+        f(&mut r);
+        serde_json::to_value(fp_organize::duplicates::page(&store, &r).unwrap()).unwrap()
+    };
+    let p = row("build groups + first page", &mut || list(&|_| {}));
+    println!(
+        "    default view: groups={} files={} counts={}",
+        p["groupCount"], p["fileCount"], p["contextCounts"]
+    );
+    row("page 1 (user, >=64 KB)", &mut || list(&|_| {}));
+    row("page 1 all contexts, all sizes", &mut || {
+        list(&|r| {
+            r.contexts = Some(vec![
+                CopyContext::User,
+                CopyContext::Project,
+                CopyContext::Dependency,
+            ]);
+            r.min_size_bytes = Some(0);
+        })
+    });
+    row("page 300 all contexts, all sizes", &mut || {
+        list(&|r| {
+            r.contexts = Some(vec![
+                CopyContext::User,
+                CopyContext::Project,
+                CopyContext::Dependency,
+            ]);
+            r.min_size_bytes = Some(0);
+            r.page.cursor = Some("o15000".into());
+        })
+    });
+    row("page 1 dependency, newest", &mut || {
+        list(&|r| {
+            r.contexts = Some(vec![CopyContext::Dependency]);
+            r.keep_policy = Some(KeepPolicy::Newest);
+        })
+    });
+    row("page 1 project, shortestPath", &mut || {
+        list(&|r| {
+            r.contexts = Some(vec![CopyContext::Project]);
+            r.keep_policy = Some(KeepPolicy::ShortestPath);
+        })
+    });
+    let r = row("regenerable_folders_list", &mut || {
+        serde_json::to_value(fp_organize::cleanup::regenerable_list(&store, &scan_id).unwrap())
+            .unwrap()
+    });
+    println!(
+        "    folders={} bytes={}",
+        r["items"].as_array().unwrap().len(),
+        r["totalBytes"]
+    );
+    let fr = || FolderDuplicatesListRequest {
+        scan_id: scan_id.clone(),
+        page: PageRequest::default(),
+    };
+    let f = row("folder_duplicates_list (build)", &mut || {
+        serde_json::to_value(fp_organize::cleanup::folder_duplicates_page(&store, &fr()).unwrap())
+            .unwrap()
+    });
+    println!("    sets={} bytes={}", f["setCount"], f["recoverableBytes"]);
+    row("folder_duplicates_list", &mut || {
+        serde_json::to_value(fp_organize::cleanup::folder_duplicates_page(&store, &fr()).unwrap())
+            .unwrap()
+    });
+    println!("DUP rss {} MB", rss_mb());
 }

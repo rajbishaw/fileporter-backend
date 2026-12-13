@@ -3,4 +3,18 @@
 /**
  * `transfer://progress`
  */
-export type TransferProgress = { transferId: string, deviceId: string, bytesDone: number, totalBytes: number, filesDone: number, fileCount: number, bytesPerSecond?: number, currentItem?: string, };
+export type TransferProgress = { transferId: string, deviceId: string, bytesDone: number, totalBytes: number, filesDone: number, fileCount: number, 
+/**
+ * Smoothed speed. Present on every event once any data has moved.
+ */
+bytesPerSecond?: number, 
+/**
+ * Estimated seconds left at the smoothed speed; present with
+ * `bytesPerSecond`.
+ */
+secondsLeft?: number, 
+/**
+ * On a resumed transfer: bytes that were already there when it resumed
+ * (included in `bytesDone`), for "resumed at 60 GB".
+ */
+resumedFromBytes?: number, currentItem?: string, };

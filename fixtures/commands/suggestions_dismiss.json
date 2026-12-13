@@ -1,0 +1,34 @@
+{
+  "command": "suggestions_dismiss",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "suggestionIds": [
+          "sg-3f0c9a5d2b7e41c8a6d09e1f5b2c7a44"
+        ]
+      },
+      "response": {
+        "changed": 1,
+        "dismissedTotal": 7
+      }
+    },
+    {
+      "name": "bad_id",
+      "request": {
+        "suggestionIds": [
+          "file-11"
+        ]
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "That suggestion ID isn't valid.",
+        "retryable": false,
+        "details": {
+          "field": "suggestionIds",
+          "value": "file-11"
+        }
+      }
+    }
+  ]
+}

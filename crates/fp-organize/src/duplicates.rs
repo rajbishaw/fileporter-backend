@@ -2,19 +2,26 @@
 //! remove duplicates while always keeping at least one copy.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fp_core::dto::{
-    ActionKind, ConflictPolicy, DuplicateAction, DuplicateGroup, DuplicatesListRequest,
-    DuplicatesPage, DuplicatesPreviewRequest, OperationStatus, PlanKind, DUPLICATE_GROUP_FILES,
+    ActionKind, ConflictPolicy, ContextCount, CopyContext, DuplicateAction, DuplicateExclusions,
+    DuplicateGroup, DuplicateGroupRef, DuplicateScope, DuplicatesListRequest, DuplicatesPage,
+    DuplicatesPreviewRequest, KeepPolicy, OperationStatus, PlanKind, DUPLICATE_GROUP_FILES,
+    DUPLICATE_MIN_SIZE,
 };
 use fp_core::events::{self as ev, emit, EventSink, OpCompleted, OpPhase, OpProgress};
 use fp_core::AppError;
+use fp_core::ErrorCode;
 use fp_fs::hash::{hash_file, PARTIAL};
+use fp_store::dupes::{DupGroupRow, KeepOrder, ALL_SET};
 use fp_store::files::FileRecord;
 use fp_store::Store;
 use tokio_util::sync::CancellationToken;
 
+use crate::context::{confidence_from, context_from, context_str};
+use crate::dupsets::{ensure_groups, resolve, SetSpec};
 use crate::plan::{completed_scan, Builder, StoredPlan};
 use crate::undo::REVIEW_FOLDER;
 
@@ -42,20 +49,49 @@ pub fn find(
     scan_id: &str,
     token: &CancellationToken,
 ) -> OpCompleted {
-    let result = run_find(store, sink, op, scan_id, token);
+    find_scoped(
+        store,
+        sink,
+        op,
+        scan_id,
+        DuplicateScope::Scan,
+        &DuplicateExclusions::default(),
+        token,
+    )
+}
+
+/// [`find`] in a scope, then build the groups with these exclusions so the
+/// first page is fast. `allFolders` hashes files whose size matches a file
+/// in any granted folder's latest scan.
+pub fn find_scoped(
+    store: &Store,
+    sink: &dyn EventSink,
+    op: &str,
+    scan_id: &str,
+    scope: DuplicateScope,
+    ex: &DuplicateExclusions,
+    token: &CancellationToken,
+) -> OpCompleted {
+    let result = run_find(store, sink, op, scan_id, scope, ex, token);
     let done = match result {
-        Ok((groups, freeable, skipped, cancelled)) => {
+        Ok(((groups, freeable, protected), skipped, cancelled)) => {
             let mut detail = if cancelled {
                 "Duplicate check cancelled. Results from the last finished check are kept."
                     .to_string()
             } else if groups == 0 {
                 "No duplicates found.".to_string()
             } else {
-                format!(
+                let mut d = format!(
                     "Found {groups} group{} of duplicates. {} can be freed.",
                     if groups == 1 { "" } else { "s" },
                     human_bytes(freeable)
-                )
+                );
+                if protected > 0 {
+                    d.push_str(&format!(
+                        " {protected} of them are inside code projects or dependency folders."
+                    ));
+                }
+                d
             };
             if skipped > 0 {
                 detail.push_str(&format!(
@@ -241,16 +277,22 @@ impl Hasher<'_> {
     }
 }
 
-/// (groups, freeable bytes, skipped, cancelled)
+/// ((groups, freeable bytes, groups in projects/dependencies), skipped,
+/// cancelled)
+type FindResult = ((u32, u64, u32), u32, bool);
+
 fn run_find(
     store: &Store,
     sink: &dyn EventSink,
     op: &str,
     scan_id: &str,
+    scope: DuplicateScope,
+    ex: &DuplicateExclusions,
     token: &CancellationToken,
-) -> Result<(u32, u64, u32, bool), AppError> {
-    completed_scan(store, scan_id)?;
-    let sizes = store.dup_sizes(scan_id)?;
+) -> Result<FindResult, AppError> {
+    let spec = resolve(store, scan_id, scope)?;
+    let scan_ids = spec.scan_ids();
+    let sizes = store.dup_sizes_in(&scan_ids)?;
     let mut h = Hasher {
         token,
         skipped: 0,
@@ -280,7 +322,7 @@ fn run_find(
         }
         let wanted = &sizes[start..i];
         let rows =
-            store.dup_candidates_between(scan_id, wanted[0].0, wanted[wanted.len() - 1].0)?;
+            store.dup_candidates_between_in(&scan_ids, wanted[0].0, wanted[wanted.len() - 1].0)?;
         let mut cancelled = false;
         for group in rows.chunk_by(|a, b| a.item.size_bytes == b.item.size_bytes) {
             let size = group[0].item.size_bytes;
@@ -296,52 +338,198 @@ fn run_find(
         // Keep what was hashed even when cancelled: the next check reuses it.
         store.files_set_hashes(&std::mem::take(&mut h.out))?;
         if cancelled {
-            return Ok((0, 0, h.skipped, true));
+            return Ok(((0, 0, 0), h.skipped, true));
         }
     }
     tick(&h, true);
-    store.scan_mark_dupes_checked(scan_id)?;
-    let (groups, _, freeable) = store.dup_totals(scan_id)?;
-    Ok((groups, freeable, h.skipped, false))
+    // Every scan's own candidates were part of this check.
+    for id in &scan_ids {
+        store.scan_mark_dupes_checked(id)?;
+    }
+    if scope == DuplicateScope::AllFolders {
+        store.dup_check_set(ALL_SET, &joined(&scan_ids))?;
+    }
+    ensure_groups(store, &spec, ex)?;
+    let (mut groups, mut freeable, mut protected) = (0, 0, 0);
+    for (ctx, r) in store.dup_group_summary(&spec.key, 0)? {
+        groups += r.groups;
+        freeable += r.bytes;
+        if ctx != "user" {
+            protected += r.groups;
+        }
+    }
+    Ok(((groups, freeable, protected), h.skipped, false))
 }
 
-fn group_dto(size: u64, hash: &str, count: u32, files: Vec<FileRecord>) -> DuplicateGroup {
-    // `dup_group_files` puts the suggested copy first.
-    let keep = files[0].item.id.clone();
+fn joined(ids: &[String]) -> String {
+    let mut v = ids.to_vec();
+    v.sort();
+    v.join(",")
+}
+
+fn group_dto(row: DupGroupRow, files: Vec<FileRecord>) -> DuplicateGroup {
+    let confidence = confidence_from(&row.confidence);
     DuplicateGroup {
-        group_id: format!("dup-{}", &hash[..hash.len().min(16)]),
-        content_hash: hash.to_string(),
-        size_bytes: size,
-        recoverable_bytes: size * (count as u64 - 1),
-        suggested_keep_id: keep,
-        file_count: count,
+        group_id: row.group_id,
+        content_hash: row.hash,
+        size_bytes: row.size,
+        recoverable_bytes: row.recoverable,
+        suggested_keep_id: files[0].item.id.clone(),
+        file_count: row.file_count,
         files: files.into_iter().map(|f| f.item).collect(),
+        context: context_from(&row.context),
+        confidence,
+        reason: row.reason,
+        preselect: confidence == fp_core::dto::DuplicateConfidence::Safe,
+        kept: row.kept,
     }
 }
 
+const ALL_CONTEXTS: [CopyContext; 3] = [
+    CopyContext::User,
+    CopyContext::Project,
+    CopyContext::Dependency,
+];
+
+/// `keepPolicy` as a store ordering. `inFolder` needs `keepFolderPath`:
+/// relative to the requested scan's folder, or absolute inside a folder of
+/// the set.
+fn keep_order<'a>(
+    spec: &'a SetSpec,
+    req: &DuplicatesListRequest,
+    rel_out: &'a mut String,
+) -> Result<KeepOrder<'a>, AppError> {
+    Ok(match req.keep_policy.unwrap_or_default() {
+        KeepPolicy::Oldest => KeepOrder::Oldest,
+        KeepPolicy::Newest => KeepOrder::Newest,
+        KeepPolicy::ShortestPath => KeepOrder::ShortestPath,
+        KeepPolicy::InFolder => {
+            let bad = || {
+                AppError::invalid_input(
+                    "Choose a folder inside the scanned folder to keep copies in.",
+                )
+                .with_details(serde_json::json!({ "field": "keepFolderPath" }))
+            };
+            let raw = req.keep_folder_path.as_deref().map(str::trim).unwrap_or("");
+            if raw.is_empty() {
+                return Err(bad());
+            }
+            let p = Path::new(raw);
+            let (scan_id, rel) = if p.is_absolute() {
+                let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+                spec.scans
+                    .iter()
+                    .filter(|(_, r)| canon.starts_with(r))
+                    .max_by_key(|(_, r)| r.as_os_str().len())
+                    .map(|(s, r)| {
+                        let rel = canon
+                            .strip_prefix(r)
+                            .unwrap_or(Path::new(""))
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        (s.id.as_str(), rel)
+                    })
+                    .ok_or_else(bad)?
+            } else {
+                let rel = raw.replace('\\', "/").trim_matches('/').to_string();
+                if rel.split('/').any(|s| s == "..") {
+                    return Err(bad());
+                }
+                (spec.scans[0].0.id.as_str(), rel)
+            };
+            *rel_out = rel;
+            KeepOrder::InFolder {
+                scan_id,
+                rel: rel_out.as_str(),
+            }
+        }
+    })
+}
+
 /// One page of duplicate groups from the last finished check, most space to
-/// free first, with totals for all groups. Each group lists at most
-/// [`DUPLICATE_GROUP_FILES`] files (the suggested copy first).
+/// free first, with totals for the filtered groups. Each group lists at most
+/// [`DUPLICATE_GROUP_FILES`] files (the suggested copy first). No
+/// exclusions; the app uses [`page_with`].
 pub fn page(store: &Store, req: &DuplicatesListRequest) -> Result<DuplicatesPage, AppError> {
-    completed_scan(store, &req.scan_id)?;
+    page_with(store, req, &DuplicateExclusions::default())
+}
+
+/// [`page`] with the user's exclusions.
+pub fn page_with(
+    store: &Store,
+    req: &DuplicatesListRequest,
+    ex: &DuplicateExclusions,
+) -> Result<DuplicatesPage, AppError> {
+    let scope = req.scope.unwrap_or_default();
+    let spec = resolve(store, &req.scan_id, scope)?;
     let offset = fp_store::files::parse_cursor(req.page.cursor.as_deref())?;
     let limit = req
         .page
         .limit
         .unwrap_or(GROUPS_PAGE)
         .clamp(1, GROUPS_PAGE_MAX);
-    let (group_count, file_count, recoverable_bytes) = store.dup_totals(&req.scan_id)?;
-    let keys = store.dup_group_keys(&req.scan_id, offset, limit)?;
-    let mut items = Vec::with_capacity(keys.len());
-    for (size, hash, count) in keys {
-        let files = store.dup_group_files(
-            &req.scan_id,
-            size,
-            &hash,
+    let mut rel = String::new();
+    let order = keep_order(&spec, req, &mut rel)?;
+    ensure_groups(store, &spec, ex)?;
+
+    let mut contexts: Vec<CopyContext> = req
+        .contexts
+        .clone()
+        .unwrap_or_else(|| vec![CopyContext::User]);
+    contexts.sort_by_key(|c| ALL_CONTEXTS.iter().position(|x| x == c));
+    contexts.dedup();
+    let ctx_strs: Vec<&str> = contexts.iter().map(|c| context_str(*c)).collect();
+    let min = req.min_size_bytes.unwrap_or(DUPLICATE_MIN_SIZE);
+    let include_kept = req.include_kept.unwrap_or(false);
+
+    let (mut group_count, mut file_count, mut recoverable_bytes) = (0u32, 0u32, 0u64);
+    let (mut kept_group_count, mut small_group_count) = (0u32, 0u32);
+    let mut context_counts: Vec<ContextCount> = ALL_CONTEXTS
+        .iter()
+        .map(|c| ContextCount {
+            context: *c,
+            group_count: 0,
+            file_count: 0,
+            recoverable_bytes: 0,
+        })
+        .collect();
+    for (ctx, r) in store.dup_group_summary(&spec.key, min)? {
+        let chosen = ctx_strs.contains(&ctx.as_str());
+        if r.kept {
+            kept_group_count += r.groups;
+        } else if let Some(c) = context_counts
+            .iter_mut()
+            .find(|c| context_str(c.context) == ctx)
+        {
+            c.group_count += r.groups;
+            c.file_count += r.files;
+            c.recoverable_bytes += r.bytes;
+        }
+        if !chosen || (r.kept && !include_kept) {
+            continue;
+        }
+        if r.big {
+            group_count += r.groups;
+            file_count += r.files;
+            recoverable_bytes += r.bytes;
+        } else {
+            small_group_count += r.groups;
+        }
+    }
+
+    let rows = store.dup_group_rows(&spec.key, &ctx_strs, min, include_kept, offset, limit)?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let files = store.dup_group_members(
+            &spec.key,
+            &row.group_id,
+            order,
             Some(DUPLICATE_GROUP_FILES as u32),
         )?;
         if !files.is_empty() {
-            items.push(group_dto(size, &hash, count, files));
+            items.push(group_dto(row, files));
         }
     }
     let next_cursor = (offset + limit < group_count).then(|| format!("o{}", offset + limit));
@@ -351,18 +539,35 @@ pub fn page(store: &Store, req: &DuplicatesListRequest) -> Result<DuplicatesPage
         group_count,
         file_count,
         recoverable_bytes,
+        checked: checked(store, &spec)?,
+        context_counts,
+        kept_group_count,
+        small_group_count,
     })
 }
 
-/// Every duplicate group with every file, in page order. For tests and small
-/// scans; the UI pages with [`page`].
+/// Whether a duplicate check has finished for the set's scans.
+pub(crate) fn checked(store: &Store, spec: &SetSpec) -> Result<bool, AppError> {
+    Ok(match spec.scope {
+        DuplicateScope::Scan => store.scan_dupes_checked(&spec.key)?,
+        DuplicateScope::AllFolders => store
+            .dup_check_get(ALL_SET)?
+            .is_some_and(|(ids, _)| ids == joined(&spec.scan_ids())),
+    })
+}
+
+/// Every duplicate group of a scan with every file, in page order, whatever
+/// the context, size or kept flag, without exclusions. For tests and small
+/// scans; the UI pages with [`page_with`].
 pub fn list(store: &Store, scan_id: &str) -> Result<Vec<DuplicateGroup>, AppError> {
-    completed_scan(store, scan_id)?;
+    let spec = resolve(store, scan_id, DuplicateScope::Scan)?;
+    ensure_groups(store, &spec, &DuplicateExclusions::default())?;
+    let ctx: Vec<&str> = ALL_CONTEXTS.iter().map(|c| context_str(*c)).collect();
     let mut out = Vec::new();
-    for (size, hash, count) in store.dup_group_keys(scan_id, 0, u32::MAX)? {
-        let files = store.dup_group_files(scan_id, size, &hash, None)?;
+    for row in store.dup_group_rows(&spec.key, &ctx, 0, true, 0, u32::MAX)? {
+        let files = store.dup_group_members(&spec.key, &row.group_id, KeepOrder::Oldest, None)?;
         if !files.is_empty() {
-            out.push(group_dto(size, &hash, count, files));
+            out.push(group_dto(row, files));
         }
     }
     Ok(out)
@@ -371,22 +576,59 @@ pub fn list(store: &Store, scan_id: &str) -> Result<Vec<DuplicateGroup>, AppErro
 const GROUPS_PAGE: u32 = 50;
 const GROUPS_PAGE_MAX: u32 = 200;
 
+/// Keep every copy of a group (`keep`), or stop keeping it. Remembered by
+/// content hash and size, so the group stays kept after a rescan.
+pub fn keep_group(store: &Store, req: &DuplicateGroupRef, keep: bool) -> Result<(), AppError> {
+    completed_scan(store, &req.scan_id)?;
+    let row = match store.dup_group_get(&req.scan_id, &req.group_id)? {
+        Some(r) => Some(r),
+        None => store.dup_group_get(ALL_SET, &req.group_id)?,
+    };
+    let row = row.ok_or_else(|| {
+        AppError::new(
+            ErrorCode::NotFound,
+            "That duplicate group isn't listed any more. Check for duplicates again.",
+        )
+        .with_details(serde_json::json!({ "groupId": req.group_id }))
+    })?;
+    store.dup_kept_set(&row.hash, row.size, keep)?;
+    Ok(())
+}
+
 /// Plan removing the chosen duplicates. Refuses a plan that would remove
-/// every copy in a group, or files that aren't known duplicates.
+/// every listed copy in a group, or files that aren't listed duplicates.
+/// No exclusions; the app uses [`preview_with`].
 pub fn preview(store: &Store, req: &DuplicatesPreviewRequest) -> Result<StoredPlan, AppError> {
-    let (scan, root) = completed_scan(store, &req.scan_id)?;
+    preview_with(store, req, &DuplicateExclusions::default())
+}
+
+/// [`preview`] with the user's exclusions (excluded files aren't in any
+/// group, so they can't be chosen and don't count as kept copies).
+pub fn preview_with(
+    store: &Store,
+    req: &DuplicatesPreviewRequest,
+    ex: &DuplicateExclusions,
+) -> Result<StoredPlan, AppError> {
+    let spec = resolve(store, &req.scan_id, req.scope.unwrap_or_default())?;
     if req.file_ids.is_empty() {
         return Err(
             AppError::invalid_input("Choose at least one duplicate to remove.")
                 .with_details(serde_json::json!({ "field": "fileIds" })),
         );
     }
+    ensure_groups(store, &spec, ex)?;
     // Only the groups the chosen files belong to, not every group.
-    let groups = store.dup_groups_for_files(&req.scan_id, &req.file_ids)?;
+    let mut groups: Vec<(String, Vec<FileRecord>)> = Vec::new();
+    for gid in store.dup_groups_of_files(&spec.key, &req.file_ids)? {
+        let files = store.dup_group_members(&spec.key, &gid, KeepOrder::Oldest, None)?;
+        if files.len() > 1 {
+            groups.push((gid, files));
+        }
+    }
     let wanted: HashSet<&str> = req.file_ids.iter().map(String::as_str).collect();
     let known: HashSet<&str> = groups
         .iter()
-        .flatten()
+        .flat_map(|(_, g)| g.iter())
         .map(|f| f.item.id.as_str())
         .collect();
     if let Some(bad) = req.file_ids.iter().find(|id| !known.contains(id.as_str())) {
@@ -395,10 +637,22 @@ pub fn preview(store: &Store, req: &DuplicatesPreviewRequest) -> Result<StoredPl
         )
         .with_details(serde_json::json!({ "fileId": bad })));
     }
+    let (scan, root) = &spec.scans[0];
     let mut b = Builder::new(ConflictPolicy::KeepBoth);
     let mut keepers = Vec::new();
+    let mut folders = vec![scan.folder.id.clone()];
     let mut count = 0u32;
-    for g in &groups {
+    let root_of = |f: &FileRecord| -> Result<(String, std::path::PathBuf), AppError> {
+        spec.by_folder(&f.folder_id)
+            .map(|(s, r)| (s.to_string(), r.clone()))
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::PlanStale,
+                    "A folder in this group is no longer available. Check for duplicates again.",
+                )
+            })
+    };
+    for (gid, g) in &groups {
         let chosen: Vec<&FileRecord> = g
             .iter()
             .filter(|f| wanted.contains(f.item.id.as_str()))
@@ -407,26 +661,38 @@ pub fn preview(store: &Store, req: &DuplicatesPreviewRequest) -> Result<StoredPl
             continue;
         }
         if chosen.len() == g.len() {
-            let hash = g[0].content_hash.clone().unwrap_or_default();
-            return Err(AppError::invalid_input("At least one copy in each group must be kept.")
-                .with_details(serde_json::json!({ "groupId": format!("dup-{}", &hash[..hash.len().min(16)]) })));
+            return Err(
+                AppError::invalid_input("At least one copy in each group must be kept.")
+                    .with_details(serde_json::json!({ "groupId": gid })),
+            );
         }
         for f in g.iter().filter(|f| !wanted.contains(f.item.id.as_str())) {
-            keepers.push((
-                fp_fs::scan::rel_to_path(&root, &f.rel_path),
-                f.item.size_bytes,
-            ));
+            let (_, r) = root_of(f)?;
+            keepers.push((fp_fs::scan::rel_to_path(&r, &f.rel_path), f.item.size_bytes));
         }
         for f in chosen {
-            let src = fp_fs::scan::rel_to_path(&root, &f.rel_path);
+            let (sid, r) = root_of(f)?;
+            if sid != scan.id && !b.extra_scans.iter().any(|(s, _)| *s == sid) {
+                b.extra_scans.push((sid, r.clone()));
+                folders.push(f.folder_id.clone());
+            }
+            let src = fp_fs::scan::rel_to_path(&r, &f.rel_path);
             match req.action {
                 DuplicateAction::Trash => b.add(f, ActionKind::Trash, src, None),
                 DuplicateAction::MoveToReview => {
-                    let dst = root.join(REVIEW_FOLDER).join(&f.item.name);
+                    let dst = r.join(REVIEW_FOLDER).join(&f.item.name);
                     b.add(f, ActionKind::Move, src, Some(dst));
                 }
             }
             count += 1;
+        }
+    }
+    // Kept copies in other folders must stay granted too.
+    for (p, _) in &keepers {
+        if let Some((s, _)) = spec.scans.iter().find(|(_, r)| p.starts_with(r)) {
+            if !folders.contains(&s.folder.id) {
+                folders.push(s.folder.id.clone());
+            }
         }
     }
     let n = |n: u32| format!("{n} duplicate{}", if n == 1 { "" } else { "s" });
@@ -442,9 +708,9 @@ pub fn preview(store: &Store, req: &DuplicatesPreviewRequest) -> Result<StoredPl
         PlanKind::Duplicates,
         title,
         verb,
-        vec![scan.folder.id],
+        folders,
         &req.scan_id,
-        root,
+        root.clone(),
         keepers,
     )
 }

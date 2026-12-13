@@ -8,4 +8,9 @@ export type PingResponse = { appVersion: string, contractVersion: string, protoc
 /**
  * `true` once the local database opened and migrated.
  */
-dbReady: boolean, };
+dbReady: boolean, 
+/**
+ * Every command this backend accepts, so the UI can feature-detect
+ * instead of comparing versions. Absent from backends before 0.7.0.
+ */
+commands?: Array<string>, };

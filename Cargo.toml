@@ -28,7 +28,7 @@ serde_json = "1"
 thiserror = "2"
 ts-rs = { version = "12", features = ["serde-json-impl"] }
 uuid = { version = "1", features = ["v4"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "functions"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
 tokio-util = "0.7"
 tracing = "0.1"
@@ -49,6 +49,13 @@ blake3 = "1"
 postcard = { version = "1", features = ["use-std"] }
 keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native"] }
 trash = "5"
+
+# Tabs: folder watching (debounced), local time for daily rules and date
+# folders, free disk space.
+notify-debouncer-mini = "0.7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
 # Build output size. Debug builds keep file:line backtraces for our code but
 # no debug info for dependencies (most of target/ was dependency DWARF).

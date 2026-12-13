@@ -53,6 +53,49 @@
       }
     },
     {
+      "name": "by_date_excluding_projects",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "layout": "date",
+        "excludePaths": [
+          "Work/Clients"
+        ],
+        "includeProjects": false
+      },
+      "response": {
+        "planId": "plan-c41f0a77",
+        "kind": "categorize",
+        "title": "Organize Downloads by date",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "move",
+            "fileId": "file-01",
+            "name": "Q3 Board Deck.pptx",
+            "from": "/Users/alex/Downloads/Work/Q3 Board Deck.pptx",
+            "to": "/Users/alex/Downloads/2026/12 December/Q3 Board Deck.pptx",
+            "sizeBytes": 8400000
+          },
+          {
+            "actionId": "a3",
+            "action": "move",
+            "fileId": "file-05",
+            "name": "team-offsite.mp4",
+            "from": "/Users/alex/Downloads/Video/team-offsite.mp4",
+            "to": "/Users/alex/Downloads/2026/11 November/team-offsite.mp4",
+            "sizeBytes": 412000000
+          }
+        ],
+        "actionCount": 2,
+        "conflictCount": 0,
+        "totalBytes": 420400000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-12T09:40:00Z",
+        "expiresAt": "2026-12-12T10:10:00Z",
+        "skippedProjects": 3
+      }
+    },
+    {
       "name": "nothing_to_move",
       "request": {
         "scanId": "scan-5b10e2d4",

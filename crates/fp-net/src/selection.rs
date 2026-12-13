@@ -14,6 +14,8 @@ pub struct SelFile {
     /// '/'-separated, starting with the top-level item's name.
     pub rel: String,
     pub size: u64,
+    /// Modified time when picked (to notice a change before resuming).
+    pub mtime: Option<std::time::SystemTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +58,7 @@ impl Selection {
                         abs: root.clone(),
                         rel: name,
                         size: meta.len(),
+                        mtime: meta.modified().ok(),
                     }],
                 );
             } else if meta.is_dir() {
@@ -74,6 +77,7 @@ impl Selection {
                         abs: entry.path().to_path_buf(),
                         rel: rel_of(&name, root, entry.path()),
                         size: m.len(),
+                        mtime: m.modified().ok(),
                     });
                 }
                 sel.push_item(name, true, files);

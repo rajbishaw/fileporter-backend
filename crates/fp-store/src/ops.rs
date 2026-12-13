@@ -2,9 +2,11 @@
 //! (every file change, written before it happens).
 
 use fp_core::dto::{
-    ActionKind, ItemOutcome, OperationKind, OperationStatus, PageRequest, PlanKind,
+    ActionKind, HistoryListRequest, ItemOutcome, LifetimeTotals, OperationKind, OperationStatus,
+    PageRequest, PlanKind,
 };
 use rusqlite::{params, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 
 use crate::files::parse_cursor;
 use crate::{Store, StoreResult};
@@ -58,6 +60,27 @@ pub struct JournalRow {
     pub error_code: Option<String>,
 }
 
+impl JournalRow {
+    /// Whether row `i` of an operation's rows (ordered by `seq`) counts as a
+    /// user-visible item. Same rule as [`Store::journal_counts`].
+    pub fn is_item(rows: &[JournalRow], i: usize) -> bool {
+        let r = &rows[i];
+        match r.action {
+            ActionKind::Archive => false,
+            ActionKind::Trash => !i.checked_sub(1).is_some_and(|p| {
+                let p = &rows[p];
+                p.seq + 1 == r.seq
+                    && matches!(
+                        p.action,
+                        ActionKind::Move | ActionKind::Copy | ActionKind::Rename
+                    )
+                    && p.dst.as_deref() == Some(r.src.as_str())
+            }),
+            _ => true,
+        }
+    }
+}
+
 /// One page of operations and the cursor for the next.
 pub type OpPage = (Vec<OperationRecord>, Option<String>);
 
@@ -90,9 +113,13 @@ fn journal_from_row(r: &Row<'_>) -> rusqlite::Result<JournalRow> {
     })
 }
 
-/// Per-operation counts (see `journal_counts`). Trash rows that belong to a
-/// Replace aren't counted as items.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Per-operation counts (see `journal_counts`). A trash row that belongs to a
+/// Replace (it directly follows the move/copy/rename whose destination it
+/// cleared) and `archive` rows aren't counted as items; every other row is.
+/// Pruned operations keep these (with `done_rows` 0) in
+/// `operations.pruned_totals`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct JournalCounts {
     pub items: u32,
     pub succeeded: u32,
@@ -100,6 +127,49 @@ pub struct JournalCounts {
     pub skipped: u32,
     /// Rows of any action still `done` (what an undo would reverse).
     pub done_rows: u32,
+}
+
+/// What a pruned operation keeps: its counts and its part of the lifetime
+/// totals.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct PrunedTotals {
+    counts: JournalCounts,
+    bytes_freed: u64,
+    duplicates_removed: u32,
+    files_organised: u32,
+}
+
+/// A trash row that made room for a Replace: the change just before it put
+/// a file where this one was. `j` is the trash row.
+const REPLACE_TRASH: &str = "EXISTS (SELECT 1 FROM journal c WHERE c.operation_id = j.operation_id
+    AND c.seq = j.seq - 1 AND c.action <> 'trash' AND c.dst_path = j.src_path)";
+
+/// Lifetime contributions of journal rows, grouped by operation (`j`
+/// joined to `o`). Undone rows have status `undone` and don't count.
+fn lifetime_sql(cond: &str) -> String {
+    format!(
+        "SELECT
+            COALESCE(SUM(CASE WHEN j.action = 'trash' AND j.status = 'done' THEN j.size_bytes END), 0),
+            COALESCE(SUM(o.kind = 'duplicates' AND j.status = 'done'
+                AND (j.action = 'move' OR (j.action = 'trash' AND NOT {REPLACE_TRASH}))), 0),
+            COALESCE(SUM(o.kind IN ('categorize', 'rule') AND j.status = 'done'
+                AND j.action IN ('move', 'rename', 'copy')), 0)
+         FROM journal j JOIN operations o ON o.id = j.operation_id
+         WHERE o.kind NOT IN ('undo', 'scan') AND {cond}"
+    )
+}
+
+/// `%` and `_` match themselves in a LIKE with `ESCAPE '\\'`.
+fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 impl Store {
@@ -131,6 +201,24 @@ impl Store {
                 },
             )
             .optional()?)
+    }
+
+    /// Replace an open plan's payload (it gained a field after saving).
+    pub fn plan_update_payload(&self, id: &str, payload: &str) -> StoreResult<()> {
+        self.conn().execute(
+            "UPDATE plans SET payload = ?2 WHERE id = ?1 AND status = 'open'",
+            params![id, payload],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a plan expired (a newer automatic suggestion replaced it).
+    pub fn plan_expire(&self, id: &str) -> StoreResult<()> {
+        self.conn().execute(
+            "UPDATE plans SET status = 'expired' WHERE id = ?1 AND status = 'open'",
+            params![id],
+        )?;
+        Ok(())
     }
 
     /// Mark a plan applied. Returns false if it wasn't open (already applied
@@ -211,18 +299,76 @@ impl Store {
         &self,
         page: &PageRequest,
     ) -> StoreResult<Result<OpPage, fp_core::AppError>> {
+        self.operations_filtered(&HistoryListRequest {
+            page: page.clone(),
+            ..Default::default()
+        })
+    }
+
+    /// `operations_list` with History's filters (all optional, combined).
+    pub fn operations_filtered(
+        &self,
+        req: &HistoryListRequest,
+    ) -> StoreResult<Result<OpPage, fp_core::AppError>> {
+        let page = &req.page;
         let offset = match parse_cursor(page.cursor.as_deref()) {
             Ok(o) => o,
             Err(e) => return Ok(Err(e)),
         };
+        for t in [&req.from, &req.to].into_iter().flatten() {
+            if fp_core::time::parse(t).is_none() {
+                return Ok(Err(fp_core::AppError::invalid_input(
+                    "Dates must look like 2026-03-01T00:00:00Z.",
+                )));
+            }
+        }
         let limit = page.limit.unwrap_or(50).clamp(1, 500);
+        let mut cond = vec!["kind != 'scan'".to_string()];
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut arg = |sql: &str, v: String, cond: &mut Vec<String>| {
+            args.push(v.into());
+            cond.push(sql.replace('?', &format!("?{}", args.len())));
+        };
+        if let Some(k) = &req.kind {
+            arg("kind = ?", enum_str(k), &mut cond);
+        }
+        if let Some(st) = &req.status {
+            arg("status = ?", enum_str(st), &mut cond);
+        }
+        // Timestamps are all UTC RFC 3339 with whole seconds, so text order
+        // is time order; normalise the bounds the same way.
+        let norm = |t: &str| fp_core::time::parse(t).map(fp_core::time::to_rfc3339);
+        if let Some(t) = req.from.as_deref().and_then(norm) {
+            arg("started_at >= ?", t, &mut cond);
+        }
+        if let Some(t) = req.to.as_deref().and_then(norm) {
+            arg("started_at < ?", t, &mut cond);
+        }
+        if let Some(q) = req
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            arg(
+                "title LIKE ? ESCAPE '\\'",
+                format!("%{}%", like_escape(q)),
+                &mut cond,
+            );
+        }
+        args.push((limit as i64 + 1).into());
+        args.push((offset as i64).into());
+        let n = args.len();
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {OP_COLS} FROM operations WHERE kind != 'scan'
-             ORDER BY started_at DESC, rowid DESC LIMIT ?1 OFFSET ?2"
+            "SELECT {OP_COLS} FROM operations WHERE {}
+             ORDER BY started_at DESC, rowid DESC LIMIT ?{} OFFSET ?{}",
+            cond.join(" AND "),
+            n - 1,
+            n
         ))?;
         let mut items = stmt
-            .query_map(params![limit + 1, offset], op_from_row)?
+            .query_map(rusqlite::params_from_iter(args), op_from_row)?
             .collect::<Result<Vec<_>, _>>()?;
         let next_cursor = (items.len() > limit as usize).then(|| {
             items.truncate(limit as usize);
@@ -273,6 +419,29 @@ impl Store {
         Ok(())
     }
 
+    /// Record a row's final size (an archive's zip is only known once
+    /// written).
+    pub fn journal_set_size(&self, op: &str, seq: u32, size: u64) -> StoreResult<()> {
+        self.conn().execute(
+            "UPDATE journal SET size_bytes = ?3 WHERE operation_id = ?1 AND seq = ?2",
+            params![op, seq, size as i64],
+        )?;
+        Ok(())
+    }
+
+    /// One journal row by `seq`.
+    pub fn journal_row(&self, op: &str, seq: u32) -> StoreResult<Option<JournalRow>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT seq, action, src_path, dst_path, size_bytes, mtime, status, error_code
+                 FROM journal WHERE operation_id = ?1 AND seq = ?2",
+                params![op, seq],
+                journal_from_row,
+            )
+            .optional()?)
+    }
+
     pub fn journal_rows(&self, op: &str) -> StoreResult<Vec<JournalRow>> {
         let conn = self.conn();
         let mut stmt = conn.prepare(
@@ -298,16 +467,29 @@ impl Store {
         Ok(rows)
     }
 
-    /// Counts for an operation's summary, without loading its rows.
+    /// Counts for an operation's summary, without loading its rows. A
+    /// pruned operation answers from the counts it kept.
     pub fn journal_counts(&self, op: &str) -> StoreResult<JournalCounts> {
+        if let Some(t) = self.pruned_totals(op)? {
+            return Ok(t.counts);
+        }
         Ok(self.conn().query_row(
-            "SELECT
-                COALESCE(SUM(action <> 'trash'), 0),
-                COALESCE(SUM(action <> 'trash' AND status IN ('done', 'undone')), 0),
-                COALESCE(SUM(action <> 'trash' AND status = 'failed'), 0),
-                COALESCE(SUM(action <> 'trash' AND status = 'skipped'), 0),
+            "WITH j AS (
+                SELECT j.status,
+                       NOT (j.action = 'archive'
+                            OR (j.action = 'trash' AND EXISTS (
+                                SELECT 1 FROM journal p
+                                 WHERE p.operation_id = j.operation_id AND p.seq = j.seq - 1
+                                   AND p.action IN ('move', 'copy', 'rename')
+                                   AND p.dst_path = j.src_path))) AS item
+                  FROM journal j WHERE j.operation_id = ?1)
+             SELECT
+                COALESCE(SUM(item), 0),
+                COALESCE(SUM(item AND status IN ('done', 'undone')), 0),
+                COALESCE(SUM(item AND status = 'failed'), 0),
+                COALESCE(SUM(item AND status = 'skipped'), 0),
                 COALESCE(SUM(status = 'done'), 0)
-             FROM journal WHERE operation_id = ?1",
+             FROM j",
             params![op],
             |r| {
                 Ok(JournalCounts {
@@ -319,6 +501,137 @@ impl Store {
                 })
             },
         )?)
+    }
+
+    fn pruned_totals(&self, op: &str) -> StoreResult<Option<PrunedTotals>> {
+        let raw: Option<String> = self
+            .conn()
+            .query_row(
+                "SELECT pruned_totals FROM operations WHERE id = ?1 AND pruned_at IS NOT NULL",
+                params![op],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw.map(|r| serde_json::from_str(&r).unwrap_or_default()))
+    }
+
+    /// Whether History clean-up removed this operation's journal.
+    pub fn operation_pruned(&self, op: &str) -> StoreResult<bool> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT pruned_at IS NOT NULL FROM operations WHERE id = ?1",
+                params![op],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    /// Mark these rows of an operation `undone` (they were put back).
+    pub fn journal_mark_undone(&self, op: &str, seqs: &[u32]) -> StoreResult<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE journal SET status = 'undone' WHERE operation_id = ?1 AND seq = ?2 AND status = 'done'",
+            )?;
+            for s in seqs {
+                stmt.execute(params![op, s])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Remove the journal of finished operations that started before
+    /// `cutoff`, keeping their counts. Undo of those is no longer possible.
+    /// Returns how many operations were pruned.
+    pub fn history_prune(&self, cutoff: &str) -> StoreResult<u32> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM operations WHERE pruned_at IS NULL AND kind != 'scan'
+                   AND status != 'running' AND started_at < ?1",
+            )?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        let now = fp_core::time::now();
+        for id in &ids {
+            let mut counts: JournalCounts = tx.query_row(
+                "SELECT
+                    COALESCE(SUM(action <> 'trash'), 0),
+                    COALESCE(SUM(action <> 'trash' AND status IN ('done', 'undone')), 0),
+                    COALESCE(SUM(action <> 'trash' AND status = 'failed'), 0),
+                    COALESCE(SUM(action <> 'trash' AND status = 'skipped'), 0)
+                 FROM journal WHERE operation_id = ?1",
+                params![id],
+                |r| {
+                    Ok(JournalCounts {
+                        items: r.get(0)?,
+                        succeeded: r.get(1)?,
+                        failed: r.get(2)?,
+                        skipped: r.get(3)?,
+                        done_rows: 0,
+                    })
+                },
+            )?;
+            counts.done_rows = 0;
+            let (bytes, dups, organised): (i64, i64, i64) =
+                tx.query_row(&lifetime_sql("o.id = ?1"), params![id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            let kept = PrunedTotals {
+                counts,
+                bytes_freed: bytes.max(0) as u64,
+                duplicates_removed: dups.clamp(0, u32::MAX as i64) as u32,
+                files_organised: organised.clamp(0, u32::MAX as i64) as u32,
+            };
+            tx.execute(
+                "UPDATE operations SET pruned_at = ?2, pruned_totals = ?3 WHERE id = ?1",
+                params![id, now, serde_json::to_string(&kept).unwrap_or_default()],
+            )?;
+            tx.execute("DELETE FROM journal WHERE operation_id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        drop(conn);
+        if !ids.is_empty() {
+            self.compact();
+        }
+        Ok(ids.len() as u32)
+    }
+
+    /// Space freed, duplicates removed and files organised so far.
+    pub fn lifetime_totals(&self) -> StoreResult<LifetimeTotals> {
+        let conn = self.conn();
+        let (bytes, dups, organised): (i64, i64, i64) =
+            conn.query_row(&lifetime_sql("o.pruned_at IS NULL"), [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        let mut t = LifetimeTotals {
+            bytes_freed: bytes.max(0) as u64,
+            duplicates_removed: dups.clamp(0, u32::MAX as i64) as u32,
+            files_organised: organised.clamp(0, u32::MAX as i64) as u32,
+        };
+        let mut stmt = conn.prepare(
+            "SELECT pruned_totals FROM operations WHERE pruned_at IS NOT NULL
+               AND kind NOT IN ('undo', 'scan') AND pruned_totals IS NOT NULL",
+        )?;
+        let kept = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for raw in kept {
+            let p: PrunedTotals = serde_json::from_str(&raw).unwrap_or_default();
+            t.bytes_freed = t.bytes_freed.saturating_add(p.bytes_freed);
+            t.duplicates_removed = t.duplicates_removed.saturating_add(p.duplicates_removed);
+            t.files_organised = t.files_organised.saturating_add(p.files_organised);
+        }
+        Ok(t)
     }
 
     /// Operations left `running` by a crash or forced quit, with their
@@ -402,5 +715,193 @@ mod tests {
         let list = s.operations_list(&PageRequest::default()).unwrap().unwrap();
         assert_eq!(list.0[0].id, "op-b", "same second: newest insert first");
         assert_eq!(s.operation_get("op-a").unwrap().unwrap().detail, "1 moved.");
+    }
+
+    fn row(seq: u32, action: ActionKind, src: &str, dst: Option<&str>, size: u64) -> JournalRow {
+        JournalRow {
+            seq,
+            action,
+            src: src.into(),
+            dst: dst.map(Into::into),
+            size,
+            mtime: None,
+            status: ItemOutcome::Done,
+            error_code: None,
+        }
+    }
+
+    #[test]
+    fn filters_prune_and_lifetime_totals() {
+        let s = Store::open_in_memory().unwrap();
+        let mut a = op("op-old", "2026-01-01T00:00:00Z");
+        a.title = "Organize Downloads".into();
+        a.status = OperationStatus::Completed;
+        s.operation_insert(&a).unwrap();
+        // Move, then a Replace (move + trash of what was there).
+        s.journal_begin(
+            "op-old",
+            &row(0, ActionKind::Move, "/d/a", Some("/d/Documents/a"), 10),
+        )
+        .unwrap();
+        s.journal_begin(
+            "op-old",
+            &row(1, ActionKind::Move, "/d/b", Some("/d/Documents/b"), 20),
+        )
+        .unwrap();
+        s.journal_begin(
+            "op-old",
+            &row(2, ActionKind::Trash, "/d/Documents/b", None, 7),
+        )
+        .unwrap();
+        let mut d = op("op-dup", "2026-02-01T00:00:00Z");
+        d.kind = OperationKind::Duplicates;
+        d.title = "Remove 2 duplicates (50%_off)".into();
+        d.status = OperationStatus::Completed;
+        s.operation_insert(&d).unwrap();
+        s.journal_begin(
+            "op-dup",
+            &row(0, ActionKind::Trash, "/d/x copy", Some("/T/x"), 100),
+        )
+        .unwrap();
+        s.journal_begin(
+            "op-dup",
+            &row(1, ActionKind::Trash, "/d/y copy", Some("/T/y"), 50),
+        )
+        .unwrap();
+        s.journal_mark_undone("op-dup", &[1]).unwrap();
+
+        let filtered = |req: HistoryListRequest| {
+            s.operations_filtered(&req)
+                .unwrap()
+                .unwrap()
+                .0
+                .into_iter()
+                .map(|o| o.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            filtered(HistoryListRequest {
+                kind: Some(OperationKind::Duplicates),
+                ..Default::default()
+            }),
+            ["op-dup"]
+        );
+        assert_eq!(
+            filtered(HistoryListRequest {
+                query: Some("downloads".into()),
+                ..Default::default()
+            }),
+            ["op-old"],
+            "case-insensitive title search"
+        );
+        assert_eq!(
+            filtered(HistoryListRequest {
+                query: Some("50%_".into()),
+                ..Default::default()
+            }),
+            ["op-dup"],
+            "% and _ are literal"
+        );
+        assert_eq!(
+            filtered(HistoryListRequest {
+                from: Some("2026-01-15T00:00:00Z".into()),
+                to: Some("2026-03-01T00:00:00+01:00".into()),
+                status: Some(OperationStatus::Completed),
+                ..Default::default()
+            }),
+            ["op-dup"]
+        );
+        assert!(s
+            .operations_filtered(&HistoryListRequest {
+                from: Some("yesterday".into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .is_err());
+
+        let before = s.lifetime_totals().unwrap();
+        assert_eq!(
+            before,
+            LifetimeTotals {
+                bytes_freed: 107,
+                duplicates_removed: 1,
+                files_organised: 2,
+            },
+            "undone rows and Replace trash don't count as duplicates"
+        );
+        let counts = s.journal_counts("op-old").unwrap();
+        assert_eq!(
+            (counts.items, counts.succeeded, counts.done_rows),
+            (2, 2, 3)
+        );
+
+        assert_eq!(s.history_prune("2026-01-15T00:00:00Z").unwrap(), 1);
+        assert!(s.operation_pruned("op-old").unwrap());
+        assert!(!s.operation_pruned("op-dup").unwrap());
+        assert!(s.journal_rows("op-old").unwrap().is_empty());
+        let kept = s.journal_counts("op-old").unwrap();
+        assert_eq!((kept.items, kept.succeeded, kept.done_rows), (2, 2, 0));
+        assert_eq!(
+            s.lifetime_totals().unwrap(),
+            before,
+            "pruning keeps the totals"
+        );
+        assert_eq!(s.history_prune("2026-01-15T00:00:00Z").unwrap(), 0);
+    }
+
+    #[test]
+    fn counts_trash_only_ops_and_skip_replace_trash() {
+        let s = Store::open_in_memory().unwrap();
+        let row = |seq, action, src: &str, dst: Option<&str>, status| JournalRow {
+            seq,
+            action,
+            src: src.into(),
+            dst: dst.map(Into::into),
+            size: 1,
+            mtime: None,
+            status,
+            error_code: None,
+        };
+        // Duplicates sent to the Trash: every row is an item.
+        s.operation_insert(&op("op-t", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        for (i, st) in [ItemOutcome::Done, ItemOutcome::Done, ItemOutcome::Failed]
+            .into_iter()
+            .enumerate()
+        {
+            s.journal_begin(
+                "op-t",
+                &row(i as u32, ActionKind::Trash, &format!("/d/{i}"), None, st),
+            )
+            .unwrap();
+        }
+        let c = s.journal_counts("op-t").unwrap();
+        assert_eq!((c.items, c.succeeded, c.failed), (3, 2, 1));
+
+        // A Replace: the trash row that cleared the destination isn't an item,
+        // but a later unrelated trash row is.
+        s.operation_insert(&op("op-r", "2026-01-01T00:00:00Z"))
+            .unwrap();
+        let rows = [
+            row(0, ActionKind::Move, "/a/x", Some("/b/x"), ItemOutcome::Done),
+            row(1, ActionKind::Trash, "/b/x", None, ItemOutcome::Done),
+            row(2, ActionKind::Trash, "/a/y", None, ItemOutcome::Done),
+            row(
+                3,
+                ActionKind::Archive,
+                "/a/z",
+                Some("/a/z.zip"),
+                ItemOutcome::Done,
+            ),
+        ];
+        for r in &rows {
+            s.journal_begin("op-r", r).unwrap();
+        }
+        let c = s.journal_counts("op-r").unwrap();
+        assert_eq!((c.items, c.succeeded, c.done_rows), (2, 2, 4));
+        let items: Vec<_> = (0..rows.len())
+            .filter(|&i| JournalRow::is_item(&rows, i))
+            .collect();
+        assert_eq!(items, [0, 2], "Rust rule matches the SQL one");
     }
 }

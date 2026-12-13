@@ -8,6 +8,7 @@
           "id": "rule-2",
           "name": "Screenshots to Pictures",
           "enabled": true,
+          "match": "all",
           "conditions": [
             {
               "type": "nameStartsWith",
@@ -22,12 +23,17 @@
             "destination": [
               "Screenshots"
             ]
-          }
+          },
+          "trigger": {
+            "type": "manual"
+          },
+          "order": 1
         },
         {
           "id": "rule-3",
           "name": "Archive old installers",
           "enabled": false,
+          "match": "any",
           "conditions": [
             {
               "type": "extension",
@@ -49,12 +55,17 @@
             "destination": [
               "Old installers"
             ]
-          }
+          },
+          "trigger": {
+            "type": "onChange"
+          },
+          "order": 2
         },
         {
           "id": "rule-4",
           "name": "Date-stamp large videos",
           "enabled": true,
+          "match": "all",
           "conditions": [
             {
               "type": "kind",
@@ -70,7 +81,11 @@
           "action": {
             "type": "rename",
             "pattern": "{date} {name}.{ext}"
-          }
+          },
+          "trigger": {
+            "type": "manual"
+          },
+          "order": 3
         }
       ]
     },

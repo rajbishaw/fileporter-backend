@@ -1,0 +1,36 @@
+{
+  "command": "history_item_thumbnail",
+  "cases": [
+    {
+      "name": "moved_image",
+      "request": {
+        "operationId": "op-7f21",
+        "itemId": "i0"
+      },
+      "response": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="
+    },
+    {
+      "name": "in_trash",
+      "request": {
+        "operationId": "op-7e90",
+        "itemId": "i3"
+      },
+      "response": null
+    },
+    {
+      "name": "bad_item",
+      "request": {
+        "operationId": "op-7f21",
+        "itemId": "x"
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "That item ID isn't valid.",
+        "retryable": false,
+        "details": {
+          "field": "itemId"
+        }
+      }
+    }
+  ]
+}

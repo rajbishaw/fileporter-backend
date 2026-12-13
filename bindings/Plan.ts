@@ -19,4 +19,9 @@ nextActionsCursor?: string, actionCount: number, conflictCount: number, totalByt
 /**
  * `true` if any action replaces an existing file.
  */
-needsReplaceConfirmation: boolean, createdAt: string, expiresAt: string, };
+needsReplaceConfirmation: boolean, createdAt: string, expiresAt: string, 
+/**
+ * `categorize_preview` only: code projects left out (see
+ * `includeProjects`).
+ */
+skippedProjects?: number, };

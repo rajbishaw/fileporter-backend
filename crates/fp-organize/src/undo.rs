@@ -5,6 +5,9 @@
 //! - copies are moved to the Trash;
 //! - files sent to the Trash are put back when the OS told us where they
 //!   went (macOS). Otherwise the user restores them from the Trash.
+//! - an archive's zip goes to the Trash, but only after every original came
+//!   back; an archive whose originals can't all be restored automatically
+//!   isn't undoable at all.
 
 use std::path::{Path, PathBuf};
 
@@ -16,9 +19,12 @@ use fp_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use crate::apply::{
-    finished, journaled_change, journaled_trash, mtime_of, sync_records, Change, Counts, Env, Step,
+    finished, finished_items, journaled_change, journaled_trash, mtime_of, sync_records, Change,
+    Counts, Env, Step,
 };
-use crate::plan::{category_folder, StoredPlan, ALL_KINDS};
+use crate::plan::{
+    category_folder, is_month_folder, is_year_folder, StoredPlan, ALL_KINDS, UNDATED_FOLDER,
+};
 
 /// Folder duplicates are moved to with "Move to review folder".
 pub const REVIEW_FOLDER: &str = "FilePorter Review";
@@ -33,6 +39,37 @@ pub struct UndoCheck {
     pub restores: Vec<JournalRow>,
     /// Files sent to the Trash that must be restored by hand.
     pub unrestorable: u32,
+    /// Zips written by an archive cleanup (moved to the Trash last).
+    pub archives: Vec<JournalRow>,
+    /// Only some files were chosen (`operation_undo { itemIds }`).
+    pub partial: bool,
+}
+
+/// Item ID of a journal row (stable within its operation).
+pub fn item_id(seq: u32) -> String {
+    format!("i{seq}")
+}
+
+pub(crate) fn parse_item_id(id: &str) -> Option<u32> {
+    id.strip_prefix('i')?.parse().ok()
+}
+
+/// Whether row `t` is the trash that made room for the Replace in `c`
+/// (the change just before it put a file where `t`'s file was).
+fn replace_pair(c: &JournalRow, t: &JournalRow) -> bool {
+    t.action == ActionKind::Trash
+        && c.action != ActionKind::Trash
+        && c.seq + 1 == t.seq
+        && c.dst.as_deref() == Some(t.src.as_str())
+}
+
+/// Done rows that can still be put back (trashed files with an unknown
+/// location can't).
+fn restorable(rows: &[JournalRow]) -> usize {
+    rows.iter()
+        .filter(|r| r.status == ItemOutcome::Done)
+        .filter(|r| r.action != ActionKind::Trash || r.dst.is_some())
+        .count()
 }
 
 fn unchanged(p: &Path, size: u64, mtime: &Option<String>) -> bool {
@@ -68,28 +105,85 @@ pub(crate) fn precheck(op: &OperationRecord) -> Result<(), AppError> {
 }
 
 pub fn check(store: &Store, op_id: &str) -> Result<UndoCheck, AppError> {
+    check_items(store, op_id, None)
+}
+
+/// `check` for some files only (`item_ids` from `operation_detail`). A
+/// Replace and the file it sent to the Trash go back together, so choosing
+/// either includes both.
+pub fn check_items(
+    store: &Store,
+    op_id: &str,
+    item_ids: Option<&[String]>,
+) -> Result<UndoCheck, AppError> {
     let op = store
         .operation_get(op_id)?
         .ok_or_else(|| AppError::not_found("That operation isn't in History any more."))?;
     let unavailable = |msg: String| AppError::new(ErrorCode::UndoUnavailable, msg);
     precheck(&op)?;
-    let done: Vec<JournalRow> = store
-        .journal_rows(op_id)?
+    if store.operation_pruned(op_id)? {
+        return Err(unavailable(
+            "History clean-up removed this operation's file-by-file record, so it can't be undone."
+                .into(),
+        ));
+    }
+    let all = store.journal_rows(op_id)?;
+    let chosen: Option<std::collections::HashSet<u32>> = match item_ids {
+        None => None,
+        Some([]) => return Err(AppError::invalid_input("Choose at least one file to undo.")),
+        Some(ids) => {
+            let mut set = std::collections::HashSet::new();
+            for id in ids {
+                let seq = parse_item_id(id)
+                    .filter(|s| all.iter().any(|r| r.seq == *s))
+                    .ok_or_else(|| {
+                        AppError::invalid_input(
+                            "Some chosen files aren't part of this operation. Reload History.",
+                        )
+                    })?;
+                set.insert(seq);
+            }
+            for w in all.windows(2) {
+                if replace_pair(&w[0], &w[1])
+                    && (set.contains(&w[0].seq) || set.contains(&w[1].seq))
+                {
+                    set.insert(w[0].seq);
+                    set.insert(w[1].seq);
+                }
+            }
+            Some(set)
+        }
+    };
+    let partial = chosen.is_some();
+    let done: Vec<JournalRow> = all
         .into_iter()
         .filter(|r| r.status == ItemOutcome::Done)
+        .filter(|r| chosen.as_ref().is_none_or(|c| c.contains(&r.seq)))
         .collect();
+    let (archives, done): (Vec<_>, Vec<_>) = done
+        .into_iter()
+        .partition(|r| r.action == ActionKind::Archive);
     let (trashed, changes): (Vec<_>, Vec<_>) = done
         .into_iter()
-        .partition(|r| r.action == ActionKind::Trash);
+        .partition(|r| matches!(r.action, ActionKind::Trash | ActionKind::TrashFolder));
     let (restores, lost): (Vec<_>, Vec<_>) = trashed.into_iter().partition(|r| r.dst.is_some());
     let unrestorable = lost.len() as u32;
-    if changes.is_empty() && restores.is_empty() {
+    if !archives.is_empty() && unrestorable > 0 {
+        return Err(unavailable(format!(
+            "{} in the Trash and FilePorter doesn't know where, so the zip was kept. Restore {} from the Trash, then remove the zip if you no longer need it.",
+            plural(unrestorable, "is", "are"),
+            if unrestorable == 1 { "it" } else { "them" }
+        )));
+    }
+    if changes.is_empty() && restores.is_empty() && archives.is_empty() {
         return Err(unavailable(if unrestorable > 0 {
             format!(
                 "{} in the Trash. Restore {} from there.",
                 plural(unrestorable, "is", "are"),
                 if unrestorable == 1 { "it" } else { "them" }
             )
+        } else if partial {
+            "The chosen files were already put back or weren't changed.".into()
         } else {
             "Nothing was changed, so there's nothing to undo.".into()
         }));
@@ -116,8 +210,23 @@ pub fn check(store: &Store, op_id: &str) -> Result<UndoCheck, AppError> {
         let at = Path::new(r.dst.as_deref().unwrap_or_default());
         let src_free =
             std::fs::symlink_metadata(&r.src).is_err() || freed.contains(&r.src.as_str());
-        if !std::fs::symlink_metadata(at).is_ok_and(|m| m.len() == r.size) || !src_free {
+        let there = std::fs::symlink_metadata(at).is_ok_and(|m| {
+            if r.action == ActionKind::TrashFolder {
+                m.is_dir()
+            } else {
+                m.len() == r.size
+            }
+        });
+        if !there || !src_free {
             changed += 1;
+        }
+    }
+    for r in &archives {
+        let zip = Path::new(r.dst.as_deref().unwrap_or(&r.src));
+        if !unchanged(zip, r.size, &r.mtime) {
+            return Err(unavailable(
+                "The zip was moved or changed since, so undo won't touch it. Restore the originals from the Trash if you need them.".into(),
+            ));
         }
     }
     if changed > 0 {
@@ -132,6 +241,8 @@ pub fn check(store: &Store, op_id: &str) -> Result<UndoCheck, AppError> {
         changes,
         restores,
         unrestorable,
+        partial,
+        archives,
     })
 }
 
@@ -146,7 +257,16 @@ pub fn undo(
         id: undo_op.to_string(),
         plan_id: None,
         kind: OperationKind::Undo,
-        title: format!("Undo: {}", chk.op.title),
+        title: if chk.partial {
+            let n = chk.changes.len() + chk.restores.len();
+            format!(
+                "Undo {n} file{}: {}",
+                if n == 1 { "" } else { "s" },
+                chk.op.title
+            )
+        } else {
+            format!("Undo: {}", chk.op.title)
+        },
         status: OperationStatus::Running,
         started_at: time::now(),
         finished_at: None,
@@ -172,9 +292,11 @@ pub fn undo(
             "",
         );
     }
-    let total = (chk.changes.len() + chk.restores.len()) as u32;
+    let total = (chk.changes.len() + chk.restores.len() + chk.archives.len()) as u32;
     let (mut seq, mut cancelled, mut i) = (0u32, false, 0u32);
     let mut log: Vec<Change> = Vec::new();
+    // Original rows put back, marked `undone` at the end.
+    let mut reversed: Vec<u32> = Vec::new();
     let mut emptied: Vec<PathBuf> = Vec::new();
     let tally = |step: Step, c: &mut Counts| match step {
         Step::Done(_) => {
@@ -217,8 +339,17 @@ pub fn undo(
         match r.action {
             ActionKind::Copy => {
                 if tally(journaled_trash(env, undo_op, &mut seq, &dst), &mut c) {
+                    reversed.push(r.seq);
                     log.push(Change::Removed(dst.clone()));
                     emptied.push(dst);
+                }
+            }
+            ActionKind::TrashFolder => {
+                if tally(
+                    journaled_move_dir(env, undo_op, &mut seq, &dst, &src, r.size),
+                    &mut c,
+                ) {
+                    log.push(Change::RestoredTree(src));
                 }
             }
             ActionKind::Trash => {
@@ -236,6 +367,7 @@ pub fn undo(
                     ),
                     &mut c,
                 ) {
+                    reversed.push(r.seq);
                     log.push(Change::Restored(src));
                 }
             }
@@ -253,22 +385,48 @@ pub fn undo(
                     ),
                     &mut c,
                 ) {
+                    reversed.push(r.seq);
                     log.push(Change::Moved(dst.clone(), src));
                     emptied.push(dst);
                 }
             }
         }
     }
-    // Remove folders FilePorter created (category / review) if now empty.
+    // The zip goes only once every original is back where it was.
+    let mut zip_kept = false;
+    if !chk.archives.is_empty() {
+        if !cancelled && c.failed == 0 && c.skipped == 0 {
+            for r in &chk.archives {
+                let zip = PathBuf::from(r.dst.as_deref().unwrap_or(&r.src));
+                tally(journaled_trash(env, undo_op, &mut seq, &zip), &mut c);
+            }
+        } else {
+            zip_kept = true;
+        }
+    }
+    // Remove folders FilePorter created (category / date / review) if now
+    // empty; for date folders the year too.
     for p in &emptied {
-        if let Some(parent) = p.parent() {
-            let ours = parent.file_name().is_some_and(|n| {
-                n == REVIEW_FOLDER || ALL_KINDS.iter().any(|k| n == category_folder(*k))
-            });
-            if ours {
-                let _ = std::fs::remove_dir(parent);
+        let Some(parent) = p.parent() else { continue };
+        let name = parent
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ours = name == REVIEW_FOLDER
+            || name == UNDATED_FOLDER
+            || is_month_folder(&name)
+            || ALL_KINDS.iter().any(|k| name == category_folder(*k));
+        if ours && std::fs::remove_dir(parent).is_ok() && is_month_folder(&name) {
+            if let Some(year) = parent.parent().filter(|y| {
+                y.file_name()
+                    .is_some_and(|n| is_year_folder(&n.to_string_lossy()))
+            }) {
+                let _ = std::fs::remove_dir(year);
             }
         }
+    }
+    if let Err(e) = env.store.journal_mark_undone(&chk.op.id, &reversed) {
+        tracing::warn!(error = %e, "undone rows not marked");
     }
     if let Some(sp) = chk
         .op
@@ -280,12 +438,25 @@ pub fn undo(
         sync_records(env.store, &sp, &log);
     }
     let status = crate::apply::final_status(&c, cancelled);
-    if status == OperationStatus::Completed {
-        let _ = env
-            .store
-            .operation_set_status(&chk.op.id, OperationStatus::Undone);
+    // Fully undone once nothing restorable is left; partly once anything
+    // was put back (now or by an earlier partial undo).
+    if let Ok(rows) = env.store.journal_rows(&chk.op.id) {
+        let left = restorable(&rows);
+        let any_undone = rows.iter().any(|r| r.status == ItemOutcome::Undone);
+        let new_status = if left == 0 && (any_undone || status == OperationStatus::Completed) {
+            Some(OperationStatus::Undone)
+        } else if any_undone {
+            Some(OperationStatus::PartiallyUndone)
+        } else {
+            None
+        };
+        if let Some(st) = new_status {
+            let _ = env.store.operation_set_status(&chk.op.id, st);
+        }
     }
-    let note = if chk.unrestorable > 0 && status == OperationStatus::Completed {
+    let note = if zip_kept {
+        " The zip was kept because not every original could be put back.".to_string()
+    } else if chk.unrestorable > 0 && status == OperationStatus::Completed {
         format!(
             " {} still in the Trash.",
             plural(chk.unrestorable, "is", "are")
@@ -293,14 +464,74 @@ pub fn undo(
     } else {
         String::new()
     };
-    finished(
+    let folders = !chk.restores.is_empty()
+        && chk.changes.is_empty()
+        && chk
+            .restores
+            .iter()
+            .all(|r| r.action == ActionKind::TrashFolder);
+    finished_items(
         env,
         undo_op,
         OperationKind::Undo,
         c,
         cancelled,
         status,
+        if folders { "folder" } else { "file" },
         "put back",
         &note,
     )
+}
+
+/// Put a trashed folder back, journalled. Never replaces anything at `dst`.
+fn journaled_move_dir(
+    env: &Env<'_>,
+    op: &str,
+    seq: &mut u32,
+    src: &Path,
+    dst: &Path,
+    size: u64,
+) -> Step {
+    let my_seq = *seq;
+    *seq += 1;
+    let row = JournalRow {
+        seq: my_seq,
+        action: ActionKind::Move,
+        src: src.to_string_lossy().into_owned(),
+        dst: Some(dst.to_string_lossy().into_owned()),
+        size,
+        mtime: None,
+        status: ItemOutcome::Pending,
+        error_code: None,
+    };
+    if let Err(e) = env.store.journal_begin(op, &row) {
+        return Step::Failed(e.into());
+    }
+    match fp_fs::ops::move_dir(src, dst) {
+        Ok(()) => {
+            let d = dst.to_string_lossy().into_owned();
+            let _ = env
+                .store
+                .journal_end(op, my_seq, ItemOutcome::Done, Some(&d), None, None);
+            Step::Done(dst.to_path_buf())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = env
+                .store
+                .journal_end(op, my_seq, ItemOutcome::Skipped, None, None, None);
+            Step::Skipped
+        }
+        Err(e) => {
+            let err = AppError::from_io(&e);
+            let _ = env.store.journal_end(
+                op,
+                my_seq,
+                ItemOutcome::Failed,
+                None,
+                None,
+                Some(err.code.as_str()),
+            );
+            Step::Failed(err)
+        }
+    }
 }

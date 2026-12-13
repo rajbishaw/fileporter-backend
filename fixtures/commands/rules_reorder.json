@@ -1,0 +1,113 @@
+{
+  "command": "rules_reorder",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "ids": [
+          "rule-4",
+          "rule-3",
+          "rule-2"
+        ]
+      },
+      "response": [
+        {
+          "id": "rule-4",
+          "name": "Date-stamp large videos",
+          "enabled": true,
+          "match": "all",
+          "conditions": [
+            {
+              "type": "kind",
+              "values": [
+                "video"
+              ]
+            },
+            {
+              "type": "largerThan",
+              "bytes": 100000000
+            }
+          ],
+          "action": {
+            "type": "rename",
+            "pattern": "{date} {name}.{ext}"
+          },
+          "trigger": {
+            "type": "manual"
+          },
+          "order": 1
+        },
+        {
+          "id": "rule-3",
+          "name": "Archive old installers",
+          "enabled": false,
+          "match": "any",
+          "conditions": [
+            {
+              "type": "extension",
+              "values": [
+                "dmg",
+                "pkg",
+                "exe",
+                "msi"
+              ]
+            },
+            {
+              "type": "olderThan",
+              "days": 30
+            }
+          ],
+          "action": {
+            "type": "move",
+            "destFolderId": "fld-downloads",
+            "destination": [
+              "Old installers"
+            ]
+          },
+          "trigger": {
+            "type": "onChange"
+          },
+          "order": 2
+        },
+        {
+          "id": "rule-2",
+          "name": "Screenshots to Pictures",
+          "enabled": true,
+          "match": "all",
+          "conditions": [
+            {
+              "type": "nameStartsWith",
+              "values": [
+                "Screenshot"
+              ]
+            }
+          ],
+          "action": {
+            "type": "move",
+            "destFolderId": "fld-pictures",
+            "destination": [
+              "Screenshots"
+            ]
+          },
+          "trigger": {
+            "type": "manual"
+          },
+          "order": 3
+        }
+      ]
+    },
+    {
+      "name": "incomplete",
+      "request": {
+        "ids": [
+          "rule-4"
+        ]
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "List every rule exactly once to change their order.",
+        "retryable": false
+      }
+    }
+  ]
+}

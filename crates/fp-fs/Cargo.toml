@@ -14,9 +14,19 @@ thiserror.workspace = true
 tracing.workspace = true
 walkdir.workspace = true
 base64 = "0.23"
+# Archive cleanup: write and verify zips. Deflate only (no AES/bzip2/zstd).
+# Pinned: zip 7.1+ needs Rust 1.88 (workspace MSRV is 1.83).
+zip = { version = "=7.0.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 image = { version = "=0.25.5", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
 tempfile.workspace = true
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSFileManager", "NSString", "NSURL"] }
 

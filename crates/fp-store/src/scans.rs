@@ -184,6 +184,24 @@ impl Store {
         self.summary_where("1 = 1", params![])
     }
 
+    /// Most recent completed scan of one folder.
+    pub fn scan_latest_for(&self, folder_id: &str) -> StoreResult<Option<ScanSummary>> {
+        self.summary_where("s.folder_id = ?1", params![folder_id])
+    }
+
+    /// The watcher saw `count` changed paths in this folder: mark its
+    /// completed and running scans stale. A scan that is still running
+    /// may have walked past the change, so it is marked too.
+    pub fn scans_mark_changed(&self, folder_id: &str, count: u32) -> StoreResult<()> {
+        self.conn().execute(
+            "UPDATE scans SET stale_at = COALESCE(stale_at, ?2),
+                    changed_since_scan = changed_since_scan + ?3
+             WHERE folder_id = ?1 AND status IN ('completed', 'running')",
+            params![folder_id, fp_core::time::now(), count],
+        )?;
+        Ok(())
+    }
+
     fn summary_where(
         &self,
         cond: &str,
@@ -194,7 +212,8 @@ impl Store {
             .query_row(
                 &format!(
                     "SELECT s.id, s.folder_id, f.display_name, s.files_scanned, s.folders_scanned,
-                            s.total_bytes, s.finished_at
+                            s.total_bytes, s.finished_at, s.stale_at IS NOT NULL,
+                            s.changed_since_scan
                      FROM scans s JOIN granted_folders f ON f.id = s.folder_id
                      WHERE s.status = 'completed' AND f.revoked_at IS NULL AND {cond}
                      ORDER BY s.finished_at DESC, s.rowid DESC LIMIT 1"
@@ -209,9 +228,40 @@ impl Store {
                         folders_scanned: r.get(4)?,
                         total_bytes: r.get::<_, i64>(5)? as u64,
                         finished_at: r.get(6)?,
+                        stale: r.get(7)?,
+                        changed_since_scan: r.get::<_, i64>(8)?.clamp(0, u32::MAX as i64) as u32,
                     })
                 },
             )
             .optional()?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changes_mark_the_latest_scan_stale() {
+        let s = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = s.folder_grant(dir.path(), "Docs").unwrap();
+        s.scan_create("scan-1", "op-1", &folder.id, false).unwrap();
+        s.scan_complete("scan-1", ScanCounts::default()).unwrap();
+        let first = s.scan_latest_for(&folder.id).unwrap().unwrap();
+        assert!(!first.stale);
+        assert_eq!(first.changed_since_scan, 0);
+        s.scans_mark_changed(&folder.id, 3).unwrap();
+        s.scans_mark_changed(&folder.id, 2).unwrap();
+        let stale = s.scan_latest().unwrap().unwrap();
+        assert!(stale.stale);
+        assert_eq!(stale.changed_since_scan, 5);
+        // A new scan starts fresh.
+        s.scan_create("scan-2", "op-2", &folder.id, false).unwrap();
+        s.scan_complete("scan-2", ScanCounts::default()).unwrap();
+        let fresh = s.scan_latest_for(&folder.id).unwrap().unwrap();
+        assert_eq!(fresh.scan_id, "scan-2");
+        assert!(!fresh.stale);
+        assert!(s.scan_latest_for("folder-x").unwrap().is_none());
     }
 }

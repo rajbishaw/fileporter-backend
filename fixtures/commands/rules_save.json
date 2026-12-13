@@ -6,6 +6,7 @@
       "request": {
         "name": "Screenshots to Pictures",
         "enabled": true,
+        "match": "all",
         "conditions": [
           {
             "type": "nameStartsWith",
@@ -20,12 +21,18 @@
           "destination": [
             "Screenshots"
           ]
-        }
+        },
+        "trigger": {
+          "type": "daily",
+          "time": "09:30"
+        },
+        "order": 0
       },
       "response": {
         "id": "rule-2",
         "name": "Screenshots to Pictures",
         "enabled": true,
+        "match": "all",
         "conditions": [
           {
             "type": "nameStartsWith",
@@ -40,7 +47,12 @@
           "destination": [
             "Screenshots"
           ]
-        }
+        },
+        "trigger": {
+          "type": "daily",
+          "time": "09:30"
+        },
+        "order": 1
       }
     },
     {
@@ -48,6 +60,7 @@
       "request": {
         "name": "Screenshots to Pictures",
         "enabled": true,
+        "match": "all",
         "conditions": [],
         "action": {
           "type": "move",
@@ -55,7 +68,11 @@
           "destination": [
             "Screenshots"
           ]
-        }
+        },
+        "trigger": {
+          "type": "manual"
+        },
+        "order": 0
       },
       "error": {
         "code": "E_INVALID_INPUT",
@@ -63,6 +80,42 @@
         "retryable": false,
         "details": {
           "field": "conditions"
+        }
+      }
+    },
+    {
+      "name": "bad_daily_time",
+      "request": {
+        "name": "Screenshots to Pictures",
+        "enabled": true,
+        "match": "all",
+        "conditions": [
+          {
+            "type": "nameStartsWith",
+            "values": [
+              "Screenshot"
+            ]
+          }
+        ],
+        "action": {
+          "type": "move",
+          "destFolderId": "fld-pictures",
+          "destination": [
+            "Screenshots"
+          ]
+        },
+        "trigger": {
+          "type": "daily",
+          "time": "25:00"
+        },
+        "order": 0
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Give the daily time as hours and minutes, like 09:30.",
+        "retryable": false,
+        "details": {
+          "field": "trigger"
         }
       }
     }

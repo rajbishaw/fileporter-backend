@@ -87,3 +87,17 @@ pub struct PairRespondRequest {
 pub struct PairingRef {
     pub pairing_id: String,
 }
+
+/// `device_self` response: this computer's own identity and addresses, so
+/// the user can type them into "Add by IP" on the other computer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct DeviceSelf {
+    pub device_id: String,
+    pub name: String,
+    /// Local IP addresses, best first (private IPv4 first), e.g. "192.168.1.24".
+    pub addresses: Vec<String>,
+    /// Port FilePorter listens on.
+    pub port: u16,
+}

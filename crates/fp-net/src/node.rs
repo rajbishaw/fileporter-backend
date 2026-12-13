@@ -10,39 +10,49 @@
 //!   receiving user approves, and only into the folder they chose. Paths in
 //!   an offer are sanitised; files are written to `.fporter-part` and renamed
 //!   only after their BLAKE3 hash matches.
+//! - Resume (protocol 2): only the paired device that started a transfer can
+//!   continue it, by its transfer ID. The receiver hashes the partial file it
+//!   kept and the sender checks that hash against its own file before
+//!   continuing; the whole-file hash is still checked before the rename.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use fp_core::dto::{
-    ConflictPolicy, Device, DeviceState, Os, PairingStarted, PickedItems, TransferDirection,
-    TransferItemSummary, TransferStarted, TransferState, TransferSummary,
+    ConflictPolicy, Device, DeviceSelf, DeviceState, InterruptReason, Os, PairingStarted,
+    PickedItems, TransferDirection, TransferItemSummary, TransferStarted, TransferState,
+    TransferSummary,
 };
 use fp_core::events::{
     self as ev, emit, DeviceEvent, DeviceLost, EventSink, PairIncoming, PairOutcome, PairResult,
     TransferConflict, TransferIncoming, TransferProgress, TransferStateChanged,
 };
-use fp_core::{ids, time, AppError, ErrorCode, PROTOCOL_VERSION};
+use fp_core::{ids, time, AppError, ErrorCode, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use fp_store::devices::DeviceRecord;
+use fp_store::resume::{ResumeRecord, ResumeRole};
+use fp_store::transfers::is_terminal;
 use fp_store::Store;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use tokio_util::sync::CancellationToken;
 
+use crate::awake::AwakeGuard;
 use crate::discovery::{Discovery, Found};
 use crate::identity::{device_id_of, fingerprint_of, Identity};
 use crate::paths::{keep_both_path, move_to_trash, part_path, sanitize_rel};
 use crate::selection::Selection;
 use crate::tls;
 use crate::wire::{
-    read_msg, spawn_reader, write_msg, Hello, Msg, Offer, Purpose, WireError, WireFile, WireItem,
-    CHUNK,
+    read_msg, spawn_reader, spawn_reader_with, write_msg, Hello, Msg, Offer, Purpose, ResumePoint,
+    WireError, WireFile, WireItem, CHUNK,
 };
 
 pub const DEFAULT_PORT: u16 = 47800;
@@ -52,10 +62,61 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 const MAX_FILES: usize = 200_000;
+/// The receiver flushes a partial file and records its length at least this
+/// often, so a crash loses at most this much of it.
+const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
 
 type Stream = TlsStream<TcpStream>;
-type Wr = WriteHalf<Stream>;
 type Rx = mpsc::Receiver<Result<Msg, WireError>>;
+
+/// Timings for heartbeat, resume and cleanup. Defaults match the contract;
+/// tests shorten them.
+#[derive(Debug, Clone)]
+pub struct Tuning {
+    /// How often each side pings during a transfer.
+    pub heartbeat: Duration,
+    /// Silence after which the connection counts as lost.
+    pub silence: Duration,
+    /// First wait before an automatic resume; doubles up to `backoff_max`.
+    pub backoff_first: Duration,
+    pub backoff_max: Duration,
+    /// How long the sender keeps retrying on its own after a drop.
+    pub auto_resume_for: Duration,
+    /// After this long since the receiver approved, resuming asks again.
+    pub reapprove_after: Duration,
+    /// Partial files of an interrupted transfer are deleted after this.
+    pub keep_partial_for: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            heartbeat: Duration::from_secs(5),
+            silence: Duration::from_secs(20),
+            backoff_first: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            auto_resume_for: Duration::from_secs(10 * 60),
+            reapprove_after: Duration::from_secs(24 * 3600),
+            keep_partial_for: Duration::from_secs(7 * 24 * 3600),
+        }
+    }
+}
+
+/// Test-only faults on the sending side. Each fires once.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Cut the connection once this many file bytes went out in a session.
+    DropAfterBytes(u64),
+    /// Cut the connection right after this many files were sent in a session.
+    DropAfterFiles(u32),
+    /// After this many bytes, go silent (no data, no pings) but keep the
+    /// connection open, until the other side gives up.
+    StallAfterBytes(u64),
+}
+
+/// Free bytes for a destination folder (replaceable in tests).
+pub type FreeSpaceFn = dyn Fn(&Path) -> Option<u64> + Send + Sync;
 
 pub struct NodeConfig {
     /// Where the identity lives (the app data folder).
@@ -107,6 +168,32 @@ struct Peer {
     last_seen: String,
 }
 
+/// A transfer task running on this node (sending, receiving, or waiting to
+/// resume).
+struct Running {
+    /// The user cancelled.
+    cancel: CancellationToken,
+    /// Cut the current connection without telling the peer (as a drop).
+    kill: CancellationToken,
+    /// Resume now instead of waiting out the back-off.
+    wake: Arc<Notify>,
+    _awake: Option<AwakeGuard>,
+}
+
+#[derive(Clone)]
+struct Ctl {
+    cancel: CancellationToken,
+    wake: Arc<Notify>,
+}
+
+struct Approval {
+    tx: oneshot::Sender<Decision>,
+    /// Bytes still to arrive, for the free-space check.
+    needed: u64,
+    /// A resumed transfer keeps its original folder.
+    fixed_dest: Option<PathBuf>,
+}
+
 struct PairSlot {
     device_id: String,
     decide: Option<oneshot::Sender<bool>>,
@@ -133,14 +220,22 @@ struct Inner {
     trash: Trash,
     peers: Mutex<HashMap<String, Peer>>,
     pairings: Mutex<HashMap<String, PairSlot>>,
-    approvals: Mutex<HashMap<String, oneshot::Sender<Decision>>>,
+    approvals: Mutex<HashMap<String, Approval>>,
     conflicts: Mutex<HashMap<ConflictKey, oneshot::Sender<(ConflictPolicy, bool)>>>,
-    running: Mutex<HashMap<String, CancellationToken>>,
+    running: Mutex<HashMap<String, Running>>,
     selections: Mutex<HashMap<String, Arc<Selection>>>,
     sent_from: Mutex<HashMap<String, String>>,
     discovery: Mutex<Option<Discovery>>,
     visible: std::sync::atomic::AtomicBool,
     shutdown: CancellationToken,
+    tuning: Mutex<Tuning>,
+    fault: Mutex<Option<Fault>>,
+    /// Behave like a protocol 1 build (tests).
+    legacy: AtomicBool,
+    keep_awake: AtomicBool,
+    bandwidth_kbps: AtomicU32,
+    default_dest: Mutex<Option<PathBuf>>,
+    free_space: Mutex<Arc<FreeSpaceFn>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,33 +291,6 @@ fn from_reject(code: &str, message: String) -> AppError {
     AppError::new(code, message)
 }
 
-async fn put(wr: &mut Wr, m: &Msg, who: &str) -> Result<(), AppError> {
-    write_msg(wr, m).await.map_err(|_| disconnected(who))
-}
-
-/// Write; if the connection is gone, report the reason the peer gave
-/// (e.g. the receiver cancelled) rather than a bare "connection lost".
-async fn put_or_why(wr: &mut Wr, msgs: &mut Rx, m: &Msg, who: &str) -> Result<(), AppError> {
-    if write_msg(wr, m).await.is_ok() {
-        return Ok(());
-    }
-    match timeout(Duration::from_millis(500), msgs.recv()).await {
-        Ok(m) => Err(peer_msg(m, who).err().unwrap_or_else(|| disconnected(who))),
-        Err(_) => Err(disconnected(who)),
-    }
-}
-
-/// After telling the peer why we stopped, keep reading briefly so closing
-/// the socket with unread data doesn't reset the connection and lose the
-/// message.
-async fn linger(wr: &mut Wr, msgs: &mut Rx) {
-    let _ = wr.shutdown().await;
-    let _ = timeout(Duration::from_secs(2), async {
-        while msgs.recv().await.is_some() {}
-    })
-    .await;
-}
-
 struct Session {
     stream: Stream,
     peer_id: String,
@@ -230,6 +298,18 @@ struct Session {
     code: String,
     /// The peer's listening address.
     addr: SocketAddr,
+    /// Protocol version both sides agreed on.
+    protocol: u32,
+    /// A second handle on the socket, to cut it from outside.
+    killer: Option<std::net::TcpStream>,
+}
+
+/// Keep a second handle on the TCP socket so the connection can be cut
+/// while its halves are busy elsewhere.
+fn with_killer(tcp: TcpStream) -> std::io::Result<(TcpStream, Option<std::net::TcpStream>)> {
+    let std = tcp.into_std()?;
+    let killer = std.try_clone().ok();
+    Ok((TcpStream::from_std(std)?, killer))
 }
 
 /// A failure while receiving; `tell_peer` says whether the sender still
@@ -276,6 +356,13 @@ impl Node {
             discovery: Default::default(),
             visible: std::sync::atomic::AtomicBool::new(cfg.discoverable),
             shutdown: CancellationToken::new(),
+            tuning: Mutex::new(Tuning::default()),
+            fault: Mutex::new(None),
+            legacy: AtomicBool::new(false),
+            keep_awake: AtomicBool::new(true),
+            bandwidth_kbps: AtomicU32::new(0),
+            default_dest: Mutex::new(None),
+            free_space: Mutex::new(Arc::new(crate::sys::free_space)),
         }));
 
         let weak = Arc::downgrade(&node.0);
@@ -303,7 +390,93 @@ impl Node {
                 tracing::warn!(error = %e.message, "discovery not started");
             }
         }
+
+        // Delete partial files of transfers interrupted too long ago, now
+        // and then hourly.
+        let weak = Arc::downgrade(&node.0);
+        let stop = node.0.shutdown.clone();
+        tokio::spawn(async move {
+            loop {
+                match weak.upgrade() {
+                    Some(inner) => {
+                        Node(inner).purge_expired();
+                    }
+                    None => break,
+                }
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                }
+            }
+        });
         Ok(node)
+    }
+
+    // ------------------------------------------------------------ options
+
+    /// "Keep this computer awake during transfers". Applies to transfers
+    /// that start after the change.
+    pub fn set_keep_awake(&self, on: bool) {
+        self.0.keep_awake.store(on, Ordering::SeqCst);
+    }
+
+    /// Upload limit in kilobits per second; 0 = none. Applies at once.
+    pub fn set_bandwidth_limit_kbps(&self, kbps: u32) {
+        self.0.bandwidth_kbps.store(kbps, Ordering::SeqCst);
+    }
+
+    /// Default save folder shown on incoming-transfer cards; `None` = Downloads.
+    pub fn set_default_dest(&self, dir: Option<PathBuf>) {
+        *lock(&self.0.default_dest) = dir;
+    }
+
+    fn default_dest(&self) -> PathBuf {
+        lock(&self.0.default_dest)
+            .clone()
+            .unwrap_or_else(|| self.0.downloads_dir.clone())
+    }
+
+    pub fn tuning(&self) -> Tuning {
+        lock(&self.0.tuning).clone()
+    }
+
+    #[doc(hidden)]
+    pub fn set_tuning(&self, t: Tuning) {
+        *lock(&self.0.tuning) = t;
+    }
+
+    #[doc(hidden)]
+    pub fn set_fault(&self, f: Option<Fault>) {
+        *lock(&self.0.fault) = f;
+    }
+
+    /// Talk only protocol 1, exactly like an older build (tests).
+    #[doc(hidden)]
+    pub fn set_legacy_protocol(&self, on: bool) {
+        self.0.legacy.store(on, Ordering::SeqCst);
+    }
+
+    #[doc(hidden)]
+    pub fn set_free_space_provider(&self, f: Arc<FreeSpaceFn>) {
+        *lock(&self.0.free_space) = f;
+    }
+
+    fn max_protocol(&self) -> u32 {
+        if self.0.legacy.load(Ordering::SeqCst) {
+            1
+        } else {
+            PROTOCOL_VERSION
+        }
+    }
+
+    /// This computer's ID, name, addresses and port, for "Add by IP".
+    pub fn device_self(&self) -> DeviceSelf {
+        DeviceSelf {
+            device_id: self.0.id.device_id.clone(),
+            name: self.name(),
+            addresses: crate::sys::local_addresses(),
+            port: self.0.port,
+        }
     }
 
     pub fn device_id(&self) -> &str {
@@ -356,9 +529,9 @@ impl Node {
         emit(self.0.events.as_ref(), name, payload);
     }
 
-    fn hello(&self, purpose: Purpose) -> Msg {
+    fn hello(&self, purpose: Purpose, protocol: u32) -> Msg {
         Msg::Hello(Hello {
-            protocol: PROTOCOL_VERSION,
+            protocol,
             name: self.name(),
             os: Os::current(),
             os_version: self.0.os_version.clone(),
@@ -599,17 +772,38 @@ impl Node {
 
     // ---------------------------------------------------------- connections
 
+    /// Connect with the newest protocol; if an older build refuses it, try
+    /// again with the oldest one still supported.
     async fn connect(
         &self,
         addr: SocketAddr,
         purpose: Purpose,
         who: &str,
     ) -> Result<Session, AppError> {
+        let mine = self.max_protocol();
+        match self.connect_v(addr, purpose, who, mine).await {
+            Err(e) if e.code == ErrorCode::ProtocolMismatch && mine > MIN_PROTOCOL_VERSION => {
+                tracing::info!(%addr, "older FilePorter on the other side; using protocol 1");
+                self.connect_v(addr, purpose, who, MIN_PROTOCOL_VERSION)
+                    .await
+            }
+            r => r,
+        }
+    }
+
+    async fn connect_v(
+        &self,
+        addr: SocketAddr,
+        purpose: Purpose,
+        who: &str,
+        protocol: u32,
+    ) -> Result<Session, AppError> {
         let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
             .await
             .map_err(|_| unreachable_err(who))?
             .map_err(|_| unreachable_err(who))?;
         let _ = tcp.set_nodelay(true);
+        let (tcp, killer) = with_killer(tcp).map_err(|_| unreachable_err(who))?;
         let tls = timeout(
             HANDSHAKE_TIMEOUT,
             self.0.connector.connect(tls::server_name(), tcp),
@@ -635,17 +829,21 @@ impl Node {
             return Err(unreachable_err(who));
         };
         let mut stream: Stream = tls.into();
-        write_msg(&mut stream, &self.hello(purpose))
+        write_msg(&mut stream, &self.hello(purpose, protocol))
             .await
             .map_err(|_| unreachable_err(who))?;
         match timeout(HANDSHAKE_TIMEOUT, read_msg(&mut stream)).await {
-            Ok(Ok(Msg::Hello(h))) if h.protocol == PROTOCOL_VERSION => Ok(Session {
-                stream,
-                peer_id,
-                hello: h,
-                code,
-                addr,
-            }),
+            Ok(Ok(Msg::Hello(h))) if (MIN_PROTOCOL_VERSION..=protocol).contains(&h.protocol) => {
+                Ok(Session {
+                    stream,
+                    peer_id,
+                    protocol: h.protocol,
+                    hello: h,
+                    code,
+                    addr,
+                    killer,
+                })
+            }
             Ok(Ok(Msg::Hello(_))) => Err(mismatch()),
             Ok(Ok(Msg::Reject { code, message })) => Err(from_reject(&code, message)),
             _ => Err(unreachable_err(who)),
@@ -654,6 +852,9 @@ impl Node {
 
     async fn handle_incoming(self, tcp: TcpStream, remote: SocketAddr) {
         let _ = tcp.set_nodelay(true);
+        let Ok((tcp, killer)) = with_killer(tcp) else {
+            return;
+        };
         let tls = match timeout(HANDSHAKE_TIMEOUT, self.0.acceptor.accept(tcp)).await {
             Ok(Ok(t)) => t,
             _ => {
@@ -680,10 +881,19 @@ impl Node {
             Ok(Ok(Msg::Hello(h))) => h,
             _ => return,
         };
-        if hello.protocol != PROTOCOL_VERSION {
+        // Answer with the lower version. A legacy (protocol 1) build accepts
+        // nothing else, as older builds did.
+        let mine = self.max_protocol();
+        let ok = if mine == 1 {
+            hello.protocol == 1
+        } else {
+            hello.protocol >= MIN_PROTOCOL_VERSION
+        };
+        if !ok {
             let _ = write_msg(&mut stream, &reject_msg(&mismatch())).await;
             return;
         }
+        let protocol = hello.protocol.min(mine);
         if peer_id == self.0.id.device_id {
             return;
         }
@@ -697,7 +907,7 @@ impl Node {
                     hello.os_version.clone(),
                     addr,
                 );
-                let _ = write_msg(&mut stream, &self.hello(Purpose::Probe)).await;
+                let _ = write_msg(&mut stream, &self.hello(Purpose::Probe, protocol)).await;
             }
             Purpose::Pair if !self.is_discoverable() => {
                 let e = AppError::new(
@@ -714,7 +924,7 @@ impl Node {
                     hello.os_version.clone(),
                     addr,
                 );
-                if write_msg(&mut stream, &self.hello(Purpose::Pair))
+                if write_msg(&mut stream, &self.hello(Purpose::Pair, protocol))
                     .await
                     .is_err()
                 {
@@ -747,6 +957,8 @@ impl Node {
                         hello,
                         code,
                         addr,
+                        protocol,
+                        killer,
                     },
                     pid,
                     rx,
@@ -756,7 +968,7 @@ impl Node {
             }
             Purpose::Transfer => match self.0.store.device_get(&peer_id).ok().flatten() {
                 Some(dev) => {
-                    if write_msg(&mut stream, &self.hello(Purpose::Transfer))
+                    if write_msg(&mut stream, &self.hello(Purpose::Transfer, protocol))
                         .await
                         .is_ok()
                     {
@@ -767,7 +979,16 @@ impl Node {
                             hello.os_version.clone(),
                             addr,
                         );
-                        self.run_receive(stream, dev).await;
+                        let sess = Session {
+                            stream,
+                            peer_id,
+                            hello,
+                            code,
+                            addr,
+                            protocol,
+                            killer,
+                        };
+                        self.run_receive(sess, dev).await;
                     }
                 }
                 None => {
@@ -949,10 +1170,41 @@ impl Node {
 
     // ------------------------------------------------------- transfer state
 
-    fn track(&self, tid: &str) -> CancellationToken {
-        let t = CancellationToken::new();
-        lock(&self.0.running).insert(tid.to_string(), t.clone());
-        t
+    fn track(&self, tid: &str) -> Ctl {
+        let ctl = Ctl {
+            cancel: CancellationToken::new(),
+            wake: Arc::new(Notify::new()),
+        };
+        let awake = self
+            .0
+            .keep_awake
+            .load(Ordering::SeqCst)
+            .then(AwakeGuard::acquire);
+        lock(&self.0.running).insert(
+            tid.to_string(),
+            Running {
+                cancel: ctl.cancel.clone(),
+                kill: CancellationToken::new(),
+                wake: ctl.wake.clone(),
+                _awake: awake,
+            },
+        );
+        ctl
+    }
+
+    /// The token that cuts this transfer's current connection.
+    fn set_kill(&self, tid: &str, kill: CancellationToken) {
+        if let Some(r) = lock(&self.0.running).get_mut(tid) {
+            r.kill = kill;
+        }
+    }
+
+    fn untrack(&self, tid: &str) {
+        lock(&self.0.running).remove(tid);
+    }
+
+    fn is_running(&self, tid: &str) -> bool {
+        lock(&self.0.running).contains_key(tid)
     }
 
     fn set_state(&self, tid: &str, state: TransferState, verified: bool, error: Option<AppError>) {
@@ -969,32 +1221,257 @@ impl Node {
                 transfer_id: tid.to_string(),
                 state,
                 error,
+                reason: None,
             },
         );
     }
 
-    fn finish(&self, tid: &str, res: Result<(), AppError>) {
-        let (state, verified, err) = match res {
-            Ok(()) => (TransferState::Completed, true, None),
+    fn set_interrupted(&self, tid: &str, reason: InterruptReason, error: AppError) {
+        if let Err(e) = self
+            .0
+            .store
+            .transfer_set_interrupted(tid, reason, Some(&error))
+        {
+            tracing::error!(error = %e, "transfer state not saved");
+        }
+        let _ = self.0.store.resume_touch(tid);
+        tracing::info!(transfer = tid, ?reason, "transfer interrupted");
+        self.emit(
+            ev::TRANSFER_STATE,
+            &TransferStateChanged {
+                transfer_id: tid.to_string(),
+                state: TransferState::Interrupted,
+                error: Some(error),
+                reason: Some(reason),
+            },
+        );
+    }
+
+    fn has_resume(&self, tid: &str) -> bool {
+        matches!(self.0.store.resume_get(tid), Ok(Some(_)))
+    }
+
+    /// Record how a session ended. A drop with resume data on file leaves
+    /// the transfer `interrupted` (returns true); anything else is final and
+    /// clears the resume data and partial file.
+    fn conclude(&self, tid: &str, res: Result<(), AppError>) -> bool {
+        match res {
+            Ok(()) => {
+                self.forget_resume(tid);
+                tracing::info!(transfer = tid, "transfer completed");
+                self.set_state(tid, TransferState::Completed, true, None);
+                false
+            }
             Err(e) => {
-                let s = match e.code {
+                if let Some(reason) = reason_of(&e).filter(|_| self.has_resume(tid)) {
+                    let e = AppError::new(
+                        e.code,
+                        format!("{} It can continue where it stopped.", e.message),
+                    )
+                    .with_details(e.details.clone().unwrap_or_default());
+                    self.set_interrupted(tid, reason, e);
+                    return true;
+                }
+                self.forget_resume(tid);
+                let state = match e.code {
                     ErrorCode::Cancelled => TransferState::Cancelled,
                     ErrorCode::TransferDeclined => TransferState::Declined,
                     _ => TransferState::Failed,
                 };
-                (s, false, Some(e))
+                tracing::info!(transfer = tid, ?state, "transfer finished");
+                self.set_state(tid, state, false, Some(e));
+                false
             }
-        };
-        tracing::info!(transfer = tid, ?state, "transfer finished");
-        self.set_state(tid, state, verified, err);
-        lock(&self.0.running).remove(tid);
+        }
     }
 
-    /// Cancel a transfer in either direction. Idempotent.
-    pub fn transfer_cancel(&self, tid: &str) {
-        if let Some(t) = lock(&self.0.running).get(tid) {
-            t.cancel();
+    /// Delete a transfer's resume data and the partial file it kept.
+    fn forget_resume(&self, tid: &str) {
+        if let Ok(Some(rec)) = self.0.store.resume_get(tid) {
+            if let Some(part) = kept_part(&rec) {
+                let _ = std::fs::remove_file(part);
+            }
+            let _ = self.0.store.resume_delete(tid);
         }
+    }
+
+    /// Cancel a transfer in either direction. Idempotent. An interrupted
+    /// transfer that isn't running is cancelled here, its partial file
+    /// deleted, and the other computer told if it can be reached.
+    pub fn transfer_cancel(&self, tid: &str) {
+        if let Some(r) = lock(&self.0.running).get(tid) {
+            r.cancel.cancel();
+            return;
+        }
+        if let Ok(Some(t)) = self.0.store.transfer_get(tid) {
+            if t.state == TransferState::Interrupted {
+                self.cancel_idle(tid, &t.device_id);
+            }
+        }
+    }
+
+    /// Cancel an interrupted transfer with no connection open.
+    fn cancel_idle(&self, tid: &str, device_id: &str) {
+        self.forget_resume(tid);
+        self.set_state(
+            tid,
+            TransferState::Cancelled,
+            false,
+            Some(AppError::cancelled()),
+        );
+        let node = self.clone();
+        let (tid, device_id) = (tid.to_string(), device_id.to_string());
+        tokio::spawn(async move { node.tell_forget(&tid, &device_id).await });
+    }
+
+    /// Best effort: tell the other computer to drop an interrupted transfer.
+    async fn tell_forget(&self, tid: &str, device_id: &str) {
+        let Some(addr) = self.address_of(device_id) else {
+            return;
+        };
+        let who = self.display_name(device_id);
+        let Ok(mut sess) = self.connect(addr, Purpose::Transfer, &who).await else {
+            return;
+        };
+        if sess.peer_id != device_id || sess.protocol < 2 {
+            return;
+        }
+        let msg = Msg::Forget {
+            transfer_id: tid.to_string(),
+        };
+        let _ = write_msg(&mut sess.stream, &msg).await;
+        let _ = sess.stream.shutdown().await;
+    }
+
+    /// The other computer cancelled an interrupted transfer.
+    fn on_forget(&self, dev: &DeviceRecord, tid: &str, who: &str) {
+        let Ok(Some(t)) = self.0.store.transfer_get(tid) else {
+            return;
+        };
+        if t.device_id != dev.id || is_terminal(t.state) {
+            return;
+        }
+        if let Some(r) = lock(&self.0.running).get(tid) {
+            r.cancel.cancel();
+            return;
+        }
+        self.forget_resume(tid);
+        self.set_state(
+            tid,
+            TransferState::Cancelled,
+            false,
+            Some(AppError::new(
+                ErrorCode::Cancelled,
+                format!("{who} cancelled the transfer."),
+            )),
+        );
+    }
+
+    /// Delete partial files of transfers interrupted longer than
+    /// `keep_partial_for` ago; those transfers fail. Returns how many.
+    pub fn purge_expired(&self) -> usize {
+        let keep = self.tuning().keep_partial_for;
+        let cutoff = time::to_rfc3339(SystemTime::now() - keep);
+        let old = self.0.store.resume_older_than(&cutoff).unwrap_or_default();
+        let mut n = 0;
+        for rec in old {
+            if self.is_running(&rec.transfer_id) {
+                continue;
+            }
+            self.forget_resume(&rec.transfer_id);
+            let live = matches!(self.0.store.transfer_get(&rec.transfer_id), Ok(Some(t)) if !is_terminal(t.state));
+            if live {
+                self.set_state(
+                    &rec.transfer_id,
+                    TransferState::Failed,
+                    false,
+                    Some(AppError::new(
+                        ErrorCode::PeerDisconnected,
+                        "This transfer was interrupted too long ago, so its partial files were deleted. Send it again.",
+                    )),
+                );
+            }
+            n += 1;
+        }
+        n
+    }
+
+    /// Open a transfer connection: heartbeat (protocol 2), and a watcher
+    /// that cuts the socket on kill or app shutdown.
+    fn open_link(&self, sess: Session, who: &str) -> Link {
+        let t = self.tuning();
+        let v2 = sess.protocol >= 2;
+        let (rd, wr) = tokio::io::split(sess.stream);
+        let msgs = spawn_reader_with(rd, v2.then_some(t.silence));
+        let wr = Writer(Arc::new(tokio::sync::Mutex::new(wr)));
+        let link = Link {
+            wr: wr.clone(),
+            msgs,
+            v2,
+            who: who.to_string(),
+            forced: Default::default(),
+            slept: Default::default(),
+            stalled: Default::default(),
+            killer: sess.killer.map(Arc::new),
+            kill: CancellationToken::new(),
+            stop: CancellationToken::new(),
+        };
+        // Watcher.
+        if let Some(k) = link.killer.clone() {
+            let (forced, stop, kill, shutdown) = (
+                link.forced.clone(),
+                link.stop.clone(),
+                link.kill.clone(),
+                self.0.shutdown.clone(),
+            );
+            tokio::spawn(async move {
+                let reason = tokio::select! {
+                    _ = stop.cancelled() => return,
+                    _ = kill.cancelled() => InterruptReason::ConnectionLost,
+                    _ = shutdown.cancelled() => InterruptReason::AppClosed,
+                };
+                *lock(&forced) = Some(reason);
+                let _ = k.shutdown(std::net::Shutdown::Both);
+            });
+        }
+        // Heartbeat, which also notices this computer sleeping: the wall
+        // clock jumps ahead while the monotonic one stood still.
+        if v2 {
+            let (stop, slept, stalled) =
+                (link.stop.clone(), link.slept.clone(), link.stalled.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(t.heartbeat);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                let (mut mono, mut wall) = (Instant::now(), SystemTime::now());
+                loop {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tick.tick() => {}
+                    }
+                    let (m, w) = (Instant::now(), SystemTime::now());
+                    let gap = w
+                        .duration_since(wall)
+                        .unwrap_or_default()
+                        .saturating_sub(m - mono);
+                    if gap > Duration::from_secs(10) {
+                        slept.store(true, Ordering::SeqCst);
+                    }
+                    (mono, wall) = (m, w);
+                    if stalled.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    let sent = tokio::select! {
+                        _ = stop.cancelled() => break,
+                        r = wr.send(&Msg::Ping) => r,
+                    };
+                    if sent.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        link
     }
 
     // --------------------------------------------------------------- sending
@@ -1039,19 +1516,41 @@ impl Node {
             started_at: time::now(),
             finished_at: None,
             error: None,
+            reason: None,
         })?;
         lock(&self.0.sent_from).insert(tid.clone(), selection_id.to_string());
         if let Err(e) = self.0.store.transfer_set_source(&tid, &sel.roots) {
             tracing::warn!(error = %e, "couldn't save what was sent (Retry after restart won't work)");
         }
-        let token = self.track(&tid);
+        self.record_sent_items(&tid, &sel);
+        let ctl = self.track(&tid);
         let node = self.clone();
         let id = tid.clone();
-        tokio::spawn(async move {
-            let res = node.do_send(&id, &dev, &sel, &token).await;
-            node.finish(&id, res);
-        });
+        tokio::spawn(async move { node.send_task(id, dev, Some(sel), ctl).await });
         Ok(TransferStarted { transfer_id: tid })
+    }
+
+    /// One `transfer_items` row per file sent (`item-<n>`, the wire ID), so
+    /// the UI can list and preview them later.
+    fn record_sent_items(&self, tid: &str, sel: &Selection) {
+        for (i, f) in sel.files.iter().enumerate() {
+            let mut base = f.abs.clone();
+            for _ in f.rel.split('/') {
+                base.pop();
+            }
+            let row = fp_store::transfers::TransferItemRow {
+                item_id: format!("item-{i}"),
+                seq: i as u32,
+                rel_path: f.rel.clone(),
+                size: f.size,
+                local_path: Some(f.abs.clone()),
+                base_dir: Some(base),
+            };
+            if let Err(e) = self.0.store.transfer_item_record(tid, &row, "pending") {
+                tracing::warn!(error = %e, "sent file not recorded");
+                return;
+            }
+        }
     }
 
     /// Send the same files again (from the beginning), as a new transfer.
@@ -1087,31 +1586,203 @@ impl Node {
         self.send(&t.device_id, &sel).await
     }
 
-    /// Wait for the next message from the peer, or local cancel.
-    async fn next(
-        &self,
-        msgs: &mut Rx,
-        wr: &mut Wr,
-        token: &CancellationToken,
-        who: &str,
-    ) -> Result<Msg, AppError> {
-        tokio::select! {
-            _ = token.cancelled() => {
-                let _ = write_msg(wr, &Msg::Cancel).await;
-                Err(AppError::cancelled())
+    /// Continue an interrupted transfer from where it stopped. On the
+    /// sending side this reconnects at once; on the receiving side it asks
+    /// the sender to. Idempotent while a resume is under way.
+    pub async fn transfer_resume(&self, tid: &str) -> Result<(), AppError> {
+        let t = self
+            .0
+            .store
+            .transfer_get(tid)?
+            .ok_or_else(|| AppError::not_found("That transfer no longer exists."))?;
+        if t.direction == TransferDirection::Sent {
+            return self.resume_sent(tid, None);
+        }
+        if self.is_running(tid) {
+            return Ok(());
+        }
+        if t.state != TransferState::Interrupted {
+            return Err(AppError::invalid_input(
+                "Only an interrupted transfer can be resumed.",
+            ));
+        }
+        if !self.has_resume(tid) {
+            return Err(cant_resume());
+        }
+        let who = self.display_name(&t.device_id);
+        let addr = self.address_of(&t.device_id).ok_or_else(|| {
+            AppError::new(
+                ErrorCode::PeerDisconnected,
+                format!("{who} isn't available right now."),
+            )
+        })?;
+        let mut sess = self.connect(addr, Purpose::Transfer, &who).await?;
+        if sess.peer_id != t.device_id {
+            return Err(AppError::new(
+                ErrorCode::NotPaired,
+                format!("The computer answering at {who}'s address isn't the one you paired with."),
+            ));
+        }
+        if sess.protocol < 2 {
+            return Err(too_old(&who));
+        }
+        let ask = Msg::ResumeRequest {
+            transfer_id: tid.to_string(),
+        };
+        write_msg(&mut sess.stream, &ask)
+            .await
+            .map_err(|_| unreachable_err(&who))?;
+        let answer = timeout(HANDSHAKE_TIMEOUT, async {
+            loop {
+                match read_msg(&mut sess.stream).await {
+                    Ok(Msg::Ping) => continue,
+                    other => return other,
+                }
             }
-            m = msgs.recv() => peer_msg(m, who),
+        })
+        .await;
+        let _ = sess.stream.shutdown().await;
+        match answer {
+            Ok(Ok(Msg::OfferReply { accept: true })) => Ok(()),
+            Ok(Ok(Msg::Reject { code, message })) => Err(from_reject(&code, message)),
+            _ => Err(unreachable_err(&who)),
         }
     }
 
+    /// Start (or hurry up) resuming a sent transfer. `from` is the device
+    /// that asked, if the request came over the network.
+    fn resume_sent(&self, tid: &str, from: Option<&str>) -> Result<(), AppError> {
+        let t = self
+            .0
+            .store
+            .transfer_get(tid)?
+            .filter(|t| t.direction == TransferDirection::Sent)
+            .filter(|t| from.is_none_or(|d| d == t.device_id))
+            .ok_or_else(|| AppError::not_found("That transfer no longer exists."))?;
+        if let Some(r) = lock(&self.0.running).get(tid) {
+            r.wake.notify_one();
+            return Ok(());
+        }
+        if is_terminal(t.state) {
+            return Err(AppError::invalid_input(
+                "This transfer already ended. Use Retry to send it again.",
+            ));
+        }
+        if !matches!(self.0.store.resume_get(tid)?, Some(r) if r.role == ResumeRole::Sender) {
+            return Err(cant_resume());
+        }
+        let dev = self.0.store.device_get(&t.device_id)?.ok_or_else(|| {
+            AppError::new(
+                ErrorCode::NotPaired,
+                "Pair with this computer again to continue.",
+            )
+        })?;
+        let ctl = self.track(tid);
+        let node = self.clone();
+        let id = tid.to_string();
+        tokio::spawn(async move { node.send_task(id, dev, None, ctl).await });
+        Ok(())
+    }
+
+    /// One sending transfer from start to end: the first attempt, then, after
+    /// a drop, automatic resumes with back-off for `auto_resume_for`.
+    async fn send_task(
+        &self,
+        tid: String,
+        dev: DeviceRecord,
+        sel: Option<Arc<Selection>>,
+        ctl: Ctl,
+    ) {
+        let t = self.tuning();
+        let mut fresh = sel;
+        let mut delay = t.backoff_first;
+        let mut deadline = Instant::now() + t.auto_resume_for;
+        let mut last_reason = InterruptReason::ConnectionLost;
+        loop {
+            let resuming = fresh.is_none();
+            let res = match fresh.take() {
+                Some(s) => self.do_send(&tid, &dev, SendPlan::Fresh(&s), &ctl).await,
+                None => self.do_send(&tid, &dev, SendPlan::Resume, &ctl).await,
+            };
+            match res {
+                // Couldn't reach the other computer: still interrupted.
+                Err(e) if resuming && is_unreachable(&e) => {
+                    self.set_interrupted(&tid, last_reason, e);
+                    if let Some(d) = lock(&self.0.discovery).as_ref() {
+                        d.refresh(&dev.id);
+                    }
+                }
+                res => {
+                    if let Err(e) = &res {
+                        last_reason = reason_of(e).unwrap_or(last_reason);
+                    }
+                    if !self.conclude(&tid, res) || self.0.shutdown.is_cancelled() {
+                        break;
+                    }
+                    delay = t.backoff_first;
+                    deadline = Instant::now() + t.auto_resume_for;
+                }
+            }
+            if Instant::now() >= deadline {
+                tracing::info!(transfer = %tid, "stopped resuming on its own; Resume can continue it");
+                break;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                _ = ctl.wake.notified() => {
+                    deadline = Instant::now() + t.auto_resume_for;
+                    delay = t.backoff_first;
+                }
+                _ = ctl.cancel.cancelled() => {
+                    self.untrack(&tid);
+                    self.cancel_idle(&tid, &dev.id);
+                    return;
+                }
+                _ = self.0.shutdown.cancelled() => break,
+            }
+            delay = (delay * 2).min(t.backoff_max);
+        }
+        self.untrack(&tid);
+    }
+
+    fn fault_after_chunk(&self, bytes: u64) -> Option<Fault> {
+        let mut f = lock(&self.0.fault);
+        match *f {
+            Some(Fault::DropAfterBytes(b)) | Some(Fault::StallAfterBytes(b)) if bytes >= b => {
+                f.take()
+            }
+            _ => None,
+        }
+    }
+
+    fn fault_after_file(&self, files: u32) -> Option<Fault> {
+        let mut f = lock(&self.0.fault);
+        match *f {
+            Some(Fault::DropAfterFiles(n)) if files >= n => f.take(),
+            _ => None,
+        }
+    }
+
+    /// One sending session: a fresh offer, or a resume.
     async fn do_send(
         &self,
         tid: &str,
         dev: &DeviceRecord,
-        sel: &Selection,
-        token: &CancellationToken,
+        plan: SendPlan<'_>,
+        ctl: &Ctl,
     ) -> Result<(), AppError> {
-        self.set_state(tid, TransferState::Connecting, false, None);
+        let token = &ctl.cancel;
+        let resuming = matches!(plan, SendPlan::Resume);
+        self.set_state(
+            tid,
+            if resuming {
+                TransferState::Resuming
+            } else {
+                TransferState::Connecting
+            },
+            false,
+            None,
+        );
         let who = self.display_name(&dev.id);
         let addr = self.address_of(&dev.id).ok_or_else(|| {
             AppError::new(
@@ -1130,54 +1801,114 @@ impl Node {
                 format!("The computer answering at {who}'s address isn't the one you paired with, so nothing was sent."),
             ));
         }
-        let (rd, mut wr) = tokio::io::split(sess.stream);
-        let mut msgs = spawn_reader(rd);
+        let mut link = self.open_link(sess, &who);
+        self.set_kill(tid, link.kill.clone());
 
-        let offer = Offer {
-            transfer_id: tid.to_string(),
-            title: sel.title(),
-            items: sel
-                .items
-                .iter()
-                .map(|i| WireItem {
-                    name: i.name.clone(),
-                    is_folder: i.is_folder,
-                    file_count: i.file_count,
-                    size_bytes: i.size_bytes,
-                })
-                .collect(),
-            files: sel
-                .files
-                .iter()
-                .enumerate()
-                .map(|(i, f)| WireFile {
-                    id: i as u32,
-                    rel_path: f.rel.clone(),
-                    size_bytes: f.size,
-                })
-                .collect(),
-        };
-        put(&mut wr, &Msg::Offer(offer), &who).await?;
-        self.set_state(tid, TransferState::AwaitingApproval, false, None);
-
-        match self.next(&mut msgs, &mut wr, token, &who).await? {
-            Msg::OfferReply { accept: true } => {}
-            Msg::OfferReply { accept: false } => {
-                return Err(AppError::new(
-                    ErrorCode::TransferDeclined,
-                    format!("{who} declined the transfer."),
-                ))
+        let files: Vec<SendFile>;
+        let skip: HashSet<u32>;
+        let mut done: HashSet<u32> = HashSet::new();
+        let mut resume_at: Option<(u32, u64, blake3::Hasher)> = None;
+        match plan {
+            SendPlan::Fresh(sel) => {
+                files = sel.files.iter().map(SendFile::from).collect();
+                let offer = Offer {
+                    transfer_id: tid.to_string(),
+                    title: sel.title(),
+                    items: sel
+                        .items
+                        .iter()
+                        .map(|i| WireItem {
+                            name: i.name.clone(),
+                            is_folder: i.is_folder,
+                            file_count: i.file_count,
+                            size_bytes: i.size_bytes,
+                        })
+                        .collect(),
+                    files: files
+                        .iter()
+                        .enumerate()
+                        .map(|(i, f)| WireFile {
+                            id: i as u32,
+                            rel_path: f.rel.clone(),
+                            size_bytes: f.size,
+                        })
+                        .collect(),
+                };
+                link.put(&Msg::Offer(offer)).await?;
+                self.set_state(tid, TransferState::AwaitingApproval, false, None);
+                match link.next(token).await? {
+                    Msg::OfferReply { accept: true } => {}
+                    Msg::OfferReply { accept: false } => {
+                        return Err(AppError::new(
+                            ErrorCode::TransferDeclined,
+                            format!("{who} declined the transfer."),
+                        ))
+                    }
+                    _ => return Err(mismatch()),
+                }
+                // Accepted: from here on the transfer can be resumed.
+                if link.v2 {
+                    self.save_send_manifest(tid, &files);
+                }
+                skip = match link.next(token).await? {
+                    Msg::Plan { skip } => skip.into_iter().collect(),
+                    _ => return Err(mismatch()),
+                };
             }
-            _ => return Err(mismatch()),
+            SendPlan::Resume => {
+                if !link.v2 {
+                    return Err(too_old(&who));
+                }
+                files = self
+                    .0
+                    .store
+                    .resume_get(tid)?
+                    .filter(|r| r.role == ResumeRole::Sender)
+                    .and_then(|r| serde_json::from_str::<SendManifest>(&r.manifest).ok())
+                    .map(|m| m.files)
+                    .ok_or_else(cant_resume)?;
+                link.put(&Msg::Resume {
+                    transfer_id: tid.to_string(),
+                })
+                .await?;
+                let current;
+                (skip, done, current) = match link.next(token).await? {
+                    Msg::ResumeState {
+                        skip,
+                        done,
+                        current,
+                    } => (
+                        skip.into_iter().collect(),
+                        done.into_iter().collect(),
+                        current,
+                    ),
+                    _ => return Err(mismatch()),
+                };
+                // Check the receiver's partial file against ours.
+                if let Some(p) = current {
+                    let usable = files.get(p.id as usize).filter(|f| {
+                        !skip.contains(&p.id)
+                            && !done.contains(&p.id)
+                            && p.offset <= f.size
+                            && f.unchanged()
+                    });
+                    if let Some(f) = usable {
+                        match hash_prefix(f.abs.clone(), p.offset).await {
+                            Ok(h) if h.finalize().as_bytes() == &p.blake3 => {
+                                resume_at = Some((p.id, p.offset, h));
+                            }
+                            _ => tracing::info!(
+                                file = p.id,
+                                "the partial file doesn't match; that file starts over"
+                            ),
+                        }
+                    }
+                }
+            }
         }
-        let skip: HashSet<u32> = match self.next(&mut msgs, &mut wr, token, &who).await? {
-            Msg::Plan { skip } => skip.into_iter().collect(),
-            _ => return Err(mismatch()),
-        };
         self.set_state(tid, TransferState::Transferring, false, None);
 
-        let planned: Vec<(u32, &crate::selection::SelFile)> = sel
-            .files
+        let planned: Vec<(u32, &SendFile)> = files
             .iter()
             .enumerate()
             .map(|(i, f)| (i as u32, f))
@@ -1189,27 +1920,59 @@ impl Node {
             planned.iter().map(|(_, f)| f.size).sum(),
             planned.len() as u32,
         );
+        if resuming {
+            let already: Vec<&SendFile> = planned
+                .iter()
+                .filter(|(i, _)| done.contains(i))
+                .map(|(_, f)| *f)
+                .collect();
+            let offset = resume_at.as_ref().map_or(0, |r| r.1);
+            prog.resume_from(
+                already.iter().map(|f| f.size).sum::<u64>() + offset,
+                already.len() as u32,
+            );
+            prog.emit_now(self);
+        }
         let mut unreadable = 0usize;
         let mut buf = vec![0u8; CHUNK];
+        let mut limiter = Limiter::new();
+        let (mut session_bytes, mut session_files) = (0u64, 0u32);
 
-        for (id, f) in &planned {
-            check_peer(&mut msgs, &who)?;
+        for (id, f) in planned.iter().filter(|(i, _)| !done.contains(i)) {
+            link.check()?;
             if token.is_cancelled() {
-                let _ = write_msg(&mut wr, &Msg::Cancel).await;
+                let _ = link.wr.send(&Msg::Cancel).await;
                 return Err(AppError::cancelled());
             }
-            let mut file = match tokio::fs::File::open(&f.abs).await {
-                Ok(fh) => fh,
-                Err(e) => {
-                    tracing::warn!(error = %e, "file to send can't be opened");
-                    unreadable += 1;
-                    put_or_why(&mut wr, &mut msgs, &Msg::FileFailed { id: *id }, &who).await?;
-                    prog.file_done(self);
-                    continue;
-                }
+            // A file whose size changed since the offer can't be sent as
+            // approved.
+            let size_ok = !resuming || std::fs::metadata(&f.abs).is_ok_and(|m| m.len() == f.size);
+            let opened = match size_ok {
+                true => tokio::fs::File::open(&f.abs).await.ok(),
+                false => None,
             };
-            put_or_why(&mut wr, &mut msgs, &Msg::FileStart { id: *id }, &who).await?;
+            let Some(mut file) = opened else {
+                tracing::warn!(file = id, "file to send can't be opened or changed size");
+                unreadable += 1;
+                link.put_or_why(&Msg::FileFailed { id: *id }).await?;
+                prog.file_done(self);
+                continue;
+            };
             let mut hasher = blake3::Hasher::new();
+            match resume_at.take_if(|r| r.0 == *id) {
+                Some((_, offset, h)) => {
+                    if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+                        unreadable += 1;
+                        link.put_or_why(&Msg::FileFailed { id: *id }).await?;
+                        prog.file_done(self);
+                        continue;
+                    }
+                    hasher = h;
+                    link.put_or_why(&Msg::FileResume { id: *id, offset })
+                        .await?;
+                }
+                None => link.put_or_why(&Msg::FileStart { id: *id }).await?,
+            }
             let mut read_ok = true;
             loop {
                 let n = match file.read(&mut buf).await {
@@ -1222,13 +1985,24 @@ impl Node {
                     }
                 };
                 hasher.update(&buf[..n]);
-                put_or_why(&mut wr, &mut msgs, &Msg::Chunk(buf[..n].to_vec()), &who).await?;
+                let kbps = self.0.bandwidth_kbps.load(Ordering::Relaxed);
+                tokio::select! {
+                    _ = limiter.take(n, kbps) => {}
+                    _ = token.cancelled() => {}
+                }
+                link.put_or_why(&Msg::Chunk(buf[..n].to_vec())).await?;
                 prog.add(self, n as u64, &f.rel);
+                session_bytes += n as u64;
+                match self.fault_after_chunk(session_bytes) {
+                    Some(Fault::StallAfterBytes(_)) => return Err(link.stall(token).await),
+                    Some(_) => return Err(link.cut()),
+                    None => {}
+                }
                 if token.is_cancelled() {
-                    let _ = write_msg(&mut wr, &Msg::Cancel).await;
+                    let _ = link.wr.send(&Msg::Cancel).await;
                     return Err(AppError::cancelled());
                 }
-                check_peer(&mut msgs, &who)?;
+                link.check()?;
             }
             // A failed read sends a hash that can't match, so the receiver
             // discards the partial file.
@@ -1237,18 +2011,22 @@ impl Node {
             } else {
                 [0u8; 32]
             };
-            put_or_why(&mut wr, &mut msgs, &Msg::FileEnd { blake3: hash }, &who).await?;
+            link.put_or_why(&Msg::FileEnd { blake3: hash }).await?;
             prog.file_done(self);
+            session_files += 1;
+            if self.fault_after_file(session_files).is_some() {
+                return Err(link.cut());
+            }
         }
-        put_or_why(&mut wr, &mut msgs, &Msg::AllSent, &who).await?;
+        link.put_or_why(&Msg::AllSent).await?;
         prog.emit_now(self);
         self.set_state(tid, TransferState::Verifying, false, None);
 
-        let failed = match self.next(&mut msgs, &mut wr, token, &who).await? {
+        let failed = match link.next(token).await? {
             Msg::Done { failed } => failed.len(),
             _ => return Err(mismatch()),
         };
-        let _ = wr.shutdown().await;
+        link.wr.shutdown().await;
         let bad = failed.max(unreadable);
         if bad > 0 {
             return Err(AppError::new(
@@ -1262,21 +2040,63 @@ impl Node {
         Ok(())
     }
 
+    fn save_send_manifest(&self, tid: &str, files: &[SendFile]) {
+        let manifest = SendManifest {
+            files: files.to_vec(),
+        };
+        let Ok(json) = serde_json::to_string(&manifest) else {
+            tracing::warn!("file list can't be saved; this transfer won't resume");
+            return;
+        };
+        let now = time::now();
+        if let Err(e) = self.0.store.resume_put(&ResumeRecord {
+            transfer_id: tid.to_string(),
+            role: ResumeRole::Sender,
+            manifest: json,
+            current_file: None,
+            current_offset: 0,
+            approved_at: None,
+            updated_at: now,
+        }) {
+            tracing::warn!(error = %e, "resume data not saved");
+        }
+    }
+
     // ------------------------------------------------------------- receiving
 
     /// Accept an incoming transfer into `dest` (a granted folder or Downloads).
+    /// Refused with `E_DISK_FULL` (the transfer keeps waiting) if `dest`
+    /// lacks the space; a resumed transfer always uses its original folder.
     pub fn transfer_accept(&self, tid: &str, dest: PathBuf) -> Result<(), AppError> {
-        let tx = lock(&self.0.approvals).remove(tid).ok_or_else(|| {
+        let mut approvals = lock(&self.0.approvals);
+        let a = approvals.remove(tid).ok_or_else(|| {
             AppError::not_found("This transfer is no longer waiting for an answer.")
         })?;
-        let _ = tx.send(Decision::Accept(dest));
+        let check = a.fixed_dest.clone().unwrap_or_else(|| dest.clone());
+        let free_fn = lock(&self.0.free_space).clone();
+        if let Some(free) = free_fn(&check) {
+            if free < a.needed {
+                let needed = a.needed;
+                approvals.insert(tid.to_string(), a);
+                return Err(AppError::new(
+                    ErrorCode::DiskFull,
+                    format!(
+                        "There isn't enough free space for this transfer: it needs {} and {} is free. Free up space or choose another folder.",
+                        crate::sys::human_bytes(needed),
+                        crate::sys::human_bytes(free)
+                    ),
+                )
+                .with_details(serde_json::json!({ "neededBytes": needed, "freeBytes": free })));
+            }
+        }
+        let _ = a.tx.send(Decision::Accept(dest));
         Ok(())
     }
 
     /// Idempotent.
     pub fn transfer_decline(&self, tid: &str) {
-        if let Some(tx) = lock(&self.0.approvals).remove(tid) {
-            let _ = tx.send(Decision::Decline);
+        if let Some(a) = lock(&self.0.approvals).remove(tid) {
+            let _ = a.tx.send(Decision::Decline);
         }
     }
 
@@ -1298,14 +2118,33 @@ impl Node {
         &self.0.downloads_dir
     }
 
-    async fn run_receive(&self, stream: Stream, dev: DeviceRecord) {
+    /// An incoming transfer connection: what follows depends on the first
+    /// message.
+    async fn run_receive(&self, sess: Session, dev: DeviceRecord) {
         let who = self.display_name(&dev.id);
-        let (rd, mut wr) = tokio::io::split(stream);
-        let mut msgs = spawn_reader(rd);
-        let offer = match timeout(HANDSHAKE_TIMEOUT, msgs.recv()).await {
-            Ok(Some(Ok(Msg::Offer(o)))) => o,
-            _ => return,
-        };
+        let mut link = self.open_link(sess, &who);
+        let first = timeout(HANDSHAKE_TIMEOUT, link.msgs.recv()).await;
+        match first {
+            Ok(Some(Ok(Msg::Offer(o)))) => self.receive_offer(link, dev, o).await,
+            Ok(Some(Ok(Msg::Resume { transfer_id }))) if link.v2 => {
+                self.receive_resume(link, dev, transfer_id).await
+            }
+            Ok(Some(Ok(Msg::Forget { transfer_id }))) if link.v2 => {
+                self.on_forget(&dev, &transfer_id, &who)
+            }
+            Ok(Some(Ok(Msg::ResumeRequest { transfer_id }))) if link.v2 => {
+                let reply = match self.resume_sent(&transfer_id, Some(&dev.id)) {
+                    Ok(()) => Msg::OfferReply { accept: true },
+                    Err(e) => reject_msg(&e),
+                };
+                let _ = link.wr.send(&reply).await;
+                link.wr.shutdown().await;
+            }
+            _ => {}
+        }
+    }
+
+    async fn receive_offer(&self, mut link: Link, dev: DeviceRecord, offer: Offer) {
         let files = match validate_offer(&offer) {
             Ok(f)
                 if self
@@ -1322,10 +2161,11 @@ impl Node {
                 let e = AppError::invalid_input(
                     "The transfer request was malformed, so it was refused.",
                 );
-                let _ = write_msg(&mut wr, &reject_msg(&e)).await;
+                let _ = link.wr.send(&reject_msg(&e)).await;
                 return;
             }
         };
+        let who = link.who.clone();
         let tid = offer.transfer_id.clone();
         let total: u64 = offer
             .files
@@ -1355,16 +2195,29 @@ impl Node {
             started_at: time::now(),
             finished_at: None,
             error: None,
+            reason: None,
         }) {
             tracing::error!(error = %e, "incoming transfer not recorded");
             return;
         }
-        let token = self.track(&tid);
+        let ctl = self.track(&tid);
+        self.set_kill(&tid, link.kill.clone());
         let res = self
-            .receive_inner(
-                &tid, &dev, &who, &offer, items, total, files, &mut wr, &mut msgs, &token,
+            .receive_new(
+                &tid,
+                &dev,
+                &offer,
+                items,
+                total,
+                files,
+                &mut link,
+                &ctl.cancel,
             )
             .await;
+        self.end_receive(&tid, &mut link, res).await;
+    }
+
+    async fn end_receive(&self, tid: &str, link: &mut Link, res: Result<(), Fail>) {
         let res = match res {
             Ok(()) => Ok(()),
             Err(Fail(e, tell_peer)) => {
@@ -1374,33 +2227,368 @@ impl Node {
                     } else {
                         reject_msg(&e)
                     };
-                    let _ = write_msg(&mut wr, &m).await;
-                    linger(&mut wr, &mut msgs).await;
+                    let _ = link.wr.send(&m).await;
+                    link.linger().await;
                 }
                 Err(e)
             }
         };
-        let _ = wr.shutdown().await;
-        self.finish(&tid, res);
+        link.wr.shutdown().await;
+        self.conclude(tid, res);
+        self.untrack(tid);
+    }
+
+    /// Show the incoming card and wait for the user. `None` = declined.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_approval(
+        &self,
+        tid: &str,
+        dev: &DeviceRecord,
+        items: Vec<TransferItemSummary>,
+        file_count: u32,
+        total: u64,
+        needed: u64,
+        fixed_dest: Option<PathBuf>,
+        link: &mut Link,
+        token: &CancellationToken,
+    ) -> Result<Option<PathBuf>, Fail> {
+        let device = self.device(&dev.id).unwrap_or_else(|| Device {
+            device_id: dev.id.clone(),
+            name: link.who.clone(),
+            os: dev.os,
+            os_version: dev.os_version.clone(),
+            state: DeviceState::Trusted,
+            address: None,
+            last_seen_at: dev.last_seen_at.clone(),
+            fingerprint: dev.fingerprint.clone(),
+        });
+        let (tx, rx) = oneshot::channel();
+        let default_dest = fixed_dest.clone().unwrap_or_else(|| self.default_dest());
+        lock(&self.0.approvals).insert(
+            tid.to_string(),
+            Approval {
+                tx,
+                needed,
+                fixed_dest,
+            },
+        );
+        self.emit(
+            ev::TRANSFER_INCOMING,
+            &TransferIncoming {
+                transfer_id: tid.to_string(),
+                device,
+                items,
+                file_count,
+                total_bytes: total,
+                default_dest: default_dest.to_string_lossy().into_owned(),
+            },
+        );
+        let decision = tokio::select! {
+            d = rx => d.unwrap_or(Decision::Decline),
+            _ = token.cancelled() => Decision::Decline,
+            _ = tokio::time::sleep(APPROVAL_TTL) => Decision::Decline,
+            m = link.msgs.recv() => {
+                lock(&self.0.approvals).remove(tid);
+                return Err(Fail(link.peer(m).err().unwrap_or_else(mismatch), false));
+            }
+        };
+        lock(&self.0.approvals).remove(tid);
+        Ok(match decision {
+            Decision::Accept(d) => Some(d),
+            Decision::Decline => None,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn receive_new(
+        &self,
+        tid: &str,
+        dev: &DeviceRecord,
+        offer: &Offer,
+        items: Vec<TransferItemSummary>,
+        total: u64,
+        files: Vec<PathBuf>,
+        link: &mut Link,
+        token: &CancellationToken,
+    ) -> Result<(), Fail> {
+        let file_count = offer.files.len() as u32;
+        let decided = self
+            .ask_approval(
+                tid,
+                dev,
+                items.clone(),
+                file_count,
+                total,
+                total,
+                None,
+                link,
+                token,
+            )
+            .await?;
+        let Some(dest) = decided else {
+            let _ = link.wr.send(&Msg::OfferReply { accept: false }).await;
+            return Err(Fail(
+                AppError::new(ErrorCode::TransferDeclined, "You declined this transfer."),
+                false,
+            ));
+        };
+        let io = |e: std::io::Error| Fail(AppError::from_io(&e), true);
+        std::fs::create_dir_all(&dest).map_err(io)?;
+        let dest = std::fs::canonicalize(&dest).map_err(io)?;
+        link.put(&Msg::OfferReply { accept: true })
+            .await
+            .map_err(|e| Fail(e, false))?;
+
+        // Conflicts are settled before any data moves.
+        let mut choices: HashMap<u32, ConflictPolicy> = HashMap::new();
+        let mut skip = Vec::new();
+        let mut for_all: Option<ConflictPolicy> = None;
+        for (f, rel) in offer.files.iter().zip(&files) {
+            let Ok(meta) = std::fs::symlink_metadata(dest.join(rel)) else {
+                continue;
+            };
+            let choice = match for_all {
+                Some(c) => c,
+                None => {
+                    let item_id = format!("item-{}", f.id);
+                    let key = (tid.to_string(), item_id.clone());
+                    let (ctx, crx) = oneshot::channel();
+                    lock(&self.0.conflicts).insert(key.clone(), ctx);
+                    self.emit(
+                        ev::TRANSFER_CONFLICT,
+                        &TransferConflict {
+                            transfer_id: tid.to_string(),
+                            item_id,
+                            name: f.rel_path.clone(),
+                            incoming_size_bytes: f.size_bytes,
+                            existing_size_bytes: meta.len(),
+                            existing_modified_at: meta.modified().ok().map(time::to_rfc3339),
+                        },
+                    );
+                    let answer = tokio::select! {
+                        r = crx => r.ok(),
+                        _ = token.cancelled() => None,
+                        m = link.msgs.recv() => {
+                            lock(&self.0.conflicts).remove(&key);
+                            return Err(Fail(link.peer(m).err().unwrap_or_else(mismatch), false));
+                        }
+                    };
+                    lock(&self.0.conflicts).remove(&key);
+                    let Some((c, all)) = answer else {
+                        return Err(Fail(AppError::cancelled(), true));
+                    };
+                    if all {
+                        for_all = Some(c);
+                    }
+                    c
+                }
+            };
+            match choice {
+                ConflictPolicy::Skip => skip.push(f.id),
+                // A folder in the way can't be replaced by a file.
+                ConflictPolicy::Replace if meta.is_dir() => {
+                    choices.insert(f.id, ConflictPolicy::KeepBoth);
+                }
+                c => {
+                    choices.insert(f.id, c);
+                }
+            }
+        }
+        link.put(&Msg::Plan { skip: skip.clone() })
+            .await
+            .map_err(|e| Fail(e, false))?;
+
+        let plan = RecvPlan {
+            dest,
+            items,
+            files: offer.files.clone(),
+            rels: files,
+            skip: skip.into_iter().collect(),
+            choices: choices.into_iter().collect(),
+        };
+        // Protocol 2: keep what's needed to resume after a drop.
+        let resumable = link.v2 && self.save_recv_manifest(tid, &plan);
+        self.set_state(tid, TransferState::Transferring, false, None);
+        self.receive_files(
+            tid,
+            &dev.id,
+            link,
+            &plan,
+            token,
+            resumable,
+            &HashSet::new(),
+            None,
+        )
+        .await
+    }
+
+    fn save_recv_manifest(&self, tid: &str, plan: &RecvPlan) -> bool {
+        let Ok(json) = serde_json::to_string(plan) else {
+            tracing::warn!("transfer plan can't be saved; this transfer won't resume");
+            return false;
+        };
+        let now = time::now();
+        let saved = self.0.store.resume_put(&ResumeRecord {
+            transfer_id: tid.to_string(),
+            role: ResumeRole::Receiver,
+            manifest: json,
+            current_file: None,
+            current_offset: 0,
+            approved_at: Some(now.clone()),
+            updated_at: now,
+        });
+        if let Err(e) = &saved {
+            tracing::warn!(error = %e, "resume data not saved");
+        }
+        saved.is_ok()
+    }
+
+    /// If a session for this transfer is still open (it hasn't noticed the
+    /// drop yet), cut it and wait for it to wind down.
+    async fn take_over(&self, tid: &str) -> bool {
+        if let Some(r) = lock(&self.0.running).get(tid) {
+            r.kill.cancel();
+        }
+        for _ in 0..500 {
+            if !self.is_running(tid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    async fn receive_resume(&self, mut link: Link, dev: DeviceRecord, tid: String) {
+        let ok = matches!(self.0.store.transfer_get(&tid), Ok(Some(t))
+            if t.direction == TransferDirection::Received && t.device_id == dev.id && !is_terminal(t.state));
+        let rec = self
+            .0
+            .store
+            .resume_get(&tid)
+            .ok()
+            .flatten()
+            .filter(|r| r.role == ResumeRole::Receiver && ok);
+        let plan = rec
+            .as_ref()
+            .and_then(|r| serde_json::from_str::<RecvPlan>(&r.manifest).ok());
+        let (Some(_), Some(plan)) = (rec, plan) else {
+            let _ = link.wr.send(&reject_msg(&cant_resume())).await;
+            link.linger().await;
+            return;
+        };
+        if !self.take_over(&tid).await {
+            let e = AppError::new(ErrorCode::PeerDisconnected, "Still busy; try again.");
+            let _ = link.wr.send(&reject_msg(&e)).await;
+            return;
+        }
+        // Read again: the session just taken over recorded where it stopped.
+        let rec = match self.0.store.resume_get(&tid) {
+            Ok(Some(r)) => r,
+            _ => {
+                let _ = link.wr.send(&reject_msg(&cant_resume())).await;
+                return;
+            }
+        };
+        let ctl = self.track(&tid);
+        self.set_kill(&tid, link.kill.clone());
+        let res = self
+            .resume_inner(&tid, &dev, &mut link, &plan, &rec, &ctl.cancel)
+            .await;
+        self.end_receive(&tid, &mut link, res).await;
+    }
+
+    async fn resume_inner(
+        &self,
+        tid: &str,
+        dev: &DeviceRecord,
+        link: &mut Link,
+        plan: &RecvPlan,
+        rec: &ResumeRecord,
+        token: &CancellationToken,
+    ) -> Result<(), Fail> {
+        self.set_state(tid, TransferState::Resuming, false, None);
+        let done: HashSet<u32> = self
+            .0
+            .store
+            .resume_done(tid)
+            .map_err(|e| Fail(e.into(), true))?
+            .into_iter()
+            .collect();
+        let remaining: u64 = plan
+            .files
+            .iter()
+            .filter(|f| !plan.skip.contains(&f.id) && !done.contains(&f.id))
+            .map(|f| f.size_bytes)
+            .sum();
+
+        // Approved long ago: ask again.
+        let reapprove = self.tuning().reapprove_after;
+        let fresh = rec
+            .approved_at
+            .as_deref()
+            .and_then(time::parse)
+            .is_some_and(|at| at.elapsed().unwrap_or_default() < reapprove);
+        if !fresh {
+            let total = plan.files.iter().map(|f| f.size_bytes).sum();
+            let decided = self
+                .ask_approval(
+                    tid,
+                    dev,
+                    plan.items.clone(),
+                    plan.files.len() as u32,
+                    total,
+                    remaining,
+                    Some(plan.dest.clone()),
+                    link,
+                    token,
+                )
+                .await?;
+            if decided.is_none() {
+                return Err(Fail(
+                    AppError::new(ErrorCode::TransferDeclined, "You declined this transfer."),
+                    true,
+                ));
+            }
+            let _ = self.0.store.resume_set_approved(tid, &time::now());
+            self.set_state(tid, TransferState::Resuming, false, None);
+        }
+
+        let pending = prepare_partial(plan, rec, &done).await;
+        let mut done_sorted: Vec<u32> = done.iter().copied().collect();
+        done_sorted.sort_unstable();
+        let state = Msg::ResumeState {
+            skip: plan.skip.iter().copied().collect(),
+            done: done_sorted,
+            current: pending.as_ref().map(|p| ResumePoint {
+                id: p.id,
+                offset: p.offset,
+                blake3: *p.hasher.finalize().as_bytes(),
+            }),
+        };
+        link.put(&state).await.map_err(|e| Fail(e, false))?;
+        self.set_state(tid, TransferState::Transferring, false, None);
+        self.receive_files(tid, &dev.id, link, plan, token, true, &done, pending)
+            .await
     }
 
     /// Make every file in `batch` durable with one flush, then put each in
     /// place. A file only ever appears under its real name after it matched
-    /// the sender's hash and reached the disk.
+    /// the sender's hash and reached the disk. With `record`, files put in
+    /// place are noted for resume.
     async fn commit(
         &self,
         batch: &mut Batch,
         choices: &HashMap<u32, ConflictPolicy>,
         failed: &mut Vec<u32>,
+        record: Option<&str>,
+        (tid, dest): (&str, &Path),
     ) {
         if batch.files.is_empty() {
             return;
         }
-        let synced = match batch.last.take() {
-            Some(f) => full_sync(f).await,
-            None => Ok(()),
-        };
+        let synced = full_sync(std::mem::take(&mut batch.handles)).await;
         batch.bytes = 0;
+        let mut placed = Vec::new();
         for v in std::mem::take(&mut batch.files) {
             if let Err(e) = &synced {
                 tracing::warn!(error = %e, "received files couldn't be flushed to disk");
@@ -1436,292 +2624,283 @@ impl Node {
                 tracing::warn!(error = %e, "received file couldn't be put in place");
                 let _ = std::fs::remove_file(&v.part);
                 failed.push(v.id);
+            } else {
+                placed.push(v.id);
+                let row = fp_store::transfers::TransferItemRow {
+                    item_id: format!("item-{}", v.id),
+                    seq: v.id,
+                    rel_path: v.rel,
+                    size: v.size,
+                    local_path: Some(final_path),
+                    base_dir: Some(dest.to_path_buf()),
+                };
+                if let Err(e) = self.0.store.transfer_item_record(tid, &row, "done") {
+                    tracing::warn!(error = %e, "received file not recorded");
+                }
+            }
+        }
+        if let Some(tid) = record {
+            if let Err(e) = self.0.store.resume_add_done(tid, &placed) {
+                tracing::warn!(error = %e, "finished files not recorded for resume");
             }
         }
     }
 
+    /// Flush the current partial file and record its length, so a resume
+    /// continues from there.
+    async fn keep_partial(&self, tid: &str, cur: &mut Option<Incoming>) {
+        let Some(mut c) = cur.take() else { return };
+        let ok = c.file.flush().await.is_ok() && c.file.sync_data().await.is_ok();
+        drop(c.file);
+        if ok {
+            let _ = self.0.store.resume_set_current(tid, Some(c.id), c.written);
+        } else {
+            let _ = std::fs::remove_file(&c.part);
+            let _ = self.0.store.resume_set_current(tid, None, 0);
+        }
+    }
+
+    /// Receive file data until `AllSent`. Shared by new and resumed
+    /// transfers; `done_before` files are already in place, and `pending` is
+    /// a kept partial file the sender may continue with `FileResume`.
     #[allow(clippy::too_many_arguments)]
-    async fn receive_inner(
+    async fn receive_files(
         &self,
         tid: &str,
-        dev: &DeviceRecord,
-        who: &str,
-        offer: &Offer,
-        items: Vec<TransferItemSummary>,
-        total: u64,
-        files: Vec<PathBuf>,
-        wr: &mut Wr,
-        msgs: &mut Rx,
+        device_id: &str,
+        link: &mut Link,
+        plan: &RecvPlan,
         token: &CancellationToken,
+        resumable: bool,
+        done_before: &HashSet<u32>,
+        mut pending: Option<Pending>,
     ) -> Result<(), Fail> {
-        let device = self.device(&dev.id).unwrap_or_else(|| Device {
-            device_id: dev.id.clone(),
-            name: who.to_string(),
-            os: dev.os,
-            os_version: dev.os_version.clone(),
-            state: DeviceState::Trusted,
-            address: None,
-            last_seen_at: dev.last_seen_at.clone(),
-            fingerprint: dev.fingerprint.clone(),
-        });
-        let (tx, rx) = oneshot::channel();
-        lock(&self.0.approvals).insert(tid.to_string(), tx);
-        self.emit(
-            ev::TRANSFER_INCOMING,
-            &TransferIncoming {
-                transfer_id: tid.to_string(),
-                device,
-                items,
-                file_count: offer.files.len() as u32,
-                total_bytes: total,
-                default_dest: self.0.downloads_dir.to_string_lossy().into_owned(),
-            },
-        );
-
-        let decision = tokio::select! {
-            d = rx => d.unwrap_or(Decision::Decline),
-            _ = token.cancelled() => Decision::Decline,
-            _ = tokio::time::sleep(APPROVAL_TTL) => Decision::Decline,
-            m = msgs.recv() => {
-                lock(&self.0.approvals).remove(tid);
-                return Err(Fail(peer_msg(m, who).err().unwrap_or_else(mismatch), false));
-            }
-        };
-        lock(&self.0.approvals).remove(tid);
-        let dest = match decision {
-            Decision::Decline => {
-                let _ = write_msg(wr, &Msg::OfferReply { accept: false }).await;
-                return Err(Fail(
-                    AppError::new(ErrorCode::TransferDeclined, "You declined this transfer."),
-                    false,
-                ));
-            }
-            Decision::Accept(d) => d,
-        };
         let io = |e: std::io::Error| Fail(AppError::from_io(&e), true);
-        std::fs::create_dir_all(&dest).map_err(io)?;
-        let dest = std::fs::canonicalize(&dest).map_err(io)?;
-        put(wr, &Msg::OfferReply { accept: true }, who)
-            .await
-            .map_err(|e| Fail(e, false))?;
-
-        // Conflicts are settled before any data moves.
-        let mut choices: HashMap<u32, ConflictPolicy> = HashMap::new();
-        let mut skip = Vec::new();
-        let mut for_all: Option<ConflictPolicy> = None;
-        for (f, rel) in offer.files.iter().zip(&files) {
-            let Ok(meta) = std::fs::symlink_metadata(dest.join(rel)) else {
-                continue;
-            };
-            let choice = match for_all {
-                Some(c) => c,
-                None => {
-                    let item_id = format!("item-{}", f.id);
-                    let key = (tid.to_string(), item_id.clone());
-                    let (ctx, crx) = oneshot::channel();
-                    lock(&self.0.conflicts).insert(key.clone(), ctx);
-                    self.emit(
-                        ev::TRANSFER_CONFLICT,
-                        &TransferConflict {
-                            transfer_id: tid.to_string(),
-                            item_id,
-                            name: f.rel_path.clone(),
-                            incoming_size_bytes: f.size_bytes,
-                            existing_size_bytes: meta.len(),
-                            existing_modified_at: meta.modified().ok().map(time::to_rfc3339),
-                        },
-                    );
-                    let answer = tokio::select! {
-                        r = crx => r.ok(),
-                        _ = token.cancelled() => None,
-                        m = msgs.recv() => {
-                            lock(&self.0.conflicts).remove(&key);
-                            return Err(Fail(peer_msg(m, who).err().unwrap_or_else(mismatch), false));
-                        }
-                    };
-                    lock(&self.0.conflicts).remove(&key);
-                    let Some((c, all)) = answer else {
-                        return Err(Fail(AppError::cancelled(), true));
-                    };
-                    if all {
-                        for_all = Some(c);
-                    }
-                    c
-                }
-            };
-            match choice {
-                ConflictPolicy::Skip => skip.push(f.id),
-                // A folder in the way can't be replaced by a file.
-                ConflictPolicy::Replace if meta.is_dir() => {
-                    choices.insert(f.id, ConflictPolicy::KeepBoth);
-                }
-                c => {
-                    choices.insert(f.id, c);
-                }
-            }
-        }
-        put(wr, &Msg::Plan { skip: skip.clone() }, who)
-            .await
-            .map_err(|e| Fail(e, false))?;
-        self.set_state(tid, TransferState::Transferring, false, None);
-
-        let by_id: HashMap<u32, (&WireFile, &PathBuf)> = offer
+        let dest = &plan.dest;
+        let choices: HashMap<u32, ConflictPolicy> = plan.choices.iter().copied().collect();
+        let by_id: HashMap<u32, (&WireFile, &PathBuf)> = plan
             .files
             .iter()
-            .zip(&files)
+            .zip(&plan.rels)
             .map(|(f, p)| (f.id, (f, p)))
             .collect();
-        let skip: HashSet<u32> = skip.into_iter().collect();
-        let planned: Vec<&WireFile> = offer
+        let skip = &plan.skip;
+        let planned: Vec<&WireFile> = plan
             .files
             .iter()
             .filter(|f| !skip.contains(&f.id))
             .collect();
         let mut prog = Progress::new(
             tid,
-            &dev.id,
+            device_id,
             planned.iter().map(|f| f.size_bytes).sum(),
             planned.len() as u32,
         );
+        if !done_before.is_empty() || pending.is_some() {
+            let done: Vec<&&WireFile> = planned
+                .iter()
+                .filter(|f| done_before.contains(&f.id))
+                .collect();
+            prog.resume_from(done.iter().map(|f| f.size_bytes).sum(), done.len() as u32);
+        }
         let mut failed: Vec<u32> = Vec::new();
         let mut cur: Option<Incoming> = None;
-        let protocol = |cur: &mut Option<Incoming>| {
-            discard(cur);
-            Fail(mismatch(), true)
-        };
+        let record = resumable.then_some(tid);
         // Verified files waiting for one shared flush to disk before they're
         // put in place (see `commit`).
         let mut batch = Batch::default();
 
-        let outcome: Result<(), Fail> = async {
-        loop {
-            let m = tokio::select! {
-                _ = token.cancelled() => {
-                    discard(&mut cur);
-                    return Err(Fail(AppError::cancelled(), true));
-                }
-                m = msgs.recv() => m,
+        // Where file `id` goes, checked to stay inside the chosen folder.
+        let open_target = |id: u32| -> Result<(PathBuf, PathBuf, u64), Fail> {
+            let Some((wf, rel)) = by_id
+                .get(&id)
+                .filter(|_| !skip.contains(&id) && !done_before.contains(&id))
+            else {
+                return Err(Fail(mismatch(), true));
             };
-            match m {
-                Some(Ok(Msg::FileStart { id })) => {
-                    let Some((wf, rel)) = by_id
-                        .get(&id)
-                        .filter(|_| !skip.contains(&id) && cur.is_none())
-                    else {
-                        return Err(protocol(&mut cur));
-                    };
-                    let target = dest.join(rel);
-                    let parent = target.parent().unwrap_or(&dest).to_path_buf();
-                    std::fs::create_dir_all(&parent).map_err(io)?;
-                    // Never write outside the chosen folder, even through a
-                    // symlinked folder that was already there.
-                    if !std::fs::canonicalize(&parent)
-                        .map(|p| p.starts_with(&dest))
-                        .unwrap_or(false)
-                    {
-                        return Err(Fail(AppError::new(ErrorCode::PathNotAllowed, "A file in this transfer would have been saved outside the folder you chose, so the transfer was stopped."), true));
-                    }
-                    let part = part_path(&target);
-                    let file = tokio::fs::File::create(&part).await.map_err(io)?;
-                    cur = Some(Incoming {
-                        id,
-                        target,
-                        part,
-                        file,
-                        hasher: blake3::Hasher::new(),
-                        written: 0,
-                        expected: wf.size_bytes,
-                    });
-                }
-                Some(Ok(Msg::Chunk(data))) => {
-                    let Some(c) = cur.as_mut() else {
-                        return Err(protocol(&mut cur));
-                    };
-                    // Never write more than the user approved.
-                    if c.written + data.len() as u64 > c.expected {
-                        return Err(protocol(&mut cur));
-                    }
-                    if let Err(e) = c.file.write_all(&data).await {
+            let target = dest.join(rel);
+            let parent = target.parent().unwrap_or(dest).to_path_buf();
+            std::fs::create_dir_all(&parent).map_err(io)?;
+            // Never write outside the chosen folder, even through a
+            // symlinked folder that was already there.
+            if !std::fs::canonicalize(&parent)
+                .map(|p| p.starts_with(dest))
+                .unwrap_or(false)
+            {
+                return Err(Fail(AppError::new(ErrorCode::PathNotAllowed, "A file in this transfer would have been saved outside the folder you chose, so the transfer was stopped."), true));
+            }
+            let part = part_path(&target);
+            Ok((target, part, wf.size_bytes))
+        };
+
+        let outcome: Result<(), Fail> = async {
+            loop {
+                let m = tokio::select! {
+                    _ = token.cancelled() => {
                         discard(&mut cur);
-                        return Err(io(e));
+                        return Err(Fail(AppError::cancelled(), true));
                     }
-                    c.hasher.update(&data);
-                    c.written += data.len() as u64;
-                    let name = by_id
-                        .get(&c.id)
-                        .map(|(f, _)| f.rel_path.clone())
-                        .unwrap_or_default();
-                    prog.add(self, data.len() as u64, &name);
-                }
-                Some(Ok(Msg::FileEnd { blake3 })) => {
-                    let Some(mut c) = cur.take() else {
-                        return Err(protocol(&mut cur));
-                    };
-                    let flushed = match c.file.flush().await {
-                        Ok(()) => light_sync(&c.file).await,
-                        Err(e) => Err(e),
-                    };
-                    let ok = flushed.is_ok()
-                        && c.written == c.expected
-                        && c.hasher.finalize().as_bytes() == &blake3;
-                    if ok {
-                        batch.bytes += c.written;
-                        batch.files.push(Verified { id: c.id, target: c.target, part: c.part });
-                        batch.last = Some(c.file);
-                        if batch.files.len() >= BATCH_FILES || batch.bytes >= BATCH_BYTES {
-                            self.commit(&mut batch, &choices, &mut failed).await;
+                    m = link.msgs.recv() => m,
+                };
+                match m {
+                    Some(Ok(Msg::FileStart { id })) => {
+                        if cur.is_some() {
+                            discard(&mut cur);
+                            return Err(Fail(mismatch(), true));
                         }
-                    } else {
-                        drop(c.file);
-                        tracing::warn!(file = c.id, "received file failed verification");
-                        let _ = std::fs::remove_file(&c.part);
-                        failed.push(c.id);
+                        let (target, part, expected) = open_target(id)?;
+                        if pending.as_ref().is_some_and(|p| p.id == id) {
+                            pending = None; // the sender starts this file over
+                        }
+                        let file = tokio::fs::File::create(&part).await.map_err(io)?;
+                        cur = Some(Incoming {
+                            id,
+                            target,
+                            part,
+                            file,
+                            hasher: blake3::Hasher::new(),
+                            written: 0,
+                            expected,
+                            unsynced: 0,
+                        });
                     }
-                    prog.file_done(self);
-                }
-                Some(Ok(Msg::FileFailed { id })) => {
-                    failed.push(id);
-                    prog.file_done(self);
-                }
-                Some(Ok(Msg::AllSent)) => {
-                    if cur.is_some() {
-                        return Err(protocol(&mut cur));
+                    Some(Ok(Msg::FileResume { id, offset })) => {
+                        let p = pending
+                            .take()
+                            .filter(|p| p.id == id && p.offset == offset && cur.is_none());
+                        let Some(p) = p else {
+                            discard(&mut cur);
+                            return Err(Fail(mismatch(), true));
+                        };
+                        let (target, part, expected) = open_target(id)?;
+                        prog.add_resumed(offset);
+                        cur = Some(Incoming {
+                            id,
+                            target,
+                            part,
+                            file: p.file,
+                            hasher: p.hasher,
+                            written: offset,
+                            expected,
+                            unsynced: 0,
+                        });
                     }
-                    self.commit(&mut batch, &choices, &mut failed).await;
-                    self.set_state(tid, TransferState::Verifying, false, None);
-                    put(
-                        wr,
-                        &Msg::Done {
+                    Some(Ok(Msg::Chunk(data))) => {
+                        let Some(c) = cur.as_mut() else {
+                            return Err(Fail(mismatch(), true));
+                        };
+                        // Never write more than the user approved.
+                        if c.written + data.len() as u64 > c.expected {
+                            discard(&mut cur);
+                            return Err(Fail(mismatch(), true));
+                        }
+                        if let Err(e) = c.file.write_all(&data).await {
+                            discard(&mut cur);
+                            return Err(io(e));
+                        }
+                        c.hasher.update(&data);
+                        c.written += data.len() as u64;
+                        c.unsynced += data.len() as u64;
+                        if resumable && c.unsynced >= CHECKPOINT_BYTES {
+                            c.unsynced = 0;
+                            if c.file.flush().await.is_ok() && c.file.sync_data().await.is_ok() {
+                                let _ = self.0.store.resume_set_current(tid, Some(c.id), c.written);
+                            }
+                        }
+                        let name = by_id
+                            .get(&c.id)
+                            .map(|(f, _)| f.rel_path.clone())
+                            .unwrap_or_default();
+                        prog.add(self, data.len() as u64, &name);
+                    }
+                    Some(Ok(Msg::FileEnd { blake3 })) => {
+                        let Some(mut c) = cur.take() else {
+                            return Err(Fail(mismatch(), true));
+                        };
+                        let flushed = match c.file.flush().await {
+                            Ok(()) => light_sync(&c.file).await,
+                            Err(e) => Err(e),
+                        };
+                        let ok = flushed.is_ok()
+                            && c.written == c.expected
+                            && c.hasher.finalize().as_bytes() == &blake3;
+                        if ok {
+                            batch.bytes += c.written;
+                            let rel = by_id
+                                .get(&c.id)
+                                .map(|(f, _)| f.rel_path.clone())
+                                .unwrap_or_default();
+                            batch.files.push(Verified {
+                                id: c.id,
+                                target: c.target,
+                                part: c.part,
+                                rel,
+                                size: c.written,
+                            });
+                            batch.keep(c.file);
+                            if batch.files.len() >= BATCH_FILES || batch.bytes >= BATCH_BYTES {
+                                self.commit(&mut batch, &choices, &mut failed, record, (tid, dest))
+                                    .await;
+                            }
+                        } else {
+                            drop(c.file);
+                            tracing::warn!(file = c.id, "received file failed verification");
+                            let _ = std::fs::remove_file(&c.part);
+                            failed.push(c.id);
+                        }
+                        prog.file_done(self);
+                    }
+                    Some(Ok(Msg::FileFailed { id })) => {
+                        failed.push(id);
+                        prog.file_done(self);
+                    }
+                    Some(Ok(Msg::AllSent)) => {
+                        if cur.is_some() {
+                            discard(&mut cur);
+                            return Err(Fail(mismatch(), true));
+                        }
+                        self.commit(&mut batch, &choices, &mut failed, record, (tid, dest))
+                            .await;
+                        self.set_state(tid, TransferState::Verifying, false, None);
+                        link.put(&Msg::Done {
                             failed: failed.clone(),
-                        },
-                        who,
-                    )
-                    .await
-                    .map_err(|e| Fail(e, false))?;
-                    prog.emit_now(self);
-                    break;
-                }
-                other => {
-                    discard(&mut cur);
-                    let e = match other {
-                        Some(Ok(Msg::Cancel))
-                        | Some(Ok(Msg::Reject { .. }))
-                        | None
-                        | Some(Err(_)) => peer_msg(other, who)
-                            .err()
-                            .unwrap_or_else(|| disconnected(who)),
-                        _ => return Err(Fail(mismatch(), true)),
-                    };
-                    return Err(Fail(e, false));
+                        })
+                        .await
+                        .map_err(|e| Fail(e, false))?;
+                        prog.emit_now(self);
+                        break;
+                    }
+                    other => {
+                        let ended = matches!(
+                            other,
+                            Some(Ok(Msg::Cancel))
+                                | Some(Ok(Msg::Reject { .. }))
+                                | None
+                                | Some(Err(_))
+                        );
+                        if !ended {
+                            discard(&mut cur);
+                            return Err(Fail(mismatch(), true));
+                        }
+                        let e = link.peer(other).err().unwrap_or_else(|| link.lost(None));
+                        // A drop keeps the partial file for resume; anything
+                        // else (the sender cancelled, an error) removes it.
+                        if resumable && reason_of(&e).is_some() {
+                            self.keep_partial(tid, &mut cur).await;
+                        } else {
+                            discard(&mut cur);
+                        }
+                        return Err(Fail(e, false));
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
         }
         .await;
         // Files already verified are kept even if the transfer then stopped,
         // as they were before batching.
-        self.commit(&mut batch, &choices, &mut failed).await;
+        self.commit(&mut batch, &choices, &mut failed, record, (tid, dest))
+            .await;
         outcome?;
         if failed.is_empty() {
             Ok(())
@@ -1737,6 +2916,401 @@ impl Node {
     }
 }
 
+// ------------------------------------------------------------ connections
+
+/// The write half of a transfer connection, shared with the heartbeat.
+#[derive(Clone)]
+struct Writer(Arc<tokio::sync::Mutex<WriteHalf<Stream>>>);
+
+impl Writer {
+    async fn send(&self, m: &Msg) -> Result<(), WireError> {
+        let mut w = self.0.lock().await;
+        write_msg(&mut *w, m).await
+    }
+
+    async fn shutdown(&self) {
+        let _ = self.0.lock().await.shutdown().await;
+    }
+}
+
+/// An open transfer connection.
+struct Link {
+    wr: Writer,
+    msgs: Rx,
+    /// Protocol 2: heartbeat and resume.
+    v2: bool,
+    who: String,
+    /// Set when this side cut the connection itself, and why.
+    forced: Arc<Mutex<Option<InterruptReason>>>,
+    /// This computer slept during the session.
+    slept: Arc<AtomicBool>,
+    /// Test fault: stop pinging.
+    stalled: Arc<AtomicBool>,
+    killer: Option<Arc<std::net::TcpStream>>,
+    /// Cancel to cut the connection (as a drop).
+    kill: CancellationToken,
+    /// Ends the heartbeat and watcher when the link goes away.
+    stop: CancellationToken,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+impl Link {
+    fn reason(&self, e: Option<&WireError>) -> InterruptReason {
+        if let Some(r) = *lock(&self.forced) {
+            return r;
+        }
+        if self.slept.load(Ordering::SeqCst) {
+            return InterruptReason::Slept;
+        }
+        match e {
+            Some(WireError::Io(io)) => io_reason(io),
+            _ => InterruptReason::ConnectionLost,
+        }
+    }
+
+    /// The connection is gone: an error carrying the reason.
+    fn lost(&self, e: Option<&WireError>) -> AppError {
+        let reason = self.reason(e);
+        if !self.v2 {
+            return disconnected(&self.who);
+        }
+        dropped(reason, &self.who)
+    }
+
+    /// Turn what the peer sent into the next message or the reason it ended.
+    fn peer(&self, m: Option<Result<Msg, WireError>>) -> Result<Msg, AppError> {
+        match m {
+            Some(Ok(Msg::Cancel)) => Err(AppError::new(
+                ErrorCode::Cancelled,
+                format!("{} cancelled the transfer.", self.who),
+            )),
+            Some(Ok(Msg::Reject { code, message })) => Err(from_reject(&code, message)),
+            Some(Ok(m)) => Ok(m),
+            Some(Err(e)) => Err(self.lost(Some(&e))),
+            None => Err(self.lost(None)),
+        }
+    }
+
+    async fn put(&self, m: &Msg) -> Result<(), AppError> {
+        self.wr.send(m).await.map_err(|e| self.lost(Some(&e)))
+    }
+
+    /// Write; if the connection is gone, report the reason the peer gave
+    /// (e.g. the receiver cancelled) rather than a bare "connection lost".
+    async fn put_or_why(&mut self, m: &Msg) -> Result<(), AppError> {
+        let err = match self.wr.send(m).await {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        match timeout(Duration::from_millis(500), self.msgs.recv()).await {
+            Ok(m @ Some(Ok(_))) => Err(self.peer(m).err().unwrap_or_else(|| self.lost(Some(&err)))),
+            Ok(Some(Err(e))) => Err(self.lost(Some(&e))),
+            _ => Err(self.lost(Some(&err))),
+        }
+    }
+
+    /// Wait for the next message from the peer, or local cancel.
+    async fn next(&mut self, token: &CancellationToken) -> Result<Msg, AppError> {
+        tokio::select! {
+            _ = token.cancelled() => {
+                let _ = self.wr.send(&Msg::Cancel).await;
+                Err(AppError::cancelled())
+            }
+            m = self.msgs.recv() => self.peer(m),
+        }
+    }
+
+    /// Non-blocking check for a cancel or error from the peer mid-stream.
+    fn check(&mut self) -> Result<(), AppError> {
+        match self.msgs.try_recv() {
+            Ok(m) => self.peer(Some(m)).map(|_| ()),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(()),
+            Err(mpsc::error::TryRecvError::Disconnected) => Err(self.lost(None)),
+        }
+    }
+
+    /// After telling the peer why we stopped, keep reading briefly so closing
+    /// the socket with unread data doesn't reset the connection and lose the
+    /// message.
+    async fn linger(&mut self) {
+        self.wr.shutdown().await;
+        let _ = timeout(Duration::from_secs(2), async {
+            while self.msgs.recv().await.is_some() {}
+        })
+        .await;
+    }
+
+    /// Test fault: cut the connection as if the network dropped.
+    fn cut(&self) -> AppError {
+        *lock(&self.forced) = Some(InterruptReason::ConnectionLost);
+        if let Some(k) = &self.killer {
+            let _ = k.shutdown(std::net::Shutdown::Both);
+        }
+        self.lost(None)
+    }
+
+    /// Test fault: go silent until the other side gives up.
+    async fn stall(&mut self, token: &CancellationToken) -> AppError {
+        self.stalled.store(true, Ordering::SeqCst);
+        loop {
+            tokio::select! {
+                _ = token.cancelled() => return AppError::cancelled(),
+                m = self.msgs.recv() => match m {
+                    Some(Ok(_)) => continue,
+                    other => return self.peer(other).err().unwrap_or_else(|| self.lost(None)),
+                },
+            }
+        }
+    }
+}
+
+fn io_reason(e: &std::io::Error) -> InterruptReason {
+    use std::io::ErrorKind as K;
+    match e.kind() {
+        K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => {
+            InterruptReason::PeerQuit
+        }
+        K::NetworkUnreachable | K::NetworkDown | K::HostUnreachable | K::AddrNotAvailable => {
+            InterruptReason::NetworkLost
+        }
+        _ => InterruptReason::ConnectionLost,
+    }
+}
+
+fn reason_str(r: InterruptReason) -> String {
+    serde_json::to_value(r)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+/// A dropped connection (protocol 2), with the reason in `details.reason`.
+fn dropped(reason: InterruptReason, who: &str) -> AppError {
+    let message = match reason {
+        InterruptReason::ConnectionLost => {
+            format!("Lost contact with {who}: nothing was heard for a while.")
+        }
+        InterruptReason::NetworkLost => "This computer lost its network connection.".into(),
+        InterruptReason::PeerQuit => {
+            format!("{who} closed the connection (FilePorter quit or the computer shut down).")
+        }
+        InterruptReason::Slept => "This computer went to sleep during the transfer.".into(),
+        InterruptReason::AppClosed => "FilePorter was closed before the transfer finished.".into(),
+    };
+    AppError::new(ErrorCode::PeerDisconnected, message)
+        .with_details(serde_json::json!({ "reason": reason_str(reason) }))
+}
+
+/// The interrupt reason carried by a [`dropped`] error.
+fn reason_of(e: &AppError) -> Option<InterruptReason> {
+    if e.code != ErrorCode::PeerDisconnected {
+        return None;
+    }
+    let r = e.details.as_ref()?.get("reason")?.clone();
+    serde_json::from_value(r).ok()
+}
+
+/// Couldn't connect at all (as opposed to a connection that dropped).
+fn is_unreachable(e: &AppError) -> bool {
+    e.code == ErrorCode::PeerDisconnected && reason_of(e).is_none()
+}
+
+fn cant_resume() -> AppError {
+    AppError::not_found("This transfer can't be resumed any more. Send it again.")
+}
+
+fn too_old(who: &str) -> AppError {
+    AppError::new(
+        ErrorCode::ProtocolMismatch,
+        format!("{who} runs an older FilePorter that can't resume transfers. Use Retry to send everything again."),
+    )
+}
+
+// ------------------------------------------------------------- resume data
+
+enum SendPlan<'a> {
+    Fresh(&'a Selection),
+    Resume,
+}
+
+/// A file as the sender offered it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SendFile {
+    abs: PathBuf,
+    rel: String,
+    size: u64,
+    /// Nanoseconds since 1970, when picked.
+    mtime: Option<u64>,
+}
+
+fn mtime_ns(t: Option<SystemTime>) -> Option<u64> {
+    t?.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_nanos() as u64)
+}
+
+impl From<&crate::selection::SelFile> for SendFile {
+    fn from(f: &crate::selection::SelFile) -> Self {
+        Self {
+            abs: f.abs.clone(),
+            rel: f.rel.clone(),
+            size: f.size,
+            mtime: mtime_ns(f.mtime),
+        }
+    }
+}
+
+impl SendFile {
+    /// Same size and modified time as when it was offered.
+    fn unchanged(&self) -> bool {
+        std::fs::metadata(&self.abs).is_ok_and(|m| {
+            m.len() == self.size
+                && (self.mtime.is_none() || mtime_ns(m.modified().ok()) == self.mtime)
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SendManifest {
+    files: Vec<SendFile>,
+}
+
+/// What the receiver agreed to, kept for resume.
+#[derive(Serialize, Deserialize)]
+struct RecvPlan {
+    dest: PathBuf,
+    items: Vec<TransferItemSummary>,
+    files: Vec<WireFile>,
+    /// Sanitised relative paths, one per file.
+    rels: Vec<PathBuf>,
+    skip: HashSet<u32>,
+    choices: Vec<(u32, ConflictPolicy)>,
+}
+
+/// The partial file a receiver's resume record points at.
+fn kept_part(rec: &ResumeRecord) -> Option<PathBuf> {
+    if rec.role != ResumeRole::Receiver {
+        return None;
+    }
+    let id = rec.current_file?;
+    let plan: RecvPlan = serde_json::from_str(&rec.manifest).ok()?;
+    let i = plan.files.iter().position(|f| f.id == id)?;
+    Some(part_path(&plan.dest.join(plan.rels.get(i)?)))
+}
+
+/// A kept partial file, re-hashed and ready to continue.
+struct Pending {
+    id: u32,
+    offset: u64,
+    hasher: blake3::Hasher,
+    file: tokio::fs::File,
+}
+
+/// Open the kept partial file, cut it to the length known to be on disk,
+/// and hash that much. `None` (and the stale part removed) if it's unusable.
+async fn prepare_partial(
+    plan: &RecvPlan,
+    rec: &ResumeRecord,
+    done: &HashSet<u32>,
+) -> Option<Pending> {
+    let id = rec.current_file?;
+    let part = kept_part(rec)?;
+    let size = plan.files.iter().find(|f| f.id == id)?.size_bytes;
+    let offset = rec.current_offset;
+    if done.contains(&id) || plan.skip.contains(&id) || offset > size {
+        let _ = std::fs::remove_file(&part);
+        return None;
+    }
+    let res = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&part)?;
+        if f.metadata()?.len() < offset {
+            drop(f);
+            let _ = std::fs::remove_file(&part);
+            return Err(std::io::Error::other(
+                "partial file is shorter than recorded",
+            ));
+        }
+        f.set_len(offset)?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut hasher = blake3::Hasher::new();
+        std::io::copy(&mut (&mut f).take(offset), &mut hasher)?;
+        f.seek(SeekFrom::Start(offset))?;
+        Ok((f, hasher))
+    })
+    .await
+    .ok()?;
+    match res {
+        Ok((f, hasher)) => Some(Pending {
+            id,
+            offset,
+            hasher,
+            file: tokio::fs::File::from_std(f),
+        }),
+        Err(e) => {
+            tracing::info!(error = %e, "kept partial file not usable; that file starts over");
+            None
+        }
+    }
+}
+
+/// BLAKE3 state after the first `n` bytes of `path`.
+async fn hash_prefix(path: PathBuf, n: u64) -> std::io::Result<blake3::Hasher> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let f = std::fs::File::open(path)?;
+        let mut hasher = blake3::Hasher::new();
+        let copied = std::io::copy(&mut f.take(n), &mut hasher)?;
+        if copied != n {
+            return Err(std::io::Error::other("file is shorter than expected"));
+        }
+        Ok(hasher)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Upload limit: a token bucket with a quarter second of burst.
+struct Limiter {
+    tokens: f64,
+    last: Instant,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Self {
+            tokens: 0.0,
+            last: Instant::now(),
+        }
+    }
+
+    async fn take(&mut self, n: usize, kbps: u32) {
+        let now = Instant::now();
+        if kbps == 0 {
+            self.tokens = 0.0;
+            self.last = now;
+            return;
+        }
+        let rate = kbps as f64 * 125.0; // bytes per second
+        self.tokens = (self.tokens + rate * (now - self.last).as_secs_f64()).min(rate / 4.0);
+        self.last = now;
+        self.tokens -= n as f64;
+        if self.tokens < 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(-self.tokens / rate)).await;
+        }
+    }
+}
+
+// --------------------------------------------------------------- receiving
+
 struct Incoming {
     id: u32,
     target: PathBuf,
@@ -1745,6 +3319,8 @@ struct Incoming {
     hasher: blake3::Hasher,
     written: u64,
     expected: u64,
+    /// Bytes written since the last checkpoint.
+    unsynced: u64,
 }
 
 /// Flush a received file in groups: up to this many files or bytes share one
@@ -1758,27 +3334,38 @@ struct Verified {
     id: u32,
     target: PathBuf,
     part: PathBuf,
+    rel: String,
+    size: u64,
 }
 
 #[derive(Default)]
 struct Batch {
     files: Vec<Verified>,
     bytes: u64,
-    /// The newest file's handle, used for the batch's full flush.
-    last: Option<tokio::fs::File>,
+    /// Handles for the batch's flush: the newest file's on macOS and Linux
+    /// (one flush covers all), every file's elsewhere (Windows).
+    handles: Vec<tokio::fs::File>,
+}
+
+impl Batch {
+    fn keep(&mut self, f: tokio::fs::File) {
+        if cfg!(any(target_vendor = "apple", target_os = "linux")) {
+            self.handles.clear();
+        }
+        self.handles.push(f);
+    }
 }
 
 /// Per-file step of the two-step flush.
 /// macOS: plain `fsync` hands the file's data to the drive (cheap); the
 /// batch's `F_FULLFSYNC` then empties the drive's cache for all of them.
-/// Linux: nothing here; the batch's `syncfs` writes every file at once.
-/// Elsewhere (Windows): a full flush per file, as before.
+/// Linux and Windows: nothing here; the batch flush does the work.
 async fn light_sync(f: &tokio::fs::File) -> std::io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
         use std::os::fd::AsRawFd;
         let std = f.try_clone().await?.into_std().await;
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             // SAFETY: `std` owns a valid descriptor for the whole call.
             if unsafe { libc::fsync(std.as_raw_fd()) } == 0 {
                 Ok(())
@@ -1787,29 +3374,36 @@ async fn light_sync(f: &tokio::fs::File) -> std::io::Result<()> {
             }
         })
         .await
-        .map_err(std::io::Error::other)?;
+        .map_err(std::io::Error::other)?
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_vendor = "apple"))]
     {
         let _ = f;
-        return Ok(());
+        Ok(())
     }
-    #[allow(unreachable_code)]
-    f.sync_all().await
 }
 
 /// Batch step of the two-step flush; see [`light_sync`].
-async fn full_sync(f: tokio::fs::File) -> std::io::Result<()> {
+/// macOS: `F_FULLFSYNC` on the newest file. Linux: one `syncfs`. Windows
+/// (and elsewhere): one blocking pass of `FlushFileBuffers` over the
+/// batch's files, instead of a flush as each file arrives.
+async fn full_sync(handles: Vec<tokio::fs::File>) -> std::io::Result<()> {
     #[cfg(target_vendor = "apple")]
     {
         // std's sync_all is F_FULLFSYNC on Apple platforms.
-        return f.sync_all().await;
+        match handles.into_iter().last() {
+            Some(f) => f.sync_all().await,
+            None => Ok(()),
+        }
     }
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
+        let Some(f) = handles.into_iter().last() else {
+            return Ok(());
+        };
         let std = f.into_std().await;
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             // SAFETY: `std` owns a valid descriptor for the whole call.
             if unsafe { libc::syncfs(std.as_raw_fd()) } == 0 {
                 Ok(())
@@ -1818,12 +3412,20 @@ async fn full_sync(f: tokio::fs::File) -> std::io::Result<()> {
             }
         })
         .await
-        .map_err(std::io::Error::other)?;
+        .map_err(std::io::Error::other)?
     }
-    #[allow(unreachable_code)]
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
     {
-        drop(f);
-        Ok(())
+        let mut files = Vec::with_capacity(handles.len());
+        for f in handles {
+            files.push(f.into_std().await);
+        }
+        tokio::task::spawn_blocking(move || {
+            // sync_all is FlushFileBuffers on Windows.
+            files.iter().try_for_each(|f| f.sync_all())
+        })
+        .await
+        .map_err(std::io::Error::other)?
     }
 }
 
@@ -1831,28 +3433,6 @@ fn discard(cur: &mut Option<Incoming>) {
     if let Some(c) = cur.take() {
         drop(c.file);
         let _ = std::fs::remove_file(&c.part);
-    }
-}
-
-/// Turn what the peer sent into the next message or the reason it ended.
-fn peer_msg(m: Option<Result<Msg, WireError>>, who: &str) -> Result<Msg, AppError> {
-    match m {
-        Some(Ok(Msg::Cancel)) => Err(AppError::new(
-            ErrorCode::Cancelled,
-            format!("{who} cancelled the transfer."),
-        )),
-        Some(Ok(Msg::Reject { code, message })) => Err(from_reject(&code, message)),
-        Some(Ok(m)) => Ok(m),
-        _ => Err(disconnected(who)),
-    }
-}
-
-/// Non-blocking check for a cancel or error from the peer mid-stream.
-fn check_peer(msgs: &mut Rx, who: &str) -> Result<(), AppError> {
-    match msgs.try_recv() {
-        Ok(m) => peer_msg(Some(m), who).map(|_| ()),
-        Err(mpsc::error::TryRecvError::Empty) => Ok(()),
-        Err(mpsc::error::TryRecvError::Disconnected) => Err(disconnected(who)),
     }
 }
 
@@ -1880,6 +3460,7 @@ fn validate_offer(o: &Offer) -> Result<Vec<PathBuf>, ()> {
     Ok(out)
 }
 
+/// Throttled progress events with a smoothed speed and time left.
 struct Progress {
     tid: String,
     device_id: String,
@@ -1887,10 +3468,17 @@ struct Progress {
     file_count: u32,
     bytes: u64,
     files: u32,
-    started: Instant,
     last: Option<Instant>,
     current: Option<String>,
+    /// Smoothed bytes per second (0 = not measured yet).
+    rate: f64,
+    /// Time and byte count of the last speed sample.
+    sample: (Instant, u64),
+    resumed_from: Option<u64>,
 }
+
+/// Weight of the newest speed sample (samples come ~10 times a second).
+const RATE_ALPHA: f64 = 0.15;
 
 impl Progress {
     fn new(tid: &str, device_id: &str, total: u64, file_count: u32) -> Self {
@@ -1901,10 +3489,27 @@ impl Progress {
             file_count,
             bytes: 0,
             files: 0,
-            started: Instant::now(),
             last: None,
             current: None,
+            rate: 0.0,
+            sample: (Instant::now(), 0),
+            resumed_from: None,
         }
+    }
+
+    /// A resumed transfer starts with these bytes and files already there.
+    fn resume_from(&mut self, bytes: u64, files: u32) {
+        self.bytes = bytes;
+        self.files = files;
+        self.sample.1 = bytes;
+        self.resumed_from = Some(bytes);
+    }
+
+    /// The sender continued a partial file: count its bytes as already there.
+    fn add_resumed(&mut self, n: u64) {
+        self.bytes += n;
+        self.sample.1 += n;
+        self.resumed_from = Some(self.resumed_from.unwrap_or(0) + n);
     }
 
     fn add(&mut self, node: &Node, n: u64, item: &str) {
@@ -1924,9 +3529,32 @@ impl Progress {
         }
     }
 
+    fn update_rate(&mut self, now: Instant) {
+        let dt = (now - self.sample.0).as_secs_f64();
+        let min = if self.rate == 0.0 { 0.001 } else { 0.05 };
+        if dt < min || (self.rate == 0.0 && self.bytes == self.sample.1) {
+            return;
+        }
+        let inst = self.bytes.saturating_sub(self.sample.1) as f64 / dt;
+        self.rate = if self.rate == 0.0 {
+            inst
+        } else {
+            RATE_ALPHA * inst + (1.0 - RATE_ALPHA) * self.rate
+        };
+        self.sample = (now, self.bytes);
+    }
+
     fn emit_now(&mut self, node: &Node) {
-        self.last = Some(Instant::now());
-        let secs = self.started.elapsed().as_secs_f64();
+        let now = Instant::now();
+        self.last = Some(now);
+        self.update_rate(now);
+        let left = self.total.saturating_sub(self.bytes);
+        let bps = (self.rate >= 1.0).then_some(self.rate as u64);
+        let seconds_left = if left == 0 {
+            Some(0)
+        } else {
+            bps.map(|r| left.div_ceil(r))
+        };
         node.emit(
             ev::TRANSFER_PROGRESS,
             &TransferProgress {
@@ -1936,7 +3564,9 @@ impl Progress {
                 total_bytes: self.total,
                 files_done: self.files,
                 file_count: self.file_count,
-                bytes_per_second: (secs > 0.2).then(|| (self.bytes as f64 / secs) as u64),
+                bytes_per_second: bps.or((left == 0).then_some(0)),
+                seconds_left,
+                resumed_from_bytes: self.resumed_from,
                 current_item: self.current.clone(),
             },
         );
@@ -1981,5 +3611,57 @@ mod tests {
         let mut o = offer(&["x"]);
         o.transfer_id = "../../x".into();
         assert!(validate_offer(&o).is_err());
+    }
+
+    #[test]
+    fn drop_reasons_round_trip_through_errors() {
+        for r in [
+            InterruptReason::ConnectionLost,
+            InterruptReason::NetworkLost,
+            InterruptReason::PeerQuit,
+            InterruptReason::Slept,
+            InterruptReason::AppClosed,
+        ] {
+            let e = dropped(r, "Desk PC");
+            assert_eq!(reason_of(&e), Some(r));
+            assert!(!is_unreachable(&e));
+        }
+        assert!(is_unreachable(&unreachable_err("Desk PC")));
+        assert_eq!(reason_of(&AppError::cancelled()), None);
+        let eof = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(io_reason(&eof), InterruptReason::PeerQuit);
+        let down = std::io::Error::from(std::io::ErrorKind::NetworkDown);
+        assert_eq!(io_reason(&down), InterruptReason::NetworkLost);
+    }
+
+    #[tokio::test]
+    async fn limiter_paces_to_the_rate() {
+        let mut l = Limiter::new();
+        let t0 = Instant::now();
+        // 800 kbps = 100,000 bytes/s; 50,000 bytes ≈ 0.5 s minus the burst.
+        for _ in 0..10 {
+            l.take(5_000, 800).await;
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        assert!((0.2..2.0).contains(&secs), "{secs}");
+        // No limit: no waiting.
+        let t1 = Instant::now();
+        for _ in 0..100 {
+            l.take(1 << 20, 0).await;
+        }
+        assert!(t1.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn speed_is_smoothed_and_time_left_follows() {
+        let mut p = Progress::new("tx-1", "d", 10_000_000, 1);
+        let t0 = p.sample.0;
+        p.bytes = 1_000_000;
+        p.update_rate(t0 + Duration::from_secs(1));
+        assert!((p.rate - 1_000_000.0).abs() < 1.0);
+        // A burst moves the average only part of the way.
+        p.bytes = 4_000_000;
+        p.update_rate(t0 + Duration::from_secs(2));
+        assert!(p.rate > 1_000_000.0 && p.rate < 2_000_000.0, "{}", p.rate);
     }
 }

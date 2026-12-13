@@ -3,12 +3,14 @@
 use std::path::PathBuf;
 
 use fp_core::dto::{
-    AcceptTransferRequest, Device, DeviceRef, ManualDeviceRequest, Page, PairRespondRequest,
-    PairingRef, PairingStarted, PickItemsRequest, PickMode, PickedItems, ResolveConflictRequest,
-    SendRequest, TransferRef, TransferStarted, TransferSummary, TransfersListRequest,
+    AcceptTransferRequest, Device, DeviceRef, DeviceSelf, ManualDeviceRequest, Page,
+    PairRespondRequest, PairingRef, PairingStarted, PickItemsRequest, PickMode, PickedItems,
+    ResolveConflictRequest, SendRequest, Settings, TransferRef, TransferStarted, TransferSummary,
+    TransfersListRequest,
 };
 use fp_core::{AppError, AppResult};
 use fp_net::{Node, Selection};
+use fp_store::Store;
 use tauri::{AppHandle, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 
@@ -23,7 +25,31 @@ fn node(state: &AppState) -> AppResult<Node> {
     })
 }
 
+/// The settings-driven parts of sharing: keep awake, upload limit and the
+/// default receive folder (shown on incoming cards).
+pub fn apply_transfer_settings(store: &Store, node: &Node, s: &Settings) {
+    node.set_keep_awake(s.keep_awake_during_transfers);
+    node.set_bandwidth_limit_kbps(s.bandwidth_limit_kbps);
+    node.set_default_dest(default_receive_dir(store, s));
+}
+
+/// The default receive folder from Settings, if it's still granted and
+/// reachable; `None` means Downloads.
+fn default_receive_dir(store: &Store, s: &Settings) -> Option<PathBuf> {
+    let id = s.default_receive_folder_id.as_deref()?;
+    let f = store.folder_get(id).ok().flatten()?;
+    f.path.is_dir().then_some(f.path)
+}
+
 // -------------------------------------------------------------- devices
+
+/// This computer's ID, name, addresses and port, for "Add by IP" on the
+/// other computer.
+#[tauri::command]
+pub async fn device_self(state: State<'_, AppState>) -> AppResult<DeviceSelf> {
+    let node = node(&state)?;
+    blocking(move || Ok(node.device_self())).await
+}
 
 /// Start advertising and looking for other computers (idempotent). Results
 /// arrive as `device://found / updated / lost`.
@@ -122,6 +148,12 @@ pub async fn transfer_cancel(state: State<'_, AppState>, req: TransferRef) -> Ap
     Ok(())
 }
 
+/// Continue an interrupted transfer where it stopped (either side).
+#[tauri::command]
+pub async fn transfer_resume(state: State<'_, AppState>, req: TransferRef) -> AppResult<()> {
+    node(&state)?.transfer_resume(&req.transfer_id).await
+}
+
 #[tauri::command]
 pub async fn transfer_retry(
     state: State<'_, AppState>,
@@ -130,7 +162,9 @@ pub async fn transfer_retry(
     node(&state)?.retry(&req.transfer_id).await
 }
 
-/// Accept into a granted folder, or Downloads by default.
+/// Accept into a granted folder, or the default receive folder from
+/// Settings (Downloads if none). Fails with `E_DISK_FULL` if the folder
+/// lacks space; the transfer then keeps waiting.
 #[tauri::command]
 pub async fn transfer_accept(
     state: State<'_, AppState>,
@@ -138,6 +172,7 @@ pub async fn transfer_accept(
 ) -> AppResult<()> {
     let node = node(&state)?;
     let store = state.store.clone();
+    let defaults = state.default_settings.clone();
     blocking(move || {
         let dest = match &req.dest_folder_id {
             Some(id) => {
@@ -152,7 +187,11 @@ pub async fn transfer_accept(
                 }
                 f.path
             }
-            None => node.downloads_dir().to_path_buf(),
+            None => {
+                let settings = store.settings_get(&defaults)?;
+                default_receive_dir(&store, &settings)
+                    .unwrap_or_else(|| node.downloads_dir().to_path_buf())
+            }
         };
         node.transfer_accept(&req.transfer_id, dest)
     })

@@ -1,0 +1,87 @@
+{
+  "command": "folder_duplicates_list",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "scanId": "scan-5b10e2d4"
+      },
+      "response": {
+        "items": [
+          {
+            "setId": "fdup-3c9a0d1e2f4b5a6c",
+            "sizeBytes": 52000000,
+            "fileCount": 1840,
+            "folders": [
+              {
+                "path": "/Users/alex/Downloads/site",
+                "relPath": "site",
+                "name": "site",
+                "context": "project"
+              },
+              {
+                "path": "/Users/alex/Downloads/site (1)",
+                "relPath": "site (1)",
+                "name": "site (1)",
+                "context": "project"
+              }
+            ],
+            "suggestedKeepRelPath": "site",
+            "recoverableBytes": 52000000
+          }
+        ],
+        "setCount": 1,
+        "recoverableBytes": 52000000,
+        "checked": true
+      }
+    },
+    {
+      "name": "paged",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "limit": 1
+      },
+      "response": {
+        "items": [
+          {
+            "setId": "fdup-3c9a0d1e2f4b5a6c",
+            "sizeBytes": 52000000,
+            "fileCount": 1840,
+            "folders": [
+              {
+                "path": "/Users/alex/Downloads/site",
+                "relPath": "site",
+                "name": "site",
+                "context": "project"
+              },
+              {
+                "path": "/Users/alex/Downloads/site (1)",
+                "relPath": "site (1)",
+                "name": "site (1)",
+                "context": "project"
+              }
+            ],
+            "suggestedKeepRelPath": "site",
+            "recoverableBytes": 52000000
+          }
+        ],
+        "setCount": 2,
+        "recoverableBytes": 60000000,
+        "checked": true,
+        "nextCursor": "o1"
+      }
+    },
+    {
+      "name": "not_checked_yet",
+      "request": {
+        "scanId": "scan-5b10e2d4"
+      },
+      "response": {
+        "items": [],
+        "setCount": 0,
+        "recoverableBytes": 0,
+        "checked": false
+      }
+    }
+  ]
+}

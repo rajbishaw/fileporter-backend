@@ -10,7 +10,9 @@
         "filesScanned": 1284,
         "foldersScanned": 37,
         "totalBytes": 18400000000,
-        "finishedAt": "2026-12-12T09:31:12Z"
+        "finishedAt": "2026-12-12T09:31:12Z",
+        "stale": false,
+        "changedSinceScan": 0
       },
       "elapsedMs": 4210,
       "skippedEntries": 3

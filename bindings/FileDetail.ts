@@ -8,4 +8,9 @@ export type FileDetail = { file: FileItem, isHidden: boolean, isReadOnly: boolea
 /**
  * BLAKE3 content hash (hex), present once computed by duplicate detection.
  */
-contentHash?: string, };
+contentHash?: string, 
+/**
+ * When the file was put in its current folder ("Date Added" in
+ * Finder). macOS only; absent elsewhere. Not the creation time.
+ */
+addedAt?: string, };

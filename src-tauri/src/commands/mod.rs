@@ -4,6 +4,7 @@
 //! - runs database and filesystem work on the blocking pool.
 
 pub mod app;
+pub mod assist;
 pub mod files;
 pub mod organize;
 pub mod sharing;

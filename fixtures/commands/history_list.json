@@ -86,10 +86,50 @@
       }
     },
     {
+      "name": "filtered",
+      "request": {
+        "kind": "categorize",
+        "status": "partiallyUndone",
+        "from": "2026-12-01T00:00:00Z",
+        "to": "2026-12-13T00:00:00Z",
+        "query": "downloads",
+        "limit": 20
+      },
+      "response": {
+        "items": [
+          {
+            "operationId": "op-7d11",
+            "kind": "categorize",
+            "title": "Organized Downloads by type",
+            "status": "partiallyUndone",
+            "itemCount": 212,
+            "succeeded": 212,
+            "failed": 0,
+            "skipped": 0,
+            "startedAt": "2026-12-08T09:30:00Z",
+            "finishedAt": "2026-12-08T09:30:30Z",
+            "undoable": true,
+            "detail": "212 files moved into category folders."
+          }
+        ]
+      }
+    },
+    {
       "name": "empty",
       "request": {},
       "response": {
         "items": []
+      }
+    },
+    {
+      "name": "bad_date",
+      "request": {
+        "from": "yesterday"
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Dates must look like 2026-03-01T00:00:00Z.",
+        "retryable": false
       }
     }
   ]

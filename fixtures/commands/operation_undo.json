@@ -11,6 +11,19 @@
       }
     },
     {
+      "name": "chosen_files",
+      "request": {
+        "id": "op-7f21",
+        "itemIds": [
+          "i0",
+          "i3"
+        ]
+      },
+      "response": {
+        "operationId": "op-8a02"
+      }
+    },
+    {
       "name": "undo_unavailable",
       "request": {
         "id": "op-7d11"
@@ -22,6 +35,17 @@
         "details": {
           "changedItems": 34
         }
+      }
+    },
+    {
+      "name": "pruned",
+      "request": {
+        "id": "op-6a00"
+      },
+      "error": {
+        "code": "E_UNDO_UNAVAILABLE",
+        "message": "History clean-up removed this operation's file-by-file record, so it can't be undone.",
+        "retryable": false
       }
     }
   ]

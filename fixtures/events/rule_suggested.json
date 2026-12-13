@@ -1,0 +1,12 @@
+{
+  "event": "rule://suggested",
+  "examples": [
+    {
+      "ruleId": "rule-3",
+      "ruleName": "Archive old installers",
+      "folderId": "fld-downloads",
+      "planId": "plan-d93a",
+      "actionCount": 4
+    }
+  ]
+}

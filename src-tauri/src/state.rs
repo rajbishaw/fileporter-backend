@@ -13,7 +13,9 @@ pub const DB_FILE: &str = "fileporter.db";
 /// Shared state handed to every command via `tauri::State<AppState>`.
 pub struct AppState {
     pub store: Arc<Store>,
-    pub jobs: JobRegistry,
+    pub jobs: Arc<JobRegistry>,
+    /// Folder watching and triggered rules (started by the app's setup).
+    pub watch: Arc<crate::services::watch::WatchService>,
     /// Defaults for settings never saved (device name comes from the OS).
     pub default_settings: Settings,
     /// Sharing (devices, pairing, transfers). `None` if it failed to start,
@@ -44,7 +46,7 @@ impl AppState {
         if interrupted > 0 {
             tracing::warn!(
                 interrupted,
-                "marked transfers interrupted by a previous exit as failed"
+                "settled transfers interrupted by a previous exit (resumable ones stay interrupted)"
             );
         }
         let settled = fp_organize::recover::recover(&store);
@@ -54,17 +56,50 @@ impl AppState {
                 "settled file operations interrupted by a previous exit"
             );
         }
+        prune_history(&store);
         Ok(Self::with_store(Arc::new(store), log_guard))
     }
 
     pub fn with_store(store: Arc<Store>, log_guard: Option<WorkerGuard>) -> Self {
+        let jobs = Arc::new(JobRegistry::default());
         Self {
+            watch: Arc::new(crate::services::watch::WatchService::new(
+                store.clone(),
+                jobs.clone(),
+            )),
             store,
-            jobs: JobRegistry::default(),
+            jobs,
             default_settings: Settings::defaults(platform::device_name()),
             node: None,
             trash: default_trash(),
             _log_guard: log_guard,
+        }
+    }
+}
+
+/// Settings `historyRetentionDays`: at startup, drop the journal of
+/// finished operations older than that (0 keeps everything).
+pub fn prune_history(store: &Store) -> u32 {
+    let days = store
+        .settings_get(&Settings::defaults(""))
+        .map(|s| s.history_retention_days)
+        .unwrap_or(0);
+    if days == 0 {
+        return 0;
+    }
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(u64::from(days) * 86_400))
+        .unwrap_or(std::time::UNIX_EPOCH);
+    match store.history_prune(&fp_core::time::to_rfc3339(cutoff)) {
+        Ok(n) => {
+            if n > 0 {
+                tracing::info!(pruned = n, days, "old History journals removed");
+            }
+            n
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "History clean-up failed");
+            0
         }
     }
 }

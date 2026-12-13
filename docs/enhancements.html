@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FilePorter backend enhancements</title>
+<meta name="claude:search" content="A proposal page for FilePorter backend upgrades: resumable transfers, keeping the computer awake during sharing, handling dropped connections, and project-aware duplicate detection so identical code files in different projects are not removed, and improvements for every existing tab, each with priority and effort. It reads like a product review memo, opening with a drawing of a 70 GB transfer that resumes instead of restarting. Also a roadmap, feature backlog or enhancement plan.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1a1a19);--ink:light-dark(#111,#ececea);--mute:light-dark(#55554f,#a9a9a3);--plane:light-dark(#d8d8d4,#2a2a28);--line:light-dark(#111,#ececea);--hi:#ffe600}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,60px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-size:clamp(32px,4.2vw,50px);line-height:1.05;font-weight:500;margin:0 0 12px}
+h2{font-size:clamp(24px,2.6vw,32px);line-height:1.1;font-weight:500;margin:0 0 10px}
+h3{font-size:18px;margin:0 0 6px}
+p{margin:0 0 12px;max-width:70ch}
+.lede{color:var(--mute);font-size:17px}
+.grey{background:var(--plane)}
+nav.scroll{display:flex;gap:6px;padding:10px max(5vw,16px);border-bottom:1px solid var(--plane);white-space:nowrap}
+nav a{color:var(--ink);text-decoration:none;padding:10px 12px;border-radius:6px;font-weight:500}
+nav a:hover,nav a:focus-visible{background:var(--plane);outline:none}
+.scroll{overflow-x:auto}.scroll a{flex:none}code{overflow-wrap:anywhere;font-size:14px}
+.hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.5fr);gap:clamp(20px,4vw,56px);align-items:center}
+.hero svg{width:100%;height:auto;display:block}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:clamp(20px,4vw,48px)}
+.step{display:grid;grid-template-columns:2em minmax(0,1fr);gap:4px 12px;padding:12px 0;border-top:1px solid var(--line)}
+.step b{font-size:15px}
+.step p{margin:0;font-size:15px}
+.note{border-left:4px solid var(--hi);padding:4px 0 4px 14px;margin:16px 0;color:var(--ink)}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:left;padding:9px 12px 9px 0;border-bottom:1px solid var(--plane);vertical-align:top}
+th{border-bottom:1px solid var(--line)}
+td:first-child{font-weight:700;white-space:nowrap}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:13px;font-weight:700;border:1px solid var(--line);white-space:nowrap}
+.p1{background:var(--hi);color:#111;border-color:#111}
+.tabs{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 6px}
+.tabs button{font:inherit;font-size:15px;min-height:44px;padding:0 14px;border:1px solid var(--line);background:var(--bg);color:var(--ink);border-radius:6px;cursor:pointer}
+.tabs button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.tabs button:focus-visible{outline:2px solid var(--hi);outline-offset:2px}
+.opt{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));border-top:1px solid var(--line);margin-top:18px}
+.opt article{padding:16px 18px 16px 0;border-bottom:1px solid var(--line)}
+.opt h3 span{display:inline-block;width:1.6em}
+.opt p{font-size:15px;margin:0 0 8px}
+.opt .meta{font-size:14px;color:var(--mute)}
+.bar{display:grid;grid-template-columns:minmax(0,13em) minmax(0,1fr) auto;gap:10px;align-items:center;margin:8px 0;font-size:15px}
+.bar i{display:block;height:16px;background:var(--ink)}
+.bar.hi i{background:var(--hi);outline:1px solid var(--ink)}
+.phase{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));border-top:1px solid var(--line)}
+.phase div{padding:16px 16px 16px 0;border-bottom:1px solid var(--line)}
+.phase b{display:block;font-size:22px;font-weight:500;margin-bottom:4px}
+.phase ul{margin:6px 0 0;padding-left:18px}
+footer{color:var(--mute);font-size:14px}
+@media(max-width:820px){.hero{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px;border-bottom:1px solid var(--plane)}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:7em;text-align:start;white-space:normal}.stack td::before{content:attr(data-l);float:inline-start;width:6.5em;margin-inline-start:-7em;white-space:normal;color:var(--mute);font-weight:400}.stack td:empty{display:none}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<nav class="scroll" aria-label="Sections"><a href="#resume">Resume</a><a href="#awake">Sleep and drops</a><a href="#projects">Project files</a><a href="#tabs">Per tab</a><a href="#contract">Contract</a><a href="#order">Order</a></nav>
+
+<header class="band">
+  <div class="wrap hero">
+    <div>
+      <h1>Make sharing survive interruptions, then sharpen every tab</h1>
+      <p class="lede">A review of the live backend. Two sharing fixes come first: transfers that pick up where they stopped, and keeping both computers awake while files move. The rest are upgrades inside the existing tabs; no new tabs are needed.</p>
+      <p class="lede">Today a dropped connection at 60 GB of 70 GB means sending all 70 GB again, and a computer that sleeps mid-transfer ends it.</p>
+    </div>
+    <svg viewBox="0 0 640 330" role="img" aria-label="A 70 GB transfer drops at 60 GB. Today it restarts from zero and resends 70 GB. With resume it continues from 60 GB and sends only the last 10 GB.">
+      <rect width="640" height="330" fill="var(--plane)"/>
+      <g font-family="Hanken Grotesk, sans-serif" fill="var(--ink)">
+        <text x="24" y="40" font-size="15" font-weight="700">Sending 70 GB, connection drops at 60 GB</text>
+        <text x="24" y="92" font-size="14">Today</text>
+        <rect x="110" y="74" width="414" height="28" fill="var(--bg)" stroke="var(--line)" stroke-width="2"/>
+        <rect x="110" y="74" width="355" height="28" fill="var(--ink)" opacity=".35"/>
+        <path d="M465 64v48" stroke="var(--line)" stroke-width="3" stroke-dasharray="4 3"/>
+        <text x="470" y="62" font-size="13">drop</text>
+        <rect x="110" y="112" width="414" height="28" fill="var(--ink)"/>
+        <text x="317" y="131" text-anchor="middle" font-size="13" fill="var(--bg)" font-weight="700">starts again: 70 GB more</text>
+        <text x="24" y="210" font-size="14">Resume</text>
+        <rect x="110" y="192" width="414" height="28" fill="var(--bg)" stroke="var(--line)" stroke-width="2"/>
+        <rect x="110" y="192" width="355" height="28" fill="var(--ink)" opacity=".35"/>
+        <rect x="465" y="192" width="59" height="28" fill="var(--hi)" stroke="var(--line)" stroke-width="2"/>
+        <path d="M465 182v48" stroke="var(--line)" stroke-width="3" stroke-dasharray="4 3"/>
+        <text x="494" y="250" text-anchor="middle" font-size="13" font-weight="700">10 GB</text>
+        <text x="110" y="268" font-size="13" fill="var(--mute)">0</text>
+        <text x="465" y="268" text-anchor="middle" font-size="13" fill="var(--mute)">60 GB</text>
+        <text x="524" y="268" text-anchor="end" font-size="13" fill="var(--mute)">70</text>
+        <text x="24" y="306" font-size="13" fill="var(--mute)">At 60 MB/s Wi-Fi: about 20 minutes saved on this one drop, and the 60 GB already on disk is kept.</text>
+      </g>
+    </svg>
+  </div>
+</header>
+
+<section class="band grey" id="resume">
+  <div class="wrap">
+    <h2>Resume: continue from the last verified byte</h2>
+    <p class="lede">Today the receiver deletes the partial file when a transfer stops, and Retry sends everything again. The <code>resumableTransfers</code> capability exists but is set to false.</p>
+    <div class="two">
+      <div id="resumeSteps"></div>
+      <div>
+        <h3>Safety stays the same</h3>
+        <p>A file still only appears under its real name after its full BLAKE3 hash matches. The receiver re-hashes what it already has before continuing, so a damaged partial file is caught. If the sender's file changed since (size or modified time), that one file starts over.</p>
+        <h3>What it costs</h3>
+        <p>Re-reading the kept part to rebuild the hash runs at disk speed (1–3 GB/s on an SSD), so a 60 GB part takes 20–60 s. Partial files are deleted after 7 days or when either side cancels.</p>
+        <div class="note">Effort: about 1–1.5 weeks including tests for drop mid-file, drop between files, app restart, changed source file and a tampered partial file.</div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="awake">
+  <div class="wrap">
+    <h2>Keep both computers awake, and notice a dropped link in seconds</h2>
+    <div class="two">
+      <div>
+        <h3>Prevent idle sleep while a transfer runs</h3>
+        <div id="awakeList"></div>
+        <p class="lede" style="margin-top:12px">Closing a laptop lid still sleeps it on battery; no app can stop that. The app should say so on the Send and Transfers screens, and offer resume when it wakes.</p>
+      </div>
+      <div>
+        <h3>Detect drops and recover on their own</h3>
+        <div id="dropList"></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="band" id="projects">
+  <div class="wrap">
+    <h2>Identical project files are not clutter: 99.6% of your duplicates sit inside code projects</h2>
+    <p class="lede">Two <code>package.json</code>, <code>main.tf</code> or <code>LICENSE</code> files can be byte-for-byte the same and still belong to two different projects. Removing either one breaks that project. Today the duplicate finder only compares contents, so it suggests exactly those files.</p>
+    <div class="two">
+      <div>
+        <h3>Your Downloads scan: where the 125,100 duplicate files are</h3>
+        <div class="bars" id="dupBars"></div>
+        <p class="lede" style="margin-top:10px">122,707 of them are under 64 KB. The 113 groups of files of 1 MB or more hold 925 MB of the 1,526 MB that could be freed (61%).</p>
+      </div>
+      <div>
+        <h3>What a smarter finder should do</h3>
+        <p>Judge each copy by where it lives, not only by what it contains. A copy inside a code project, a dependency folder or a build output is part of that project. A loose PDF or video in Downloads is a real duplicate. The default view should show only the second kind, and explain every hidden group in one line, for example "1,324 copies of the MIT LICENSE, each inside a different npm package".</p>
+        <div class="note">Recommended: options 1–4 together in Phase 2 (about 1 week). They are local rules with no AI or network needed, and on your data they cut the list from 32,618 groups to the few hundred that matter.</div>
+      </div>
+    </div>
+    <div class="opt" id="opts"></div>
+    <h3 style="margin-top:22px">Contract changes for this</h3>
+    <p><code>DuplicateGroup</code> gains <code>context</code> (<code>user</code>, <code>project</code>, <code>dependency</code>), <code>confidence</code> (<code>safe</code>, <code>review</code>, <code>keep</code>) and a one-line <code>reason</code>. <code>duplicates_list</code> takes <code>contexts</code> (default <code>["user"]</code>) and a minimum size, and returns counts per context so the UI can say "31,900 project groups hidden". Exclusions live in Settings. All additive.</p>
+  </div>
+</section>
+
+<section class="band grey" id="tabs">
+  <div class="wrap">
+    <h2>Upgrades inside the existing tabs</h2>
+    <p class="lede">P1 is worth doing next, P2 soon, P3 when there is time. Effort is backend work only; most items also need a small UI change in the same tab.</p>
+    <div class="tabs" id="tabButtons" role="group" aria-label="Filter by tab"></div>
+    <div class="scroll"><table class="stack">
+      <thead><tr><th>Tab</th><th>Enhancement</th><th>Why</th><th>Priority</th><th>Effort</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="band" id="contract">
+  <div class="wrap">
+    <h2>Contract changes this needs (0.7.0)</h2>
+    <div class="scroll"><table class="stack">
+      <thead><tr><th>Change</th><th>Type</th><th>For</th></tr></thead>
+      <tbody id="contractRows"></tbody>
+    </table></div>
+  </div>
+</section>
+
+<section class="band grey" id="order">
+  <div class="wrap">
+    <h2>Suggested order</h2>
+    <div class="phase" id="phases"></div>
+  </div>
+</section>
+
+<footer class="band"><div class="wrap">Based on the backend at commit 6ec54a1 (contract 0.6.0) and the live frontend PR. Efforts are estimates for one developer. Wi-Fi speeds are typical figures, not measurements.</div></footer>
+
+<script>
+{
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const steps=(id,list)=>{document.getElementById(id).innerHTML=list.map(([t,d],i)=>`<div class="step"><b>${i+1}</b><div><b>${esc(t)}</b><p>${esc(d)}</p></div></div>`).join('')};
+
+steps('resumeSteps',[
+ ['Keep the partial file','On a drop, the receiver keeps name.fporter-part and records which files finished and how far the current one got, after flushing it to disk every 64 MB.'],
+ ['Reconnect','The sender retries on its own with back-off for up to 10 minutes; the user can also press Resume later. Only the same paired computer and the same transfer ID can resume.'],
+ ['Agree where to start','The receiver says which files are done and how many bytes it has of the current one, with a hash of those bytes. The sender checks that hash against its own file.'],
+ ['Send the rest','Finished files are skipped, the current file continues from its offset, and the rest follow as normal. Progress shows "resumed at 60 GB".'],
+ ['No second approval','Resuming within 24 hours doesn’t ask the receiver to accept again; after that it does.']
+]);
+
+steps('awakeList',[
+ ['macOS','Hold an IOKit "prevent idle system sleep" assertion while any transfer is sending or receiving; release it when the last one ends. The screen may still turn off. Also mark the work as user-initiated so App Nap doesn’t slow the app when its window is hidden.'],
+ ['Windows','SetThreadExecutionState with ES_SYSTEM_REQUIRED for the same span.'],
+ ['Linux','A logind sleep inhibitor (systemd-inhibit).'],
+ ['Setting','"Keep this computer awake during transfers", on by default.']
+]);
+
+steps('dropList',[
+ ['Heartbeat','Both sides send a small ping every 5 s; 20 s of silence marks the transfer interrupted. Today a silent Wi-Fi drop can hang until the operating system gives up, often minutes.'],
+ ['Sleep and wake','Listen for the system’s going-to-sleep notice: pause cleanly, flush the partial file, and resume after wake.'],
+ ['Address changes','If the other computer comes back on a new IP, rediscover it by its device ID and resume there.'],
+ ['Clear states','A new interrupted state with the reason (Wi-Fi lost, computer slept, the other side quit) instead of a plain failure.']
+]);
+
+
+const dup=[['Dependency or build folders',124578,'2,206 MB',1],['Documents, media, other',481,'66 MB',0],['Other code or config',34,'0.3 MB',0],['Project manifests (package.json, main.tf\u2026)',7,'tiny',0]];
+document.getElementById('dupBars').innerHTML=dup.map(([n,c,m,h])=>`<div class="bar${h?' hi':''}"><span>${esc(n)}</span><i style="width:${Math.max(0.6,c/124578*100)}%"></i><span>${c.toLocaleString()} \u00b7 ${esc(m)}</span></div>`).join('');
+const opts=[
+ ['Recognise project folders','Find project roots by their marker files: package.json, .git, go.mod, Cargo.toml, pyproject.toml, requirements.txt, pom.xml, *.sln, a folder of *.tf files or .terraform. Copies inside a project are labelled "project" and left out of cleanup by default.','Strong signal, cheap: markers are seen during the scan already. Misses loose code files outside a project.','2\u20133 days'],
+ ['Treat dependency and build folders separately','node_modules, .terraform, vendor, venv/.venv, site-packages, __pycache__, target, build, dist. Never remove single files from them. Instead offer "regenerable folders": delete a whole node_modules you can reinstall, with its size.','Frees far more space than deduplicating inside it, and can\u2019t half-break a project. Needs a clear "you\u2019ll need to reinstall" warning.','2 days'],
+ ['Size floor','Hide groups of files under 64 KB by default, with a switch to show them. On your data that hides 122,707 tiny files that together free only a few hundred MB.','Trivial and very effective, but alone it would still list larger project files such as bundled .js.','half a day'],
+ ['Confidence per group','Combine the signals into safe, review or keep. Safe: user files (media, documents, archives) outside projects, same name or obvious copies like "file (1).pdf". Keep: inside a project or dependency folder. Review: everything else. Preselect only safe groups.','Gives a sensible default selection and a reason for each group.','2 days'],
+ ['Whole-folder duplicates','Hash each folder\u2019s tree to find identical folders, such as the same project downloaded twice or an unzipped archive next to its copy. Offer to remove one whole copy, never files inside it.','The safe way to clean duplicated projects. Costs one extra pass over the scan results, no extra disk reads.','3\u20134 days'],
+ ['Exclusions you control, remembered','"Never suggest files from this folder", "always keep this name or extension" (for example *.tf, *.json), and remember which groups the user chose to keep so they don\u2019t come back after a rescan.','Covers cases the rules get wrong. Needs a small exclusions list in Settings.','2 days'],
+ ['Share storage instead of deleting (macOS)','On APFS, replace extra copies with copy-on-write clones: every project keeps its own file at the same path, but the bytes are stored once. Editing one copy leaves the others unchanged.','Frees space with zero risk to projects. macOS only: Windows NTFS hard links would make edits show up in every copy, so not safe there.','1 week'],
+ ['Optional AI explanation','Ask a model to describe a group in plain words or spot unusual cases, using file names and paths only, never contents, and only if the user turns it on.','Nice wording, but the rules above already make the decision. Adds privacy and cost questions, so leave it last.','1 week']
+];
+document.getElementById('opts').innerHTML=opts.map(([t,d,w,e],i)=>`<article><h3><span>${i+1}</span>${esc(t)}</h3><p>${esc(d)}</p><p class="meta">${esc(w)}</p><p class="meta">Effort: ${esc(e)}</p></article>`).join('');
+const tabs=[
+ ['Overview','One overview_summary command instead of five calls, including free disk space per granted folder','The screen makes five round trips and can’t show disk space','P2','1 day'],
+ ['Overview','Running total of space freed and files organised, from History','Shows the app’s value at a glance','P3','1 day'],
+ ['Scan','Total count in files_list pages for the current search and filter','The UI can’t say "312 images" today (open question 12)','P1','1 day'],
+ ['Scan','Faster rescans that skip folders whose modified time hasn’t changed','Rescanning 500K files walks every file again (10.8 s of walk time)','P2','3–4 days'],
+ ['Scan','Watch granted folders and refresh results on their own (folderMonitoring)','Results go stale as soon as files change','P2','1 week'],
+ ['Scan','Filters for size range and modified date; a "largest files" shortcut','Most space questions start here','P2','2 days'],
+ ['Organise','Organise by date (Year/Month) as well as by type','A common way to sort photos and downloads','P2','2 days'],
+ ['Organise','Edit which extensions go into which category','The category list is fixed today','P3','2 days'],
+ ['Organise','Leave chosen subfolders out of a plan','Projects inside Downloads shouldn’t be split up','P2','1 day'],
+ ['Duplicates','Project-aware duplicates: recognise code projects and dependency folders, size floor, confidence per group (see Project files)','99.6% of your duplicates are project files that must not be removed','P1','1 week'],
+ ['Duplicates','Choose which copy to keep: newest, oldest, shortest path or one folder','Oldest is the only suggestion today','P1','2 days'],
+ ['Duplicates','Find duplicates across all granted folders, not one scan at a time','Copies often sit in different folders','P2','3 days'],
+ ['Duplicates','Whole-folder duplicates and "regenerable folders" (node_modules, .terraform) as separate cleanups','Removes duplicated projects safely and frees the most space','P2','1 week'],
+ ['Duplicates','Similar photos (resized or re-saved), shown separately from exact copies','Exact matching misses these','P3','1–2 weeks'],
+ ['Rules','Run enabled rules on their own when a watched folder changes, or on a schedule','Rules only run by hand today','P2','1 week, after watching'],
+ ['Rules','"Any of" conditions as well as "all of", and rule order','Some tidy-ups need either-or matches','P3','3 days'],
+ ['History','Undo only chosen files of an operation','All-or-nothing undo fails if one file changed','P2','3 days'],
+ ['History','Search and filter by kind, status and date; delete old journal entries','The journal grows forever','P3','2 days'],
+ ['Devices','Return this computer’s own address and port','Needed for the manual-add fallback (open question 13)','P1','half a day'],
+ ['Devices','Nicknames for paired computers and a "last seen" time','Two laptops often share a name','P3','1 day'],
+ ['Send','Queue several transfers; send many small files over parallel streams','One transfer at a time; small files are limited by round trips','P2','1 week'],
+ ['Send','Always send speed and time left in progress events','bytesPerSecond is optional and not always filled in','P1','1 day'],
+ ['Transfers','Batched disk flush on Windows (FlushFileBuffers per group)','Many small files arrive slower on Windows than on a Mac','P2','2 days'],
+ ['Transfers','Check free space before accepting, with a clear message','Better than failing at 90% with E_DISK_FULL','P1','half a day'],
+ ['Settings','Keep awake during transfers, bandwidth limit, default receive folder','Controls for the new behaviour','P1','1 day'],
+ ['Settings','Optional: accept transfers from chosen paired computers automatically','Useful between your own two laptops','P3','2 days']
+];
+const names=['All',...new Set(tabs.map(t=>t[0]))];
+let pick='All';
+const draw=()=>{
+  document.getElementById('tabButtons').innerHTML=names.map(n=>`<button type="button" aria-pressed="${n===pick}" data-n="${esc(n)}">${esc(n)}</button>`).join('');
+  document.getElementById('rows').innerHTML=tabs.filter(t=>pick==='All'||t[0]===pick).map(([t,e,w,p,f])=>`<tr><td>${esc(t)}</td><td>${esc(e)}</td><td>${esc(w)}</td><td><span class="pill${p==='P1'?' p1':''}">${esc(p)}</span></td><td>${esc(f)}</td></tr>`).join('');
+};
+document.getElementById('tabButtons').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;pick=b.dataset.n;draw();document.querySelector(`#tabButtons [data-n="${CSS.escape(pick)}"]`)?.focus()});
+draw();
+
+const contract=[
+ ['TransferState gains interrupted and resuming','Additive','Resume, drop detection'],
+ ['transfer_resume { transferId } and an automatic resume after reconnect','New command','Resume'],
+ ['TransferProgress.resumedFromBytes; bytesPerSecond and secondsLeft always set','Additive','Send, Transfers'],
+ ['Settings: keepAwakeDuringTransfers, bandwidthLimit, defaultReceiveFolderId','Additive','Settings'],
+ ['Capabilities: resumableTransfers and keepAwake true where supported','Changed values','All sharing screens'],
+ ['Page.total (optional) on files_list','Additive','Scan, Organise'],
+ ['device_self → { addresses, port }','New command','Devices'],
+ ['duplicates_list keepPolicy','Additive','Duplicates'],
+ ['DuplicateGroup.context, confidence, reason; duplicates_list contexts and minimum size','Additive','Duplicates']
+];
+document.getElementById('contractRows').innerHTML=contract.map(([a,b,c])=>`<tr><td style="white-space:normal">${esc(a)}</td><td>${esc(b)}</td><td>${esc(c)}</td></tr>`).join('');
+
+const phases=[
+ ['Phase 1 · 2–3 weeks','Sharing you can trust with 70 GB',['Keep awake during transfers','Heartbeat and interrupted state','Resume from the last verified byte','Free-space check, speed and time left','Own address for manual add']],
+ ['Phase 2 · 2–3 weeks','Everyday tidying',['Totals on file lists','Project-aware duplicates','Keep-copy choices for duplicates','Organise by date, exclude subfolders','Partial undo','Windows batched flush']],
+ ['Phase 3 · 3–4 weeks','Hands-off',['Folder watching','Rules on change or schedule','Faster rescans','Transfer queue and parallel streams','Cross-folder duplicates']]
+];
+document.getElementById('phases').innerHTML=phases.map(([h,s,l])=>`<div><span class="small" style="color:var(--mute)">${esc(h)}</span><b>${esc(s)}</b><ul>${l.map(x=>`<li>${esc(x)}</li>`).join('')}</ul></div>`).join('');
+}
+</script>
+</body>
+</html>

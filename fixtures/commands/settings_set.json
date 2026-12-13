@@ -11,7 +11,81 @@
         "defaultConflictPolicy": "keepBoth",
         "defaultDuplicateAction": "trash",
         "deviceName": "Alex's MacBook Air",
-        "discoverable": true
+        "discoverable": true,
+        "watchFolders": true,
+        "historyRetentionDays": 0,
+        "categoryExtensions": {},
+        "keepAwakeDuringTransfers": true,
+        "bandwidthLimitKbps": 0
+      }
+    },
+    {
+      "name": "tabs_settings",
+      "request": {
+        "watchFolders": false,
+        "historyRetentionDays": 90,
+        "categoryExtensions": {
+          "archive": [
+            "iso"
+          ],
+          "code": [
+            "log"
+          ]
+        }
+      },
+      "response": {
+        "pathDisplayMode": "full",
+        "defaultConflictPolicy": "keepBoth",
+        "defaultDuplicateAction": "trash",
+        "deviceName": "Alex's MacBook Air",
+        "discoverable": true,
+        "watchFolders": false,
+        "historyRetentionDays": 90,
+        "categoryExtensions": {
+          "archive": [
+            "iso"
+          ],
+          "code": [
+            "log"
+          ]
+        },
+        "keepAwakeDuringTransfers": true,
+        "bandwidthLimitKbps": 0
+      }
+    },
+    {
+      "name": "duplicate_exclusions",
+      "request": {
+        "duplicateExclusions": {
+          "folders": [
+            "code/archive"
+          ],
+          "patterns": [
+            "*.tf",
+            "LICENSE"
+          ]
+        }
+      },
+      "response": {
+        "pathDisplayMode": "friendly",
+        "defaultConflictPolicy": "keepBoth",
+        "defaultDuplicateAction": "trash",
+        "deviceName": "Alex's MacBook Air",
+        "discoverable": true,
+        "duplicateExclusions": {
+          "folders": [
+            "code/archive"
+          ],
+          "patterns": [
+            "*.tf",
+            "LICENSE"
+          ]
+        },
+        "keepAwakeDuringTransfers": true,
+        "bandwidthLimitKbps": 0,
+        "watchFolders": true,
+        "historyRetentionDays": 0,
+        "categoryExtensions": {}
       }
     },
     {
@@ -22,6 +96,98 @@
       "error": {
         "code": "E_INVALID_INPUT",
         "message": "Device name must be 1–63 characters.",
+        "retryable": false
+      }
+    },
+    {
+      "name": "exclusion_outside_granted_folders",
+      "request": {
+        "duplicateExclusions": {
+          "folders": [
+            "/etc"
+          ],
+          "patterns": []
+        }
+      },
+      "error": {
+        "code": "E_PATH_NOT_ALLOWED",
+        "message": "Exclude folders inside the folders you've given FilePorter access to.",
+        "retryable": false,
+        "details": {
+          "field": "duplicateExclusions.folders",
+          "folder": "/etc"
+        }
+      }
+    },
+    {
+      "name": "extension_in_two_categories",
+      "request": {
+        "categoryExtensions": {
+          "document": [
+            "log"
+          ],
+          "code": [
+            "log"
+          ]
+        }
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "An extension can only belong to one category.",
+        "retryable": false,
+        "details": {
+          "field": "categoryExtensions",
+          "extension": "log"
+        }
+      }
+    },
+    {
+      "name": "transfer_settings",
+      "request": {
+        "keepAwakeDuringTransfers": false,
+        "bandwidthLimitKbps": 20000,
+        "defaultReceiveFolderId": "fld-9c1d2e3f"
+      },
+      "response": {
+        "pathDisplayMode": "friendly",
+        "defaultConflictPolicy": "keepBoth",
+        "defaultDuplicateAction": "trash",
+        "deviceName": "Alex's MacBook Air",
+        "discoverable": true,
+        "keepAwakeDuringTransfers": false,
+        "bandwidthLimitKbps": 20000,
+        "defaultReceiveFolderId": "fld-9c1d2e3f",
+        "watchFolders": true,
+        "historyRetentionDays": 0,
+        "categoryExtensions": {}
+      }
+    },
+    {
+      "name": "back_to_downloads",
+      "request": {
+        "defaultReceiveFolderId": ""
+      },
+      "response": {
+        "pathDisplayMode": "friendly",
+        "defaultConflictPolicy": "keepBoth",
+        "defaultDuplicateAction": "trash",
+        "deviceName": "Alex's MacBook Air",
+        "discoverable": true,
+        "keepAwakeDuringTransfers": true,
+        "bandwidthLimitKbps": 0,
+        "watchFolders": true,
+        "historyRetentionDays": 0,
+        "categoryExtensions": {}
+      }
+    },
+    {
+      "name": "receive_folder_not_granted",
+      "request": {
+        "defaultReceiveFolderId": "fld-nope"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That folder is no longer in FilePorter. Add it again or pick another.",
         "retryable": false
       }
     }

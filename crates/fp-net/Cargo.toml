@@ -25,9 +25,15 @@ rcgen.workspace = true
 mdns-sd.workspace = true
 blake3.workspace = true
 postcard.workspace = true
+if-addrs = "0.15"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Keep-awake: NSProcessInfo activity (IOKit is linked directly).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString", "NSObject"] }
 
 [dev-dependencies]
 tempfile.workspace = true

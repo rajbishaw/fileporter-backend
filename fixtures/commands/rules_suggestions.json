@@ -1,0 +1,23 @@
+{
+  "command": "rules_suggestions",
+  "cases": [
+    {
+      "name": "success",
+      "response": [
+        {
+          "ruleId": "rule-3",
+          "ruleName": "Archive old installers",
+          "folderId": "fld-downloads",
+          "planId": "plan-d93a",
+          "actionCount": 4,
+          "createdAt": "2026-12-12T09:00:05Z",
+          "expiresAt": "2026-12-13T09:00:05Z"
+        }
+      ]
+    },
+    {
+      "name": "none",
+      "response": []
+    }
+  ]
+}

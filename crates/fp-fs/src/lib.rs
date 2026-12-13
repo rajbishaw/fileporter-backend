@@ -4,7 +4,9 @@
 //! No Tauri and no database here: callers pass callbacks for progress,
 //! results and cancellation, so everything is testable against a temp dir.
 
+pub mod archive;
 pub mod categorize;
+pub mod disk;
 pub mod guard;
 pub mod hash;
 pub mod ops;
@@ -13,7 +15,7 @@ pub mod reveal;
 pub mod scan;
 pub mod thumbnail;
 
-pub use categorize::kind_for_extension;
+pub use categorize::{kind_for_extension, Classifier};
 pub use guard::{GuardError, PathGuard};
 pub use scan::{scan, ScanError, ScanOptions, ScanStats, ScannedFile};
 pub mod trash;

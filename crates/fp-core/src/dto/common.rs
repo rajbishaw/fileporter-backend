@@ -14,6 +14,11 @@ pub struct Page<T: TS> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub next_cursor: Option<String>,
+    /// How many items the whole list has (all pages). Only some lists fill
+    /// it in, and `files_list` only on the first page (no cursor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub total: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]

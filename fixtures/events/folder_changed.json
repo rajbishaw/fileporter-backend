@@ -1,0 +1,19 @@
+{
+  "event": "folder://changed",
+  "examples": [
+    {
+      "folderId": "fld-downloads",
+      "paths": [
+        "invoice.pdf",
+        "Work/Q3 Board Deck.pptx"
+      ],
+      "count": 2,
+      "changedAt": "2026-12-12T09:41:00Z"
+    },
+    {
+      "folderId": "fld-downloads",
+      "count": 1,
+      "changedAt": "2026-12-12T09:42:00Z"
+    }
+  ]
+}

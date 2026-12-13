@@ -7,6 +7,22 @@
 //! - Transfer: `Offer` → `OfferReply` → `Plan` → per file `FileStart`,
 //!   `Chunk`*, `FileEnd` (or `FileFailed`) → `AllSent` → `Done`. Either side
 //!   may send `Cancel` (or `Reject` on an error) at any time.
+//!
+//! Versions: the connecting side sends its highest version; the other side
+//! answers with the lower of the two. A version 1 build refuses anything
+//! but 1, so on that refusal the connecting side tries again with 1.
+//! Protocol 2 adds, on transfer connections only:
+//! - `Ping` from both sides every 5 s (any frame counts as a sign of life;
+//!   20 s of silence ends the connection);
+//! - `Resume` instead of `Offer` to continue an interrupted transfer:
+//!   `Resume` → `ResumeState` → per remaining file `FileStart` or
+//!   `FileResume` (continue at an offset) → ... as above;
+//! - `Forget` instead of `Offer`: an interrupted transfer was cancelled;
+//! - `ResumeRequest` instead of `Offer` (receiver to sender): please resume
+//!   now; answered with `OfferReply { accept: true }` or `Reject`.
+//!
+//! New messages are only ever appended to `Msg`, so older variants keep
+//! their encoding.
 
 use fp_core::dto::Os;
 use serde::{Deserialize, Serialize};
@@ -16,6 +32,15 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const CHUNK: usize = 256 * 1024;
 /// Largest frame accepted (a chunk plus framing; offers are bounded too).
 pub const MAX_FRAME: usize = 8 * 1024 * 1024;
+
+/// Where an interrupted file can continue: the receiver has `offset` bytes
+/// of file `id`, and `blake3` is the hash of exactly those bytes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResumePoint {
+    pub id: u32,
+    pub offset: u64,
+    pub blake3: [u8; 32],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Purpose {
@@ -95,6 +120,34 @@ pub enum Msg {
         failed: Vec<u32>,
     },
     Cancel,
+    // ---- protocol 2 (append only) ----
+    /// Sign of life; dropped by the reader.
+    Ping,
+    /// Sender, instead of `Offer`: continue this interrupted transfer.
+    Resume {
+        transfer_id: String,
+    },
+    /// Receiver's answer to `Resume`: files skipped by the plan, files
+    /// already in place, and the partial file it kept (if any).
+    ResumeState {
+        skip: Vec<u32>,
+        done: Vec<u32>,
+        current: Option<ResumePoint>,
+    },
+    /// Continue file `id` from `offset` (the receiver's hash matched).
+    FileResume {
+        id: u32,
+        offset: u64,
+    },
+    /// Either side, instead of `Offer`: this interrupted transfer was
+    /// cancelled; delete its partial data.
+    Forget {
+        transfer_id: String,
+    },
+    /// Receiver, instead of `Offer`: please resume this transfer now.
+    ResumeRequest {
+        transfer_id: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +158,8 @@ pub enum WireError {
     TooLarge(usize),
     #[error("malformed message: {0}")]
     Decode(#[from] postcard::Error),
+    #[error("nothing heard from the other side")]
+    Silent,
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, msg: &Msg) -> Result<(), WireError> {
@@ -134,12 +189,31 @@ pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg, WireError>
 /// and something else (a user decision, cancel) at the same time without
 /// losing half-read frames. The channel ends after the first error.
 pub fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
+    r: R,
+) -> tokio::sync::mpsc::Receiver<Result<Msg, WireError>> {
+    spawn_reader_with(r, None)
+}
+
+/// Like [`spawn_reader`], with a heartbeat: `Ping`s are swallowed, and if
+/// nothing at all arrives for `silence` the channel ends with
+/// [`WireError::Silent`].
+pub fn spawn_reader_with<R: AsyncRead + Unpin + Send + 'static>(
     mut r: R,
+    silence: Option<std::time::Duration>,
 ) -> tokio::sync::mpsc::Receiver<Result<Msg, WireError>> {
     let (tx, rx) = tokio::sync::mpsc::channel(32);
     tokio::spawn(async move {
         loop {
-            let m = read_msg(&mut r).await;
+            let m = match silence {
+                Some(d) => match tokio::time::timeout(d, read_msg(&mut r)).await {
+                    Ok(m) => m,
+                    Err(_) => Err(WireError::Silent),
+                },
+                None => read_msg(&mut r).await,
+            };
+            if matches!(m, Ok(Msg::Ping)) {
+                continue;
+            }
             let stop = m.is_err();
             if tx.send(m).await.is_err() || stop {
                 break;
@@ -212,6 +286,16 @@ mod tests {
             Msg::Chunk(vec![7u8; CHUNK]),
             Msg::FileEnd { blake3: [1; 32] },
             Msg::Done { failed: vec![3] },
+            Msg::ResumeState {
+                skip: vec![1],
+                done: vec![0, 2],
+                current: Some(ResumePoint {
+                    id: 3,
+                    offset: 1 << 40,
+                    blake3: [9; 32],
+                }),
+            },
+            Msg::FileResume { id: 3, offset: 7 },
         ];
         for m in &msgs {
             write_msg(&mut a, m).await.unwrap();
@@ -225,5 +309,42 @@ mod tests {
             read_msg(&mut b).await,
             Err(WireError::TooLarge(_))
         ));
+    }
+}
+
+#[cfg(test)]
+mod v2_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Version 1 messages keep their encoding: protocol 2 only appended.
+    #[test]
+    fn version_1_encodings_are_unchanged() {
+        assert_eq!(postcard::to_stdvec(&Msg::Cancel).unwrap(), [12]);
+        assert_eq!(postcard::to_stdvec(&Msg::AllSent).unwrap(), [10]);
+        assert_eq!(
+            postcard::to_stdvec(&Msg::FileStart { id: 5 }).unwrap(),
+            [6, 5]
+        );
+        assert_eq!(postcard::to_stdvec(&Msg::Ping).unwrap(), [13]);
+    }
+
+    #[tokio::test]
+    async fn pings_are_swallowed_and_silence_ends_the_reader() {
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        let mut rx = spawn_reader_with(b, Some(Duration::from_millis(200)));
+        write_msg(&mut a, &Msg::Ping).await.unwrap();
+        write_msg(&mut a, &Msg::AllSent).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Ok(Msg::AllSent))));
+        // Pings keep it alive past the silence limit.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            write_msg(&mut a, &Msg::Ping).await.unwrap();
+        }
+        write_msg(&mut a, &Msg::Cancel).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Ok(Msg::Cancel))));
+        // Then silence.
+        assert!(matches!(rx.recv().await, Some(Err(WireError::Silent))));
+        assert!(rx.recv().await.is_none());
     }
 }

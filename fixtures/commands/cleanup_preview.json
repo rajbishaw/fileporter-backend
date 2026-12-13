@@ -1,0 +1,150 @@
+{
+  "command": "cleanup_preview",
+  "cases": [
+    {
+      "name": "trash",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "fileIds": [
+          "file-12"
+        ],
+        "action": "trash"
+      },
+      "response": {
+        "planId": "plan-0a11",
+        "kind": "cleanup",
+        "title": "Move 1 file to Trash",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "trash",
+            "fileId": "file-12",
+            "name": "installer.dmg.crdownload",
+            "from": "/Users/alex/Downloads/installer.dmg.crdownload",
+            "sizeBytes": 81000000
+          }
+        ],
+        "actionCount": 1,
+        "conflictCount": 0,
+        "totalBytes": 81000000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-13T09:40:00Z",
+        "expiresAt": "2026-12-13T10:10:00Z"
+      }
+    },
+    {
+      "name": "move_to_review_folder",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "fileIds": [
+          "file-11"
+        ],
+        "action": "moveToFolder"
+      },
+      "response": {
+        "planId": "plan-0a12",
+        "kind": "cleanup",
+        "title": "Move 1 file to “FilePorter Review”",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "move",
+            "fileId": "file-11",
+            "name": "Screen Recording 2026-03-02.mov",
+            "from": "/Users/alex/Downloads/Screen Recording 2026-03-02.mov",
+            "to": "/Users/alex/Downloads/FilePorter Review/Screen Recording 2026-03-02.mov",
+            "sizeBytes": 2400000000
+          }
+        ],
+        "actionCount": 1,
+        "conflictCount": 0,
+        "totalBytes": 2400000000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-13T09:40:00Z",
+        "expiresAt": "2026-12-13T10:10:00Z"
+      }
+    },
+    {
+      "name": "archive",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "fileIds": [
+          "file-21",
+          "file-22"
+        ],
+        "action": "archive",
+        "destFolderId": "fld-3c9a",
+        "archiveName": "Old reports"
+      },
+      "response": {
+        "planId": "plan-0a13",
+        "kind": "cleanup",
+        "title": "Archive 2 files into “Old reports.zip”",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "archive",
+            "fileId": "file-21",
+            "name": "Q1.pdf",
+            "from": "/Users/alex/Downloads/reports/Q1.pdf",
+            "to": "/Users/alex/Documents/Old reports.zip",
+            "sizeBytes": 400000
+          },
+          {
+            "actionId": "a2",
+            "action": "archive",
+            "fileId": "file-22",
+            "name": "Q2.pdf",
+            "from": "/Users/alex/Downloads/reports/Q2.pdf",
+            "to": "/Users/alex/Documents/Old reports.zip",
+            "sizeBytes": 500000
+          }
+        ],
+        "actionCount": 2,
+        "conflictCount": 0,
+        "totalBytes": 900000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-13T09:40:00Z",
+        "expiresAt": "2026-12-13T10:10:00Z"
+      }
+    },
+    {
+      "name": "last_copy",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "fileIds": [
+          "file-02",
+          "file-03"
+        ],
+        "action": "trash"
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "These files are identical copies. Keep at least one of them.",
+        "retryable": false,
+        "details": {
+          "groupId": "dup-9c1e0a77b2f4d3e1"
+        }
+      }
+    },
+    {
+      "name": "bad_archive_name",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "fileIds": [
+          "file-21"
+        ],
+        "action": "archive",
+        "archiveName": "a/b"
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Use a zip name of up to 120 characters without slashes or other special characters.",
+        "retryable": false,
+        "details": {
+          "field": "archiveName"
+        }
+      }
+    }
+  ]
+}

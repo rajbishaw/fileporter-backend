@@ -1,0 +1,52 @@
+{
+  "command": "regenerable_folders_preview",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "folderPaths": [
+          "web/node_modules"
+        ]
+      },
+      "response": {
+        "planId": "plan-d20a1b33",
+        "kind": "duplicates",
+        "title": "Move 1 dependency folder to Trash",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "trashFolder",
+            "fileId": "web/node_modules",
+            "name": "node_modules",
+            "from": "/Users/alex/Downloads/web/node_modules",
+            "sizeBytes": 412000000
+          }
+        ],
+        "actionCount": 1,
+        "conflictCount": 0,
+        "totalBytes": 412000000,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-13T09:40:00Z",
+        "expiresAt": "2026-12-13T10:10:00Z"
+      }
+    },
+    {
+      "name": "not_listed",
+      "request": {
+        "scanId": "scan-5b10e2d4",
+        "folderPaths": [
+          "web/node_modules/ms"
+        ]
+      },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "That folder isn't in the list any more. Refresh the list and choose again.",
+        "retryable": false,
+        "details": {
+          "folderPath": "web/node_modules/ms"
+        }
+      }
+    }
+  ]
+}

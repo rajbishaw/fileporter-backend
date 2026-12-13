@@ -28,8 +28,9 @@ pub fn capabilities() -> Capabilities {
         // macOS Trash restore needs the NSFileManager adapter (Milestone 5).
         trash_undo: matches!(os, Os::Windows),
         lan_discovery: true,
-        folder_monitoring: false,
-        resumable_transfers: false,
+        folder_monitoring: true,
+        resumable_transfers: true,
+        keep_awake: fp_net::awake::supported(),
         long_paths: true,
         trash_label: match os {
             Os::Windows => "Recycle Bin",

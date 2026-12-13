@@ -1,0 +1,62 @@
+{
+  "command": "transfer_items",
+  "cases": [
+    {
+      "name": "recorded",
+      "request": {
+        "transferId": "xfer-71aa",
+        "limit": 2
+      },
+      "response": {
+        "items": [
+          {
+            "itemId": "item-0",
+            "name": "logo.svg",
+            "relPath": "Design assets/logo.svg",
+            "sizeBytes": 12000
+          },
+          {
+            "itemId": "item-1",
+            "name": "brief.pdf",
+            "relPath": "Design assets/brief.pdf",
+            "sizeBytes": 340000
+          }
+        ],
+        "nextCursor": "o2"
+      }
+    },
+    {
+      "name": "sent_before_items_were_recorded",
+      "request": {
+        "transferId": "xfer-60b2"
+      },
+      "response": {
+        "items": [
+          {
+            "itemId": "src-0",
+            "name": "Photos",
+            "relPath": "Photos",
+            "sizeBytes": 0
+          },
+          {
+            "itemId": "src-1",
+            "name": "notes.txt",
+            "relPath": "notes.txt",
+            "sizeBytes": 5000
+          }
+        ]
+      }
+    },
+    {
+      "name": "unknown",
+      "request": {
+        "transferId": "xfer-nope"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That transfer isn't in the list any more.",
+        "retryable": false
+      }
+    }
+  ]
+}

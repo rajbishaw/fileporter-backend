@@ -1,0 +1,30 @@
+{
+  "command": "files_thumbnail",
+  "cases": [
+    {
+      "name": "image",
+      "request": {
+        "id": "file-01"
+      },
+      "response": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="
+    },
+    {
+      "name": "no_preview",
+      "request": {
+        "id": "file-02"
+      },
+      "response": null
+    },
+    {
+      "name": "not_found",
+      "request": {
+        "id": "file-gone"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That file is no longer in the scan results. Scan the folder again.",
+        "retryable": false
+      }
+    }
+  ]
+}

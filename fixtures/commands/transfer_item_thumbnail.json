@@ -1,0 +1,33 @@
+{
+  "command": "transfer_item_thumbnail",
+  "cases": [
+    {
+      "name": "image",
+      "request": {
+        "transferId": "xfer-71aa",
+        "itemId": "item-0"
+      },
+      "response": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="
+    },
+    {
+      "name": "not_on_this_computer",
+      "request": {
+        "transferId": "xfer-71aa",
+        "itemId": "item-1"
+      },
+      "response": null
+    },
+    {
+      "name": "unknown_item",
+      "request": {
+        "transferId": "xfer-71aa",
+        "itemId": "item-99"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "That file isn't part of this transfer.",
+        "retryable": false
+      }
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "command": "transfer_resume",
+  "cases": [
+    {
+      "name": "success",
+      "request": {
+        "transferId": "tx-1a2b3c4d"
+      },
+      "response": null
+    },
+    {
+      "name": "no_longer_resumable",
+      "request": {
+        "transferId": "tx-1a2b3c4d"
+      },
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "This transfer can't be resumed any more. Send it again.",
+        "retryable": false
+      }
+    },
+    {
+      "name": "peer_offline",
+      "request": {
+        "transferId": "tx-1a2b3c4d"
+      },
+      "error": {
+        "code": "E_PEER_DISCONNECTED",
+        "message": "DESKTOP-OPS-02 isn't available right now.",
+        "retryable": true
+      }
+    },
+    {
+      "name": "older_peer",
+      "request": {
+        "transferId": "tx-1a2b3c4d"
+      },
+      "error": {
+        "code": "E_PROTOCOL_MISMATCH",
+        "message": "DESKTOP-OPS-02 runs an older FilePorter that can't resume transfers. Use Retry to send everything again.",
+        "retryable": false
+      }
+    }
+  ]
+}

@@ -31,6 +31,10 @@ pub fn recover(store: &Store) -> usize {
     for op in &ops {
         let rows = store.journal_rows(&op.id).unwrap_or_default();
         for r in rows.iter().filter(|r| r.status == ItemOutcome::Pending) {
+            if r.action == ActionKind::Archive {
+                crate::file_cleanup::recover_archive_row(store, &op.id, r);
+                continue;
+            }
             let src = Path::new(&r.src);
             let (status, dst) = match (r.action, r.dst.as_deref().map(Path::new)) {
                 (ActionKind::Copy, Some(dst)) => {
@@ -59,7 +63,7 @@ pub fn recover(store: &Store) -> usize {
                         _ => (ItemOutcome::Failed, None),
                     }
                 }
-                (ActionKind::Trash, _) => (
+                (ActionKind::Trash | ActionKind::TrashFolder, _) => (
                     if exists(src) {
                         ItemOutcome::Failed
                     } else {
@@ -75,9 +79,9 @@ pub fn recover(store: &Store) -> usize {
             let _ = store.journal_end(&op.id, r.seq, status, d.as_deref(), m.as_deref(), code);
         }
         let rows = store.journal_rows(&op.id).unwrap_or_default();
-        let primary: Vec<_> = rows
-            .iter()
-            .filter(|r| r.action != ActionKind::Trash)
+        let primary: Vec<_> = (0..rows.len())
+            .filter(|&i| fp_store::ops::JournalRow::is_item(&rows, i))
+            .map(|i| &rows[i])
             .collect();
         let ok = primary
             .iter()

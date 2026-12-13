@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use fp_core::dto::{
-    ActionKind, CategorizePreviewRequest, ConflictPolicy, FileKind, Page, Plan, PlanActionsRequest,
-    PlanKind, PlannedAction, PlannedConflict, PLAN_PREVIEW_ACTIONS,
+    ActionKind, CategorizePreviewRequest, ConflictPolicy, FileKind, OrganizeLayout, Page, Plan,
+    PlanActionsRequest, PlanKind, PlannedAction, PlannedConflict, PLAN_PREVIEW_ACTIONS,
 };
 use fp_core::{ids, time, AppError, ErrorCode};
 use fp_store::files::FileRecord;
@@ -51,6 +51,16 @@ pub struct StoredPlan {
     /// safe (the copies kept when removing duplicates).
     #[serde(default)]
     pub keepers: Vec<(PathBuf, u64)>,
+    /// Folders that must still exist (the copy kept of a duplicate folder).
+    #[serde(default)]
+    pub folder_keepers: Vec<PathBuf>,
+    /// Other scans whose records follow the changes (cross-folder
+    /// duplicates): `(scan id, canonical root)`.
+    #[serde(default)]
+    pub extra_scans: Vec<(String, PathBuf)>,
+    /// What one item is called in summaries: "file" (default) or "folder".
+    #[serde(default)]
+    pub noun: String,
 }
 
 impl StoredPlan {
@@ -241,6 +251,9 @@ pub(crate) struct Builder {
     conflicts: u32,
     total: u64,
     needs_replace: bool,
+    pub folder_keepers: Vec<PathBuf>,
+    pub extra_scans: Vec<(String, PathBuf)>,
+    pub noun: &'static str,
 }
 
 impl Builder {
@@ -254,7 +267,41 @@ impl Builder {
             conflicts: 0,
             total: 0,
             needs_replace: false,
+            folder_keepers: vec![],
+            extra_scans: vec![],
+            noun: "file",
         }
+    }
+
+    /// Move a whole folder (`rel` inside the scanned folder, at `src`) to the
+    /// Trash. `size` is what the scan saw inside it.
+    pub fn add_folder(&mut self, rel: &str, src: PathBuf, size: u64) {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let action_id = format!("a{}", self.items.len() + 1);
+        self.total += size;
+        self.actions.push(PlannedAction {
+            action_id: action_id.clone(),
+            action: ActionKind::TrashFolder,
+            file_id: rel.to_string(),
+            name,
+            from: src.to_string_lossy().into_owned(),
+            to: None,
+            size_bytes: size,
+            conflict: None,
+        });
+        self.items.push(PlanItem {
+            action_id,
+            file_id: rel.to_string(),
+            action: ActionKind::TrashFolder,
+            src,
+            dst: None,
+            policy: ConflictPolicy::KeepBoth,
+            size,
+            mtime: None,
+        });
     }
 
     /// Add one change for `f` (at `src`). `dst` is required except for Trash.
@@ -341,6 +388,33 @@ impl Builder {
         });
     }
 
+    /// Add one file to the zip at `zip` (same for every archive action; no
+    /// clash handling: the zip's own name was chosen free).
+    pub fn add_archive(&mut self, f: &FileRecord, src: PathBuf, zip: &Path) {
+        let action_id = format!("a{}", self.items.len() + 1);
+        self.total += f.item.size_bytes;
+        self.actions.push(PlannedAction {
+            action_id: action_id.clone(),
+            action: ActionKind::Archive,
+            file_id: f.item.id.clone(),
+            name: f.item.name.clone(),
+            from: src.to_string_lossy().into_owned(),
+            to: Some(zip.to_string_lossy().into_owned()),
+            size_bytes: f.item.size_bytes,
+            conflict: None,
+        });
+        self.items.push(PlanItem {
+            action_id,
+            file_id: f.item.id.clone(),
+            action: ActionKind::Archive,
+            src,
+            dst: Some(zip.to_path_buf()),
+            policy: ConflictPolicy::KeepBoth,
+            size: f.item.size_bytes,
+            mtime: f.item.modified_at.clone(),
+        });
+    }
+
     /// Store and return the plan.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
@@ -354,6 +428,26 @@ impl Builder {
         root: PathBuf,
         keepers: Vec<(PathBuf, u64)>,
     ) -> Result<StoredPlan, AppError> {
+        self.finish_with_ttl(
+            store, kind, title, verb, folder_ids, scan_id, root, keepers, PLAN_TTL,
+        )
+    }
+
+    /// `finish` with a custom lifetime (automatic rule suggestions wait
+    /// longer for the user than an interactive preview).
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_with_ttl(
+        self,
+        store: &Store,
+        kind: PlanKind,
+        title: String,
+        verb: &str,
+        folder_ids: Vec<String>,
+        scan_id: &str,
+        root: PathBuf,
+        keepers: Vec<(PathBuf, u64)>,
+        ttl: Duration,
+    ) -> Result<StoredPlan, AppError> {
         let now = SystemTime::now();
         let plan = Plan {
             plan_id: ids::new_id(ids::PLAN),
@@ -366,7 +460,8 @@ impl Builder {
             total_bytes: self.total,
             needs_replace_confirmation: self.needs_replace,
             created_at: time::to_rfc3339(now),
-            expires_at: time::to_rfc3339(now + PLAN_TTL),
+            expires_at: time::to_rfc3339(now + ttl),
+            skipped_projects: None,
         };
         let stored = StoredPlan {
             plan,
@@ -376,15 +471,196 @@ impl Builder {
             scan_root: Some(root),
             verb: verb.to_string(),
             keepers,
+            folder_keepers: self.folder_keepers,
+            extra_scans: self.extra_scans,
+            noun: self.noun.to_string(),
         };
         stored.save(store)?;
         Ok(stored)
     }
 }
 
-/// Plan moving every scanned file into a category folder.
+const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// Folder for files without a modified time in the date layout.
+pub const UNDATED_FOLDER: &str = "Undated";
+
+/// `2026/03 March` for a modified time (local time zone), or `Undated`.
+pub fn date_folder(modified_at: Option<&str>) -> PathBuf {
+    use chrono::{Datelike, Local};
+    match modified_at.and_then(|m| chrono::DateTime::parse_from_rfc3339(m).ok()) {
+        Some(t) => {
+            let t = t.with_timezone(&Local);
+            let m = t.month0() as usize;
+            PathBuf::from(format!("{:04}", t.year())).join(format!("{:02} {}", m + 1, MONTHS[m]))
+        }
+        None => PathBuf::from(UNDATED_FOLDER),
+    }
+}
+
+/// Whether `name` is a month folder the date layout creates (`03 March`).
+pub(crate) fn is_month_folder(name: &str) -> bool {
+    name.split_once(' ').is_some_and(|(n, m)| {
+        n.len() == 2
+            && n.parse::<usize>()
+                .is_ok_and(|n| (1..=12).contains(&n) && MONTHS[n - 1] == m)
+    })
+}
+
+/// Whether `name` is a year folder the date layout creates (`2026`).
+pub(crate) fn is_year_folder(name: &str) -> bool {
+    name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Files whose presence makes their folder a code project.
+const PROJECT_MARKERS: &[&str] = &[
+    "package.json",
+    "go.mod",
+    "cargo.toml",
+    "pyproject.toml",
+    "requirements.txt",
+    "pom.xml",
+    "build.gradle",
+    "composer.json",
+    "gemfile",
+    "setup.py",
+];
+
+/// Folders that belong to the project around them (dependencies, build
+/// output): files inside are never moved on their own.
+const DEPENDENCY_FOLDERS: &[&str] = &[
+    "node_modules",
+    ".terraform",
+    "vendor",
+    "venv",
+    ".venv",
+    "site-packages",
+    "__pycache__",
+    "target",
+    "build",
+    "dist",
+    ".git",
+];
+
+fn is_marker(name_lower: &str) -> bool {
+    PROJECT_MARKERS.contains(&name_lower)
+        || name_lower.ends_with(".sln")
+        || name_lower.ends_with(".tf")
+        || name_lower.ends_with(".xcodeproj")
+}
+
+/// Code projects inside a scanned folder, as `/`-separated relative paths
+/// (outermost only). The scanned folder itself is never one: organising
+/// "inside" it is what the user asked for.
+pub(crate) struct Projects {
+    roots: Vec<String>,
+}
+
+impl Projects {
+    /// `rel_paths`: every file in the scan. `.git` folders are checked on
+    /// disk (scans may skip hidden entries).
+    pub fn detect<'a>(root: &Path, rel_paths: impl Iterator<Item = &'a str>) -> Self {
+        let mut found: HashSet<String> = HashSet::new();
+        let mut dirs: HashSet<String> = HashSet::new();
+        for rel in rel_paths {
+            let parts: Vec<&str> = rel.split('/').collect();
+            let Some((name, parents)) = parts.split_last() else {
+                continue;
+            };
+            // Every ancestor folder (not the root).
+            for i in 1..=parents.len() {
+                dirs.insert(parents[..i].join("/"));
+            }
+            if !parents.is_empty() && is_marker(&name.to_lowercase()) {
+                found.insert(parents.join("/"));
+            }
+            // A dependency folder: its parent is the project (or, right
+            // under the root, the folder itself is left alone).
+            if let Some(i) = parents
+                .iter()
+                .position(|p| DEPENDENCY_FOLDERS.contains(&p.to_lowercase().as_str()))
+            {
+                found.insert(parents[..i.max(1)].join("/"));
+            }
+        }
+        for d in &dirs {
+            if root.join(d).join(".git").exists() || root.join(d).join(".terraform").is_dir() {
+                found.insert(d.clone());
+            }
+        }
+        let mut roots: Vec<String> = found.into_iter().collect();
+        roots.sort();
+        // Keep the outermost: drop any root inside an earlier one.
+        let mut outer: Vec<String> = Vec::new();
+        for r in roots {
+            if !outer
+                .iter()
+                .any(|o| r.starts_with(o.as_str()) && r.as_bytes().get(o.len()) == Some(&b'/'))
+            {
+                outer.push(r);
+            }
+        }
+        Self { roots: outer }
+    }
+
+    /// The project a file is in, if any.
+    pub fn containing(&self, rel: &str) -> Option<&str> {
+        self.roots
+            .iter()
+            .find(|r| rel.starts_with(r.as_str()) && rel.as_bytes().get(r.len()) == Some(&b'/'))
+            .map(String::as_str)
+    }
+}
+
+/// Normalised exclusions: `name_key` of each `/`-separated relative path.
+pub(crate) fn exclusions(paths: Option<&[String]>) -> Result<Vec<String>, AppError> {
+    let mut out = Vec::new();
+    for p in paths.unwrap_or_default() {
+        let parts: Vec<&str> = p
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        // A leading `/` is read as "from the scanned folder"; drive paths
+        // and `..` are refused.
+        if parts.iter().any(|s| *s == ".." || s.contains(':')) {
+            return Err(AppError::invalid_input(
+                "Leave out folders by their path inside the scanned folder, like Work/Clients.",
+            ));
+        }
+        if !parts.is_empty() {
+            out.push(fp_core::text::name_key(&parts.join("/")));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn excluded(rel: &str, excl: &[String]) -> bool {
+    if excl.is_empty() {
+        return false;
+    }
+    let k = fp_core::text::name_key(rel);
+    excl.iter()
+        .any(|e| k.starts_with(e.as_str()) && k.as_bytes().get(e.len()) == Some(&b'/'))
+}
+
+/// Plan moving every scanned file into a category (or date) folder.
 pub fn categorize(store: &Store, req: &CategorizePreviewRequest) -> Result<StoredPlan, AppError> {
     let (scan, root) = completed_scan(store, &req.scan_id)?;
+    let excl = exclusions(req.exclude_paths.as_deref())?;
+    let layout = req.layout.unwrap_or_default();
     let mut folder_ids = vec![scan.folder.id.clone()];
     let dest_root = match &req.dest_folder_id {
         Some(id) if *id != scan.folder.id => {
@@ -393,33 +669,77 @@ pub fn categorize(store: &Store, req: &CategorizePreviewRequest) -> Result<Store
         }
         _ => root.clone(),
     };
+    // Project detection needs every path first: one light pass for paths
+    // only, then the real one (the file list can be 500K rows).
+    let projects = if req.include_projects.unwrap_or(false) {
+        None
+    } else {
+        let mut rels = Vec::new();
+        for f in store.files_iter(&req.scan_id) {
+            rels.push(f?.rel_path);
+        }
+        Some(Projects::detect(&root, rels.iter().map(String::as_str)))
+    };
+    let mut skipped: HashSet<String> = HashSet::new();
     let mut b = Builder::new(req.conflict_policy.unwrap_or(ConflictPolicy::KeepBoth));
     for f in store.files_iter(&req.scan_id) {
-        let f = f?;
+        let f = &f?;
         let kind = f.item.file_kind;
-        if f.item.is_symlink || req.kinds.as_ref().is_some_and(|k| !k.contains(&kind)) {
+        if f.item.is_symlink
+            || req.kinds.as_ref().is_some_and(|k| !k.contains(&kind))
+            || excluded(&f.rel_path, &excl)
+        {
+            continue;
+        }
+        if let Some(p) = projects.as_ref().and_then(|p| p.containing(&f.rel_path)) {
+            if !skipped.contains(p) {
+                skipped.insert(p.to_string());
+            }
             continue;
         }
         let src = fp_fs::scan::rel_to_path(&root, &f.rel_path);
-        let folder = dest_root.join(category_folder(kind));
+        let folder = match layout {
+            OrganizeLayout::Type => dest_root.join(category_folder(kind)),
+            OrganizeLayout::Date => dest_root.join(date_folder(f.item.modified_at.as_deref())),
+        };
         // Already sorted.
         if src.parent().is_some_and(|p| key(p) == key(&folder)) {
             continue;
         }
         let dst = folder.join(&f.item.name);
-        b.add(&f, ActionKind::Move, src, Some(dst));
+        b.add(f, ActionKind::Move, src, Some(dst));
     }
-    let title = format!("Organize {} by type", scan.folder.display_name);
-    b.finish(
+    let (title, verb) = match layout {
+        OrganizeLayout::Type => (
+            format!("Organize {} by type", scan.folder.display_name),
+            "moved into category folders",
+        ),
+        OrganizeLayout::Date => (
+            format!("Organize {} by date", scan.folder.display_name),
+            "moved into date folders",
+        ),
+    };
+    let skipped_projects = skipped.len() as u32;
+    let mut sp = b.finish(
         store,
         PlanKind::Categorize,
         title,
-        "moved into category folders",
+        verb,
         folder_ids,
         &req.scan_id,
         root,
         vec![],
-    )
+    )?;
+    if projects.is_some() {
+        sp.plan.skipped_projects = Some(skipped_projects);
+        // Saved before this field was set: store it again.
+        store.plan_update_payload(&sp.plan.plan_id, &payload_json(&sp)?)?;
+    }
+    Ok(sp)
+}
+
+fn payload_json(sp: &StoredPlan) -> Result<String, AppError> {
+    serde_json::to_string(sp).map_err(|e| AppError::internal(e.to_string()))
 }
 
 /// A page of an open plan's actions, for previews too big to send at once.
@@ -439,5 +759,59 @@ pub fn actions_page(
         .take(limit)
         .collect();
     let next_cursor = (offset + limit < total).then(|| format!("o{}", offset + limit));
-    Ok(Page { items, next_cursor })
+    Ok(Page {
+        items,
+        next_cursor,
+        total: None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn date_folders() {
+        assert_eq!(date_folder(None), PathBuf::from("Undated"));
+        assert_eq!(date_folder(Some("garbage")), PathBuf::from("Undated"));
+        // Mid-month, so any time zone gives the same month.
+        let p = date_folder(Some("2026-03-15T12:00:00Z"));
+        assert_eq!(p, PathBuf::from("2026").join("03 March"));
+        assert!(is_month_folder("03 March"));
+        assert!(!is_month_folder("13 March"));
+        assert!(!is_month_folder("03 April"));
+        assert!(is_year_folder("2026"));
+        assert!(!is_year_folder("Docs"));
+    }
+
+    #[test]
+    fn projects_and_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("repo/.git")).unwrap();
+        let files = [
+            "package.json", // at the root: the root is never a project
+            "notes.txt",
+            "web/package.json",
+            "web/src/app.js",
+            "web/sub/go.mod", // nested inside web: web wins
+            "repo/readme.md",
+            "loose/node_modules/x/index.js",
+            "infra/main.tf",
+            "photos/a.jpg",
+        ];
+        let p = Projects::detect(dir.path(), files.iter().copied());
+        assert_eq!(p.roots, ["infra", "loose", "repo", "web"]);
+        assert_eq!(p.containing("web/src/app.js"), Some("web"));
+        assert_eq!(p.containing("notes.txt"), None);
+        assert_eq!(p.containing("photos/a.jpg"), None);
+        assert_eq!(p.containing("webby/a.txt"), None);
+
+        let ex = exclusions(Some(&["/Work/Clients/".into(), "".into()])).unwrap();
+        assert!(excluded("work/clients/a.pdf", &ex));
+        assert!(excluded("Work/Clients/deep/a.pdf", &ex));
+        assert!(!excluded("Work/ClientsOld/a.pdf", &ex));
+        assert!(!excluded("Work/a.pdf", &ex));
+        assert!(exclusions(Some(&["../x".into()])).is_err());
+        assert!(exclusions(Some(&["C:\\Users".into()])).is_err());
+    }
 }

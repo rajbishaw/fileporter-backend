@@ -1,0 +1,25 @@
+{
+  "command": "device_self",
+  "cases": [
+    {
+      "name": "success",
+      "response": {
+        "deviceId": "dev-8b20e4f1",
+        "name": "Alex's MacBook Air",
+        "addresses": [
+          "192.168.1.24",
+          "fd00::1c2b"
+        ],
+        "port": 47800
+      }
+    },
+    {
+      "name": "sharing_off",
+      "error": {
+        "code": "E_INTERNAL",
+        "message": "Sharing couldn't start on this computer. Restart FilePorter and try again.",
+        "retryable": false
+      }
+    }
+  ]
+}

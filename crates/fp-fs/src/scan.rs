@@ -13,7 +13,7 @@ use std::time::SystemTime;
 use fp_core::dto::FileKind;
 use walkdir::WalkDir;
 
-use crate::categorize::kind_for_extension;
+use crate::categorize::Classifier;
 use crate::platform;
 
 #[derive(Debug, Clone)]
@@ -21,6 +21,8 @@ pub struct ScanOptions {
     pub include_hidden: bool,
     /// Directory depth limit below the root (guards against pathological trees).
     pub max_depth: usize,
+    /// Extension → kind, with the user's category overrides.
+    pub classifier: Classifier,
 }
 
 impl Default for ScanOptions {
@@ -28,6 +30,7 @@ impl Default for ScanOptions {
         Self {
             include_hidden: false,
             max_depth: 64,
+            classifier: Classifier::default(),
         }
     }
 }
@@ -139,7 +142,7 @@ pub fn scan(
         {
             continue;
         }
-        match file_from_entry(root, entry.path(), ft.is_symlink(), &meta) {
+        match file_from_entry(root, entry.path(), ft.is_symlink(), &meta, &opts.classifier) {
             Some(file) => {
                 stats.files += 1;
                 stats.bytes += file.size_bytes;
@@ -161,6 +164,7 @@ fn file_from_entry(
     path: &Path,
     is_symlink: bool,
     meta: &std::fs::Metadata,
+    classifier: &Classifier,
 ) -> Option<ScannedFile> {
     let rel = path.strip_prefix(root).ok()?;
     let rel_path = rel_to_string(rel)?;
@@ -179,7 +183,7 @@ fn file_from_entry(
 
     Some(ScannedFile {
         rel_path,
-        kind: kind_for_extension(extension.as_deref()),
+        kind: classifier.kind(extension.as_deref()),
         extension,
         // An iCloud stub's own size is a few hundred bytes of plist; the real
         // size is unknown without reading it, so report 0.
@@ -274,6 +278,26 @@ mod tests {
         let readme = files.iter().find(|f| f.name == "README").unwrap();
         assert_eq!(readme.extension, None);
         assert_eq!(readme.kind, FileKind::Other);
+    }
+
+    #[test]
+    fn category_overrides_change_the_kind() {
+        let d = tree();
+        let mut m = fp_core::dto::CategoryExtensions::new();
+        m.insert(FileKind::Archive, vec!["heic".into()]);
+        let opts = ScanOptions {
+            classifier: Classifier::new(&m),
+            ..Default::default()
+        };
+        let (files, _) = run(d.path(), &opts);
+        let img = files.iter().find(|f| f.name == "IMG_4021.heic").unwrap();
+        assert_eq!(img.kind, FileKind::Archive);
+        let deck = files.iter().find(|f| f.name.ends_with(".PPTX")).unwrap();
+        assert_eq!(
+            deck.kind,
+            FileKind::Document,
+            "others keep the built-in kind"
+        );
     }
 
     #[test]

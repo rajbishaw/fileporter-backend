@@ -23,9 +23,14 @@ lanDiscovery: boolean,
  */
 folderMonitoring: boolean, 
 /**
- * Resumable transfers (P1; `false` in the first release).
+ * Interrupted transfers continue from the last verified byte.
  */
 resumableTransfers: boolean, 
+/**
+ * The computer is kept awake while a transfer runs (see the
+ * `keepAwakeDuringTransfers` setting).
+ */
+keepAwake: boolean, 
 /**
  * Paths longer than 260 characters work (Windows long-path support).
  */

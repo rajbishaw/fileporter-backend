@@ -5,7 +5,7 @@ use super::common::{PageRequest, SortDirection, Timestamp};
 
 /// Category derived from extension / metadata. Matches the prototype's
 /// category cards.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub enum FileKind {
@@ -79,10 +79,13 @@ pub enum FileSortKey {
     Size,
     Modified,
     Location,
+    /// Shortcut for the biggest files first (size, descending, whatever
+    /// `direction` says).
+    Largest,
 }
 
 /// `files_list` request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct FileListRequest {
@@ -100,6 +103,23 @@ pub struct FileListRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub direction: Option<SortDirection>,
+    /// Only files of at least this many bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub min_size: Option<u64>,
+    /// Only files of at most this many bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub max_size: Option<u64>,
+    /// Only files modified at or after this time (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub modified_after: Option<Timestamp>,
+    /// Only files modified before this time (RFC 3339). Files without a
+    /// modified time are left out when either date filter is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub modified_before: Option<Timestamp>,
     #[serde(flatten)]
     pub page: PageRequest,
 }
@@ -118,6 +138,11 @@ pub struct FileDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub content_hash: Option<String>,
+    /// When the file was put in its current folder ("Date Added" in
+    /// Finder). macOS only; absent elsewhere. Not the creation time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub added_at: Option<Timestamp>,
 }
 
 /// Summary of the most recent completed scan (used by Overview).
@@ -133,4 +158,12 @@ pub struct ScanSummary {
     #[ts(type = "number")]
     pub total_bytes: u64,
     pub finished_at: Timestamp,
+    /// `true` once a watched folder changed after this scan finished (or
+    /// while it ran). Rescan to refresh. Best effort: watching may be off.
+    #[serde(default)]
+    pub stale: bool,
+    /// How many changed paths the watcher reported since the scan (best
+    /// effort; one file can count more than once).
+    #[serde(default)]
+    pub changed_since_scan: u32,
 }
