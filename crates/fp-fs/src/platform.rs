@@ -83,26 +83,6 @@ pub fn is_package_dir(dir_name: &str) -> bool {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn icloud_stubs() {
-        assert_eq!(icloud_stub_name(".Report.pdf.icloud"), Some("Report.pdf"));
-        assert_eq!(icloud_stub_name("Report.pdf"), None);
-        assert_eq!(icloud_stub_name("..icloud"), None);
-    }
-
-    #[test]
-    fn packages() {
-        assert!(is_package_dir("Safari.app"));
-        assert!(is_package_dir("Photos Library.photoslibrary"));
-        assert!(!is_package_dir("Projects"));
-        assert!(!is_package_dir("v1.2"));
-    }
-}
-
 /// When the file was added to its current folder (macOS "Date Added":
 /// download, copy or move into the folder). `None` elsewhere or if the
 /// volume doesn't record it. One `getattrlist` call; not used by scans.
@@ -174,5 +154,25 @@ mod added_tests {
             assert!(age.as_secs() < 600, "{age:?}");
         }
         assert!(super::added_time(&d.path().join("missing")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icloud_stubs() {
+        assert_eq!(icloud_stub_name(".Report.pdf.icloud"), Some("Report.pdf"));
+        assert_eq!(icloud_stub_name("Report.pdf"), None);
+        assert_eq!(icloud_stub_name("..icloud"), None);
+    }
+
+    #[test]
+    fn packages() {
+        assert!(is_package_dir("Safari.app"));
+        assert!(is_package_dir("Photos Library.photoslibrary"));
+        assert!(!is_package_dir("Projects"));
+        assert!(!is_package_dir("v1.2"));
     }
 }
