@@ -302,7 +302,7 @@
     });
     await step("Settings", "Change name and path display, then Save Changes", async () => {
       await fill("#device-name", CFG.deviceName || "E2E Main");
-      await choose('select[aria-label="Path display mode"]', /full/i);
+      await choose('select[aria-label="Path display mode"]', CFG.demo ? /friendly/i : /full/i);
       await click("Save Changes");
       await until(() => findButton("Save Changes")?.disabled, "the save to finish");
     });

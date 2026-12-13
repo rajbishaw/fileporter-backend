@@ -3,11 +3,17 @@ name: Production build and end-to-end test
 # Builds the installers for macOS and Windows from the production branches of
 # both repositories, then runs the click-through end-to-end test (e2e/) on
 # each OS against a release build. Reports and installers are uploaded as
-# artifacts.
+# artifacts. Pushing a version tag (v0.1.0, v0.2.0, ...) also publishes a
+# GitHub Release with the installers, under fixed names the website links to:
+#   FilePorter-mac.dmg, FilePorter-windows-setup.exe, FilePorter-windows.msi
 on:
   push:
     branches: [production]
+    tags: ["v*"]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -88,3 +94,30 @@ jobs:
             fileporter-backend/target/release/bundle/msi/*.msi
             fileporter-backend/target/release/bundle/nsis/*.exe
           if-no-files-found: error
+
+      - name: Name installers for the website
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          mkdir -p dist
+          B=fileporter-backend/target/release/bundle
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cp $B/dmg/*.dmg dist/FilePorter-mac.dmg
+          else
+            cp $B/nsis/*.exe dist/FilePorter-windows-setup.exe
+            cp $B/msi/*.msi dist/FilePorter-windows.msi
+          fi
+          ls -la dist
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: FilePorter ${{ github.ref_name }}
+          files: dist/*
+          body: |
+            Download FilePorter for your computer:
+            - **Mac (Apple silicon):** FilePorter-mac.dmg
+            - **Windows 10/11:** FilePorter-windows-setup.exe (or the .msi)
+
+            The app is not code-signed yet. On a Mac, the first time: open the app, then go to System Settings → Privacy & Security → Open Anyway. On Windows, if SmartScreen appears: More info → Run anyway.
