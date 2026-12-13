@@ -1570,12 +1570,16 @@ fn partial_undo_puts_back_chosen_files_and_their_replaced_copies() {
     let id_of = |from_name: &str, action: ActionKind| {
         det.items
             .iter()
-            .find(|i| i.action == action && i.from.ends_with(from_name))
+            .find(|i| {
+                i.action == action
+                    && std::path::Path::new(&i.from).file_name()
+                        == Some(std::ffi::OsStr::new(from_name))
+            })
             .and_then(|i| i.item_id.clone())
             .unwrap()
     };
-    let b_move = id_of("/b.pdf", ActionKind::Move);
-    let a_move = id_of("/a.pdf", ActionKind::Move);
+    let b_move = id_of("b.pdf", ActionKind::Move);
+    let a_move = id_of("a.pdf", ActionKind::Move);
     assert!(det.items.iter().all(|i| i.item_id.is_some()));
 
     // Bad choices are refused.

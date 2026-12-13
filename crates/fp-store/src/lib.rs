@@ -327,7 +327,9 @@ mod tests {
         assert_eq!(kept, "1");
         assert!(!dir.path().join("fileporter.db.pre-1.bak").exists());
         assert!(dir.path().join("fileporter.db.pre-2.bak").exists());
-        // Opening an up-to-date database takes no copy.
+        // Opening an up-to-date database takes no copy. (Close both
+        // connections first: Windows won't delete an open file.)
+        drop(copy);
         drop(store);
         std::fs::remove_file(&backup).unwrap();
         Store::open(&path).unwrap();
