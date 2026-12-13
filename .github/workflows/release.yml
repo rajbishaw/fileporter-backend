@@ -6,6 +6,8 @@ name: Production build and end-to-end test
 # artifacts. Pushing a version tag (v0.1.0, v0.2.0, ...) also publishes a
 # GitHub Release with the installers, under fixed names the website links to:
 #   FilePorter-mac.dmg, FilePorter-windows-setup.exe, FilePorter-windows.msi
+# The Windows job also builds FilePorter-windows-store.msix for the Microsoft
+# Store (artifact "microsoft-store-package"; scripts/msix/).
 on:
   push:
     branches: [production]
@@ -65,6 +67,24 @@ jobs:
         working-directory: fileporter-backend
         run: npx --yes @tauri-apps/cli@2 build --ci
 
+      - name: Microsoft Store package (MSIX)
+        if: runner.os == 'Windows'
+        working-directory: fileporter-backend
+        shell: powershell
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          MSIX_PUBLISHER_NAME: ${{ vars.MSIX_PUBLISHER_NAME }}
+        run: .\scripts\msix\build.ps1
+
+      - name: Upload Microsoft Store package
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: microsoft-store-package
+          path: fileporter-backend/dist/FilePorter-windows-store.msix
+          if-no-files-found: error
+
       - name: Release build with test hooks
         working-directory: fileporter-backend
         run: cargo build --release -p fileporter --features e2e,custom-protocol
@@ -120,4 +140,8 @@ jobs:
             - **Mac (Apple silicon):** FilePorter-mac.dmg
             - **Windows 10/11:** FilePorter-windows-setup.exe (or the .msi)
 
-            The app is not code-signed yet. On a Mac, the first time: open the app, then go to System Settings → Privacy & Security → Open Anyway. On Windows, if SmartScreen appears: More info → Run anyway.
+            Install without security warnings (same files, checked against this release's SHA-256):
+            - **Mac (Terminal):** `curl -fsSL https://fileporter-website.yashwantsinghrandhir.workers.dev/install.sh | sh`
+            - **Windows (PowerShell):** `irm https://fileporter-website.yashwantsinghrandhir.workers.dev/install.ps1 | iex`
+
+            Downloading the files directly works too; the app isn't code-signed yet, so the first time: on a Mac, System Settings → Privacy & Security → Open Anyway; on Windows, More info → Run anyway.

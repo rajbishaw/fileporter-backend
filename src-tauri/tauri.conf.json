@@ -40,7 +40,8 @@
     "shortDescription": "Organise files safely and share them with nearby computers.",
     "longDescription": "FilePorter scans folders, groups files by type, finds duplicates and applies folder rules, always with a preview first and undo afterwards. It also sends files and folders to nearby computers over an encrypted, verified connection.",
     "macOS": {
-      "minimumSystemVersion": "11.0"
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
     },
     "windows": {
       "webviewInstallMode": {
