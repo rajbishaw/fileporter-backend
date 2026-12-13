@@ -681,13 +681,15 @@ mod tests {
             folders: vec!["code/old/".into(), "/nowhere/abs".into()],
             patterns: vec!["*.tf".into()],
         });
-        let root = std::path::Path::new("/r");
+        // An absolute root on every OS ("/r" isn't absolute on Windows).
+        let root_buf = std::path::PathBuf::from(if cfg!(windows) { r"C:\r" } else { "/r" });
+        let root = root_buf.as_path();
         assert!(ex.excludes(root, "x/main.tf", "main.tf"));
         assert!(ex.excludes(root, "code/old/a.txt", "a.txt"));
         assert!(!ex.excludes(root, "code/older/a.txt", "a.txt"));
         assert!(!ex.excludes(root, "a.txt", "a.txt"));
         let abs = Excluder::new(&DuplicateExclusions {
-            folders: vec!["/r/sub".into()],
+            folders: vec![root.join("sub").to_string_lossy().into_owned()],
             patterns: vec![],
         });
         assert!(abs.excludes(root, "sub/a.txt", "a.txt"));
