@@ -60,6 +60,25 @@ pub fn record(cmd: &str) {
 
 pub fn listen<R: Runtime>(app: &tauri::App<R>) {
     app.listen_any("e2e://log", |ev| eprintln!("[e2e] {}", ev.payload()));
+    // macOS stops painting a web view whose window is covered by other
+    // windows, which leaves stale screenshots. Test builds keep painting.
+    // (A WebKit testing switch: never used in release builds.)
+    #[cfg(target_os = "macos")]
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.with_webview(|wv| {
+            let view = wv.inner() as *const objc2::runtime::AnyObject;
+            // SAFETY: `view` is the live WKWebView; the selector exists on
+            // WKWebView and is checked with respondsToSelector first.
+            unsafe {
+                let sel = objc2::sel!(_setWindowOcclusionDetectionEnabled:);
+                let ok: bool = objc2::msg_send![&*view, respondsToSelector: sel];
+                if ok {
+                    let _: () =
+                        objc2::msg_send![&*view, _setWindowOcclusionDetectionEnabled: false];
+                }
+            }
+        });
+    }
     if let Some(dir) = std::env::var_os("FILEPORTER_E2E_SHOTS").map(PathBuf::from) {
         let handle = app.handle().clone();
         app.listen_any("e2e://shot", move |ev| {

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // FilePorter end-to-end click-through runner.
 //
-//   node e2e/run.mjs --app <path to the e2e build> --out <folder> [--label macOS] [--no-peer] [--no-shots]
+//   node e2e/run.mjs --app <path to the e2e build> --out <folder> [--label macOS] [--no-peer] [--no-shots] [--demo]
+//   --demo uses realistic file and device names and larger files, for product screenshots.
 //
 // The app must be built with `--features e2e` (see docs/production.md). The
 // runner makes a throwaway test folder, starts a second instance as the
@@ -29,6 +30,8 @@ const app = path.resolve(opt("app", ""));
 const out = path.resolve(opt("out", path.join(os.tmpdir(), `fileporter-e2e-${Date.now()}`)));
 const labelName = opt("label", { darwin: "macOS", win32: "Windows", linux: "Linux" }[process.platform] || process.platform);
 const withPeer = !flag("no-peer");
+const demo = flag("demo");
+const NAMES = demo ? { main: "MacBook Air", peer: "Office Laptop" } : { main: "E2E Main", peer: "E2E Peer" };
 const withShots = !flag("no-shots") && (process.platform === "darwin" || process.platform === "win32");
 const timeoutMs = Number(opt("timeout", "900")) * 1000;
 if (!fs.existsSync(app)) {
@@ -38,7 +41,7 @@ if (!fs.existsSync(app)) {
 
 fs.rmSync(out, { recursive: true, force: true });
 const dirs = {
-  files: path.join(out, "work", "FP-E2E"),
+  files: path.join(out, "work", demo ? "Downloads" : "FP-E2E"),
   main: path.join(out, "work", "main-data"),
   mainTrash: path.join(out, "work", "main-trash"),
   peer: path.join(out, "work", "peer-data"),
@@ -72,7 +75,28 @@ function png(w, h, rgb) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", zlib.deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
 }
 const pdf = (title) => Buffer.from(`%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n2 0 obj<</Type/Pages/Kids[]/Count 0>>endobj\n% ${title}\ntrailer<</Root 1 0 R>>\n%%EOF\n`);
+const DEMO_NAMES = {
+  "report-2026.pdf": "Quarterly Report Q4.pdf",
+  "receipt-coffee.pdf": "Receipt - Blue Tokai Coffee.pdf",
+  "receipt-taxi.pdf": "Receipt - Airport Taxi.pdf",
+  "notes.txt": "Meeting notes.txt",
+  "holiday.png": "Goa beach.png",
+  "holiday copy.png": "Goa beach copy.png",
+  "sunset.png": "Sunset at Marine Drive.png",
+  "song.mp3": "Podcast episode 12.mp3",
+  "clip.mp4": "Product walkthrough.mp4",
+  "backup.zip": "Website backup.zip",
+  "script.py": "resize_photos.py",
+  "installer.bin": "Brand Guidelines 2026.pdf",
+  "Backup/installer.bin": "Backup/Brand Guidelines 2026.pdf",
+  "Old/installer (1).bin": "Old/Brand Guidelines 2026 (1).pdf",
+  "Old/old-letter.docx": "Old/Offer letter.docx",
+};
 const put = (rel, data, ageDays = 0) => {
+  if (demo) {
+    rel = DEMO_NAMES[rel] || rel;
+    if (Buffer.isBuffer(data) && data.length >= 2048 && !rel.endsWith(".png")) data = Buffer.concat([data, Buffer.alloc(data.length * 40)]);
+  }
   const p = path.join(dirs.files, rel);
   fs.mkdirSync(path.dirname(p), { recursive: true });
   fs.writeFileSync(p, data);
@@ -143,7 +167,7 @@ if (withPeer) {
     FILEPORTER_TRASH_DIR: dirs.peerTrash,
     FILEPORTER_E2E_DOWNLOADS: dirs.peerDownloads,
     FILEPORTER_PORT: String(peerPort),
-    FILEPORTER_E2E_CONFIG: JSON.stringify({ role: "peer", deviceName: "E2E Peer" }),
+    FILEPORTER_E2E_CONFIG: JSON.stringify({ role: "peer", deviceName: NAMES.peer }),
   });
   await new Promise((r) => setTimeout(r, 6000));
 }
@@ -158,8 +182,8 @@ const main = start("main", {
   FILEPORTER_E2E_REPORT: reportFile,
   ...(withShots ? { FILEPORTER_E2E_SHOTS: dirs.shots } : {}),
   FILEPORTER_E2E_CONFIG: JSON.stringify({
-    role: "main", deviceName: "E2E Main", folderName: path.basename(dirs.files), shots: withShots,
-    peer: withPeer ? { name: "E2E Peer", port: peerPort } : null,
+    role: "main", demo, deviceName: NAMES.main, folderName: path.basename(dirs.files), shots: withShots,
+    peer: withPeer ? { name: NAMES.peer, port: peerPort } : null,
   }),
 });
 const exited = new Promise((r) => main.on("exit", (code) => r(code)));

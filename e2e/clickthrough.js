@@ -17,6 +17,11 @@
   window.__FP_E2E_STARTED__ = true;
 
   const CFG = window.__FP_E2E__ || {};
+  // Animations are paused while a window is hidden behind others, which
+  // would leave screens half faded in: turn them off for the test.
+  const still = document.createElement("style");
+  still.textContent = "*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;transition-duration:0s!important;transition-delay:0s!important}";
+  document.documentElement.appendChild(still);
   const T = window.__TAURI_INTERNALS__;
   const realInvoke = (cmd, args) => T.invoke(cmd, args);
   const emit = (event, payload) => realInvoke("plugin:event|emit", { event, payload });
@@ -51,7 +56,7 @@
     if (/^(Documents|Images|Videos|Audio|Archives|Code|Other)\d/.test(l)) return "‹category card›";
     let k = l.replace(/^(Review|Details for) (.+)$/i, (m, a, f) => (FILE.test(f) || !f.includes(" ") ? `${a} ‹file›` : m));
     if (k === l && FILE.test(l) && !/^Review \d|^Show in /.test(l)) k = "‹file card›";
-    return k.replace(/\d[\d,.]*\s*(KB|MB|GB|B|bytes)?/g, "#").replace(/E2E Peer|E2E Main/g, "‹device›").slice(0, 80);
+    return k.replace(/\d[\d,.]*\s*(KB|MB|GB|B|bytes)?/g, "#").replace(/E2E Peer|E2E Main|MacBook Air|Office Laptop/g, "‹device›").slice(0, 80);
   };
   const page = () => norm(document.querySelector(".phead h1")?.textContent) || "?";
   /** Where a button is: the suggestions pop-up counts as its own screen. */
@@ -259,6 +264,7 @@
   async function runMain() {
     const started = new Date().toISOString();
     const FOLDER = CFG.folderName;
+    const RULE = CFG.demo ? "Receipts to Finance" : "E2E receipts";
 
     await step("Start", "App opens on Overview", async () => {
       await until(() => document.querySelector(".brand-version"), "the app to connect to its backend", 60000);
@@ -373,6 +379,8 @@
       await click(/^(Descending|Ascending)$/);
     });
     await step("Scan", "Info shows file details", async () => {
+      const medium = findButton("Medium", one(".file-view-toolbar") || document);
+      if (medium) { medium.click(); await sleep(300); } // the Small list view has Details instead of Info
       await click("Info");
       await until(() => one(".file-detail-info"), "the details panel");
       const name = norm(one(".file-detail-info h3")?.textContent);
@@ -500,18 +508,18 @@
     await step("Rules", "Create your first rule", async () => {
       await go("Folder Rules");
       await click(/^Create your first rule$|^＋ New rule$/);
-      await fill("#rule-name", "E2E receipts");
+      await fill("#rule-name", RULE);
       await choose("#rule-cond", /name contains/i);
       await fill('input[aria-label="Condition value"]', "receipt");
       await choose("#rule-act", "move");
       await fill('input[aria-label="Subfolders"]', "Finance / Receipts");
       await click("Save rule");
-      await until(() => text().includes("E2E receipts"), "the new rule");
+      await until(() => text().includes(RULE), "the new rule");
     });
     await step("Rules", "Turn the rule off and on", async () => {
-      await click("Enable E2E receipts");
+      await click(`Enable ${RULE}`);
       await sleep(500);
-      await click("Enable E2E receipts");
+      await click(`Enable ${RULE}`);
     });
     await step("Rules", "＋ New rule → Cancel", async () => {
       await click("＋ New rule");
@@ -535,7 +543,7 @@
       await click("Cancel");
       await click("Delete");
       await click("Delete rule");
-      await until(() => !text().includes("E2E receipts"), "the rule to be gone");
+      await until(() => !text().includes(RULE), "the rule to be gone");
     });
 
     // ---- Sharing with the second instance
@@ -620,7 +628,7 @@
         await sleep(500);
         continue;
       }
-      const next = all("button", pop).find((b) => !b.disabled && !clicked.has(`Suggestions pop-up › ${keyOf(label(b)) || "(icon)"}`) &&
+      const next = all("button", pop).find((b) => !b.disabled && !clicked.has(`${screenOf(b)} › ${keyOf(label(b)) || "(icon)"}`) &&
         !/^(Close suggestions|Apply \d+|Confirm and Apply|Cancel operation)/.test(label(b)));
       if (!next) break;
       const l = label(next);
