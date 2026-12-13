@@ -54,6 +54,69 @@ pub struct StoredPlan {
 }
 
 impl StoredPlan {
+    /// Restrict a categorization plan to the exact actions approved by the user.
+    pub fn select_actions(mut self, action_ids: &[String]) -> Result<Self, AppError> {
+        if self.plan.kind != PlanKind::Categorize || action_ids.is_empty() {
+            return Err(AppError::invalid_input(
+                "Select at least one categorization suggestion.",
+            ));
+        }
+        let selected: HashSet<&str> = action_ids.iter().map(String::as_str).collect();
+        let known: HashSet<&str> = self
+            .items
+            .iter()
+            .map(|item| item.action_id.as_str())
+            .collect();
+        let shown: HashSet<&str> = self
+            .plan
+            .actions
+            .iter()
+            .map(|action| action.action_id.as_str())
+            .collect();
+        if selected.len() != action_ids.len()
+            || known.len() != self.items.len()
+            || shown.len() != self.plan.actions.len()
+            || known != shown
+            || !selected.is_subset(&known)
+        {
+            return Err(AppError::invalid_input(
+                "The selected suggestions are invalid. Preview again.",
+            ));
+        }
+        self.items
+            .retain(|item| selected.contains(item.action_id.as_str()));
+        self.plan
+            .actions
+            .retain(|action| selected.contains(action.action_id.as_str()));
+        if self
+            .items
+            .iter()
+            .all(|item| item.policy == ConflictPolicy::Skip)
+        {
+            return Err(AppError::invalid_input(
+                "Select at least one suggestion that changes a file.",
+            ));
+        }
+        self.plan.action_count = self.items.len() as u32;
+        self.plan.conflict_count = self
+            .plan
+            .actions
+            .iter()
+            .filter(|action| action.conflict.is_some())
+            .count() as u32;
+        self.plan.total_bytes = self
+            .items
+            .iter()
+            .filter(|item| item.policy != ConflictPolicy::Skip)
+            .map(|item| item.size)
+            .sum();
+        self.plan.needs_replace_confirmation = self
+            .items
+            .iter()
+            .any(|item| item.policy == ConflictPolicy::Replace);
+        Ok(self)
+    }
+
     pub fn save(&self, store: &Store) -> Result<(), AppError> {
         store.plan_insert(&PlanRecord {
             id: self.plan.plan_id.clone(),

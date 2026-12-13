@@ -401,6 +401,61 @@ fn reveal_refuses_symlinks_that_point_outside_the_folder() {
 }
 
 #[test]
+fn thumbnails_are_bounded_and_only_use_granted_local_images() {
+    let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+    let h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    image::RgbImage::from_pixel(800, 600, image::Rgb([20, 80, 140]))
+        .save(dir.path().join("photo.png"))
+        .unwrap();
+    std::fs::write(dir.path().join("bad.png"), b"\x89PNG\r\n\x1a\nbroken").unwrap();
+    std::fs::write(dir.path().join("notes.txt"), b"not an image").unwrap();
+    let big = std::fs::File::create(dir.path().join("large.png")).unwrap();
+    big.set_len(20 * 1024 * 1024 + 1).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join("photo.png"), dir.path().join("link.png")).unwrap();
+
+    let folder = h.grant(dir.path());
+    let (_, done) = h.scan(&folder);
+    let scan_id = done["summary"]["scanId"].as_str().unwrap();
+    let files = h.list_all(scan_id, json!({}));
+    let id = |name: &str| files.iter().find(|f| f["name"] == name).unwrap()["id"].clone();
+    let thumbnail = h.ok("files_thumbnail", Some(json!({ "id": id("photo.png") })));
+    let data = thumbnail
+        .as_str()
+        .unwrap()
+        .strip_prefix("data:image/png;base64,")
+        .unwrap();
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .unwrap();
+    let image = image::load_from_memory(&bytes).unwrap();
+    assert!(image.width() <= 512 && image.height() <= 512);
+    assert!(h
+        .ok("files_thumbnail", Some(json!({ "id": id("large.png") })))
+        .is_null());
+    assert!(h
+        .ok("files_thumbnail", Some(json!({ "id": id("notes.txt") })))
+        .is_null());
+    #[cfg(unix)]
+    assert!(h
+        .ok("files_thumbnail", Some(json!({ "id": id("link.png") })))
+        .is_null());
+    assert_error(
+        &h.err("files_thumbnail", Some(json!({ "id": id("bad.png") }))),
+        "E_INVALID_INPUT",
+        false,
+    );
+    h.ok("folders_revoke", Some(json!({ "id": folder })));
+    assert_error(
+        &h.err("files_thumbnail", Some(json!({ "id": id("photo.png") }))),
+        "E_NOT_FOUND",
+        false,
+    );
+}
+
+#[test]
 fn scan_errors_missing_revoked_and_unreadable() {
     let _g = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
     let h = harness();

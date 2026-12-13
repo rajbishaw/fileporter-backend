@@ -27,6 +27,7 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 | `files_cancel` | `CancelRequest { operationId }` | `null` | — (alias of `operation_cancel`) | ✅ |
 | `files_list` | `FileListRequest { scanId, kind?, query?, sort?, direction?, cursor?, limit? }` | `Page<FileItem>` | `E_NOT_FOUND` (unknown, replaced or unfinished scan), `E_INVALID_INPUT` (bad cursor) | ✅ |
 | `files_get_metadata` | `IdRequest { id }` | `FileDetail` | `E_NOT_FOUND` | ✅ |
+| `files_thumbnail` | `IdRequest { id }` | PNG data URL or `null` when unsupported | `E_NOT_FOUND`, `E_PATH_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_PATH_NOT_ALLOWED`, `E_INVALID_INPUT` | ✅ |
 | `files_reveal` | `IdRequest { id }`: shows the file in Finder / File Explorer | `null` | `E_NOT_FOUND`, `E_PATH_NOT_FOUND` (moved since the scan), `E_PATH_NOT_ALLOWED` | ✅ |
 | `scans_latest` | — | `ScanSummary` or `null` | — | ✅ |
 
@@ -36,6 +37,7 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 - **Hidden items:** names starting with `.`, and items with the OS hidden flag, are skipped unless `includeHidden` is set. Skipping a hidden folder skips everything inside it.
 - **Never entered:** macOS packages (`.app`, `.photoslibrary`, `.fcpbundle`, …), even with `includeHidden`. Reorganising their contents would break them.
 - **Cloud placeholders** (iCloud "dataless" files and `.name.icloud` stubs, OneDrive/Dropbox online-only files) are listed with `isPlaceholder: true` and are never opened. Stubs show the real file name and `sizeBytes: 0`.
+- **File thumbnails:** `files_thumbnail` reads only non-placeholder, non-symlink files in granted folders. JPEG, PNG, GIF and WebP images up to 20 MiB are decoded with resource limits and reduced to a 512px PNG. On macOS, Quick Look also supplies previews for supported videos, PDFs, Office documents, HEIC and TIFF files up to 2 GiB. Unsupported formats and platforms return `null`.
 - **Unreadable entries** and names that aren't valid Unicode are skipped and counted in `ScanCompleted.skippedEntries`; the scan still succeeds.
 - **One result set per folder:** when a scan completes, the folder's previous scan results are deleted, so older `scanId`s and `fileId`s return `E_NOT_FOUND`. A cancelled or failed scan keeps nothing and leaves the previous results in place.
 - **Search** (`query`) is a case-insensitive substring match on the file name that ignores Unicode composition (a typed "é" matches macOS's decomposed "é"). `%` and `_` are literal.
@@ -57,6 +59,7 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 | `rules_preview` | `RulePreviewRequest { ruleId, scanId, conflictPolicy? }` | `Plan` (may have 0 actions; first 100; see `plan_actions`) | `E_NOT_FOUND`, `E_PATH_NOT_ALLOWED`, `E_DEST_UNAVAILABLE` | ✅ |
 | `plan_actions` | `PlanActionsRequest { planId, cursor?, limit? }` (default 100, max 500) | `Page<PlannedAction>` | `E_NOT_FOUND` (plan expired or unknown), `E_INVALID_INPUT` (plan already applied, bad cursor) | ✅ |
 | `operation_apply` | `ApplyRequest { planId, confirmReplace }` | `JobStarted`; then `op://progress`, `op://completed` | `E_PLAN_STALE`, `E_INVALID_INPUT` (replace not confirmed), `E_NOT_FOUND` (plan expired or unknown), `E_PATH_NOT_ALLOWED` (folder removed), `E_DEST_UNAVAILABLE` | ✅ |
+| `operation_apply_selected` | `ApplySelectedRequest { planId, actionIds, confirmReplace }` | `JobStarted`; then `op://progress`, `op://completed` | Same as `operation_apply`; also `E_INVALID_INPUT` for empty, duplicate or unknown selections | ✅ |
 | `history_list` | `HistoryListRequest { cursor?, limit? }` | `Page<OperationSummary>` (newest first; scans not listed); `req` may be omitted | — | ✅ |
 | `operation_detail` | `OperationDetailRequest { id, cursor?, limit? }` (default 100, max 500; `{ id }` alone works) | `OperationDetail { summary, items, nextCursor? }` (one page of per-file outcomes) | `E_NOT_FOUND`, `E_INVALID_INPUT` (bad cursor) | ✅ |
 | `operation_undo` | `IdRequest { id }` | `JobStarted` (the undo is its own operation) | `E_UNDO_UNAVAILABLE`, `E_NOT_FOUND` | ✅ (moves; built early) |
@@ -69,6 +72,7 @@ A plan expires 30 minutes after it's created. Applying checks that every file st
 
 - **Categorise** moves each scanned file into `Documents/`, `Images/`, `Videos/`, `Audio/`, `Archives/`, `Code/` or `Other/` under `destFolderId` (default: the scanned folder). Files already in their category folder and symlinks are left out.
 - **A plan applies once.** Applying it again gives `E_INVALID_INPUT`. Unknown or expired plans give `E_NOT_FOUND`.
+- **Selected suggestions.** `operation_apply_selected` accepts only action IDs in a categorization plan and applies exactly those actions. Replacement confirmation is required only when a selected action replaces a file. The entire plan is consumed after applying a selection; preview again to see remaining suggestions.
 - **Conflicts.** `keepBoth` (default) names the file `name (2).ext`, `(3)` and so on, and `resolvedName` in the preview is the name it will get. `skip` leaves the file. `replace` moves the existing file to the Trash, and `operation_apply` needs `confirmReplace: true`. Two files in the same plan with the same name always keep both.
 - **Never overwrites.** If a name gets taken between preview and apply, Keep both picks the next free name.
 - **Journal.** Every change is recorded before it happens. On startup, operations a crash interrupted are settled from the journal (status `partial` or `failed`, detail ends with "Interrupted").

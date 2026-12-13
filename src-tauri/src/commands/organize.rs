@@ -1,10 +1,10 @@
 //! Categories, plan → apply, History and undo.
 
 use fp_core::dto::{
-    ApplyRequest, CategorizePreviewRequest, CategorySummary, DuplicatesListRequest, DuplicatesPage,
-    DuplicatesPreviewRequest, HistoryListRequest, IdRequest, JobStarted, OperationDetail,
-    OperationDetailRequest, OperationSummary, Page, Plan, PlanActionsRequest, PlannedAction, Rule,
-    RulePreviewRequest, ScanRef,
+    ApplyRequest, ApplySelectedRequest, CategorizePreviewRequest, CategorySummary,
+    DuplicatesListRequest, DuplicatesPage, DuplicatesPreviewRequest, HistoryListRequest, IdRequest,
+    JobStarted, OperationDetail, OperationDetailRequest, OperationSummary, Page, Plan,
+    PlanActionsRequest, PlannedAction, Rule, RulePreviewRequest, ScanRef,
 };
 use fp_core::{ids, AppError, AppResult};
 use fp_organize::apply::{self, Env};
@@ -76,6 +76,35 @@ pub async fn operation_apply<R: Runtime>(
         Ok(sp)
     })
     .await?;
+    start_apply(app, state, sp)
+}
+
+#[tauri::command]
+pub async fn operation_apply_selected<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    req: ApplySelectedRequest,
+) -> AppResult<JobStarted> {
+    let store = state.store.clone();
+    let sp = blocking(move || {
+        let sp = plan::StoredPlan::load(&store, &req.plan_id)?.select_actions(&req.action_ids)?;
+        apply::check_ready(&store, &sp, req.confirm_replace)?;
+        if !store.plan_take(&req.plan_id)? {
+            return Err(AppError::invalid_input(
+                "These changes were already applied.",
+            ));
+        }
+        Ok(sp)
+    })
+    .await?;
+    start_apply(app, state, sp)
+}
+
+fn start_apply<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, AppState>,
+    sp: plan::StoredPlan,
+) -> AppResult<JobStarted> {
     let op = ids::new_id(ids::OPERATION);
     let token = state.jobs.start(&op);
     let (store, trash, op2) = (state.store.clone(), state.trash.clone(), op.clone());

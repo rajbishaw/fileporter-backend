@@ -105,7 +105,87 @@ impl Fixture {
         )
         .unwrap()
     }
+}
 
+#[test]
+fn selected_categorization_applies_only_approved_files_and_validates_ids() {
+    let fx = fixture(&[("song.mp3", b"song"), ("report.pdf", b"report")]);
+    let sp = fx.preview(ConflictPolicy::KeepBoth);
+    let song = sp
+        .plan
+        .actions
+        .iter()
+        .find(|action| action.name == "song.mp3")
+        .unwrap();
+    let id = song.action_id.clone();
+    assert_eq!(
+        sp.clone().select_actions(&[]).unwrap_err().code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        sp.clone()
+            .select_actions(&["missing".into()])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(
+        sp.clone()
+            .select_actions(&[id.clone(), id.clone()])
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    let selected = sp.select_actions(&[id]).unwrap();
+    assert_eq!(selected.plan.action_count, 1);
+    assert_eq!(selected.plan.total_bytes, 4);
+    apply::check_ready(&fx.store, &selected, false).unwrap();
+    let done =
+        fx.run(|env| apply::apply(env, "op-selection", &selected, &CancellationToken::new()));
+    assert_eq!(done.succeeded, 1);
+    assert!(fx.exists("Audio/song.mp3"));
+    assert!(fx.exists("report.pdf"));
+    assert!(!fx.exists("Documents/report.pdf"));
+}
+
+#[test]
+fn selected_categorization_only_requires_confirmation_for_selected_replacements() {
+    let fx = fixture(&[
+        ("song.mp3", b"new"),
+        ("Audio/song.mp3", b"old"),
+        ("report.pdf", b"report"),
+    ]);
+    let sp = fx.preview(ConflictPolicy::Replace);
+    let song = sp
+        .plan
+        .actions
+        .iter()
+        .find(|action| action.name == "song.mp3")
+        .unwrap()
+        .action_id
+        .clone();
+    let report = sp
+        .plan
+        .actions
+        .iter()
+        .find(|action| action.name == "report.pdf")
+        .unwrap()
+        .action_id
+        .clone();
+    let safe = sp.clone().select_actions(&[report]).unwrap();
+    assert!(!safe.plan.needs_replace_confirmation);
+    apply::check_ready(&fx.store, &safe, false).unwrap();
+    let replace = sp.select_actions(&[song]).unwrap();
+    assert!(replace.plan.needs_replace_confirmation);
+    assert_eq!(
+        apply::check_ready(&fx.store, &replace, false)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+}
+
+impl Fixture {
     fn run<T>(&self, f: impl FnOnce(&Env<'_>) -> T) -> T {
         let trash = |p: &Path| {
             self.trashed.lock().unwrap().push(p.to_path_buf());

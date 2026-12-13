@@ -152,6 +152,7 @@ fn command_fixtures_match_dtos() {
     check_command::<IdRequest, ()>("rules_delete", &mut s);
     check_command::<RulePreviewRequest, Plan>("rules_preview", &mut s);
     check_command::<ApplyRequest, JobStarted>("operation_apply", &mut s);
+    check_command::<ApplySelectedRequest, JobStarted>("operation_apply_selected", &mut s);
     check_command::<HistoryListRequest, Page<OperationSummary>>("history_list", &mut s);
     check_command::<OperationDetailRequest, OperationDetail>("operation_detail", &mut s);
     check_command::<PlanActionsRequest, Page<PlannedAction>>("plan_actions", &mut s);

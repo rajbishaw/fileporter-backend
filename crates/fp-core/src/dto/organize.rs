@@ -285,6 +285,17 @@ pub struct ApplyRequest {
     pub confirm_replace: bool,
 }
 
+/// Apply only explicitly selected actions from a categorization plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ApplySelectedRequest {
+    pub plan_id: String,
+    pub action_ids: Vec<String>,
+    #[serde(default)]
+    pub confirm_replace: bool,
+}
+
 // ------------------------------------------------------- operations/history
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
