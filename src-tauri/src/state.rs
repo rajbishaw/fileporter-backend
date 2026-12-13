@@ -105,7 +105,14 @@ pub fn prune_history(store: &Store) -> u32 {
 }
 
 fn default_trash() -> Arc<fp_organize::apply::TrashFn<'static>> {
-    match std::env::var_os("FILEPORTER_TRASH_DIR") {
+    // Development and test builds can send "Trash" to a folder instead, so
+    // test runs never touch the real Trash. Release builds always use it.
+    let dir = if cfg!(any(debug_assertions, feature = "e2e")) {
+        std::env::var_os("FILEPORTER_TRASH_DIR")
+    } else {
+        None
+    };
+    match dir {
         Some(dir) => {
             let dir = std::path::PathBuf::from(dir);
             Arc::new(move |p: &Path| fp_fs::trash::move_to_folder(&dir, p))

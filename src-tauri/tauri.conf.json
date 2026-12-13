@@ -8,7 +8,7 @@
     "frontendDist": "../../fileporter-frontend/dist"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
         "label": "main",
@@ -33,6 +33,22 @@
       "icons/icon.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "publisher": "FilePorter",
+    "copyright": "\u00a9 2026 FilePorter",
+    "category": "Utility",
+    "shortDescription": "Organise files safely and share them with nearby computers.",
+    "longDescription": "FilePorter scans folders, groups files by type, finds duplicates and applies folder rules, always with a preview first and undo afterwards. It also sends files and folders to nearby computers over an encrypted, verified connection.",
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
   }
 }

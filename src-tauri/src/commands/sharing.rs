@@ -114,6 +114,19 @@ pub async fn transfer_pick_items<R: Runtime>(
     req: PickItemsRequest,
 ) -> AppResult<PickedItems> {
     let node = node(&state)?;
+    #[cfg(feature = "e2e")]
+    if let Some(p) = crate::e2e::pick() {
+        let paths = match req.mode {
+            PickMode::Folder => vec![p],
+            PickMode::Files => std::fs::read_dir(&p)
+                .map_err(|e| AppError::from_io(&e))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_file())
+                .collect(),
+        };
+        let _ = &app;
+        return blocking(move || Ok(node.add_selection(Selection::build(&paths)?))).await;
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<Option<Vec<PathBuf>>>();
     let picker = app.dialog().file().set_title("Choose what to send");
     match req.mode {

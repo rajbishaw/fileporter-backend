@@ -1031,6 +1031,7 @@ dependencies = [
  "gethostname",
  "image",
  "notify-debouncer-mini",
+ "objc2",
  "os_info",
  "rusqlite",
  "serde",

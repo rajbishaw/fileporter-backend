@@ -7,6 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Test hooks for the end-to-end click-through (src/e2e.rs). Never used for
+# release bundles.
+e2e = ["dep:objc2"]
+# Serve the bundled interface instead of the dev server. The Tauri CLI turns
+# this on for `tauri build`; plain `cargo build --release` needs it too.
+custom-protocol = ["tauri/custom-protocol"]
+
 [lib]
 name = "fileporter_lib"
 crate-type = ["rlib"]
@@ -40,3 +48,7 @@ tempfile.workspace = true
 tauri = { version = "2", features = ["test"] }
 base64 = "0.23"
 image = { version = "=0.25.5", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+# Only for e2e window screenshots (the window's id for `screencapture -l`).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }

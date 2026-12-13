@@ -27,20 +27,29 @@ pub async fn folders_grant<R: Runtime>(
     state: State<'_, AppState>,
     req: Option<GrantFolderRequest>,
 ) -> AppResult<GrantFolderResponse> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let mut picker = app.dialog().file();
-    if let Some(title) = req.and_then(|r| r.title) {
-        picker = picker.set_title(title);
-    }
-    picker.pick_folder(move |picked| {
-        let _ = tx.send(picked);
-    });
-    let Some(picked) = rx.await.ok().flatten() else {
-        return Ok(GrantFolderResponse { folder: None });
+    #[cfg(feature = "e2e")]
+    let test_pick = crate::e2e::pick();
+    #[cfg(not(feature = "e2e"))]
+    let test_pick: Option<std::path::PathBuf> = None;
+    let path = match test_pick {
+        Some(p) => p,
+        None => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let mut picker = app.dialog().file();
+            if let Some(title) = req.and_then(|r| r.title) {
+                picker = picker.set_title(title);
+            }
+            picker.pick_folder(move |picked| {
+                let _ = tx.send(picked);
+            });
+            let Some(picked) = rx.await.ok().flatten() else {
+                return Ok(GrantFolderResponse { folder: None });
+            };
+            picked
+                .into_path()
+                .map_err(|_| AppError::invalid_input("Choose a folder on this computer."))?
+        }
     };
-    let path = picked
-        .into_path()
-        .map_err(|_| AppError::invalid_input("Choose a folder on this computer."))?;
 
     let store = state.store.clone();
     let watch = state.watch.clone();
@@ -243,6 +252,11 @@ pub async fn files_reveal(state: State<'_, AppState>, req: IdRequest) -> AppResu
             ),
             other => other.into(),
         })?;
+        #[cfg(feature = "e2e")]
+        if crate::e2e::reveal_disabled() {
+            tracing::info!("e2e: reveal recorded, not opened");
+            return Ok(());
+        }
         fp_fs::reveal::reveal(&path).map_err(|e| AppError::from_io(&e))
     })
     .await
