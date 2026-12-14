@@ -22,6 +22,21 @@ impl Os {
     }
 }
 
+/// `app_update_check` response when a newer version is published.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UpdateInfo {
+    /// The new version, e.g. "0.2.3".
+    pub version: String,
+    /// The version running now.
+    pub current_version: String,
+    /// Release notes, if the release has any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notes: Option<String>,
+}
+
 /// `app_ping` response: proves the UI ↔ backend bridge works.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]

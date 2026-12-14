@@ -29,6 +29,7 @@ fp-fs.workspace = true
 fp-net.workspace = true
 fp-organize.workspace = true
 tauri-plugin-dialog.workspace = true
+tauri-plugin-updater.workspace = true
 tauri = { version = "2", features = [] }
 serde.workspace = true
 serde_json.workspace = true

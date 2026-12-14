@@ -27,6 +27,8 @@ macro_rules! with_commands {
             app::settings_set,
             app::operation_cancel,
             app::dev_simulate_job,
+            app::app_update_check,
+            app::app_update_install,
             files::folders_grant,
             files::folders_list,
             files::folders_revoke,
@@ -275,7 +277,9 @@ pub fn run() {
     let Ok(instance) = claim_single_instance(&context.config().identifier) else {
         return;
     };
-    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "e2e")]
     let builder = e2e::install(builder);
     builder

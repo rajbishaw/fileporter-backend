@@ -1,0 +1,17 @@
+{
+  "command": "app_update_install",
+  "cases": [
+    {
+      "name": "success_restarts_the_app",
+      "response": null
+    },
+    {
+      "name": "already_up_to_date",
+      "error": {
+        "code": "E_NOT_FOUND",
+        "message": "FilePorter is already up to date.",
+        "retryable": false
+      }
+    }
+  ]
+}

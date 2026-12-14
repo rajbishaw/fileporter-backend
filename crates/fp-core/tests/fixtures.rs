@@ -132,6 +132,8 @@ fn command_fixtures_match_dtos() {
     check_command::<CancelRequest, ()>("operation_cancel", &mut s);
     check_command::<CancelRequest, ()>("files_cancel", &mut s);
     check_command::<SimulateJobRequest, JobStarted>("dev_simulate_job", &mut s);
+    check_command::<NoArgs, Option<UpdateInfo>>("app_update_check", &mut s);
+    check_command::<NoArgs, ()>("app_update_install", &mut s);
     // folders & files
     check_command::<GrantFolderRequest, GrantFolderResponse>("folders_grant", &mut s);
     check_command::<NoArgs, Vec<GrantedFolder>>("folders_list", &mut s);

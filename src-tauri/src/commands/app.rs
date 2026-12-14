@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use fp_core::dto::{
     CancelRequest, Capabilities, JobStarted, OperationStatus, Os, PingResponse, Settings,
-    SettingsPatch, SimulateJobRequest,
+    SettingsPatch, SimulateJobRequest, UpdateInfo,
 };
 use fp_core::events::{self, OpCompleted, OpPhase, OpProgress};
 use fp_core::{ids, AppError, AppResult, ErrorCode};
@@ -38,6 +38,77 @@ pub async fn app_ping(state: State<'_, AppState>) -> AppResult<PingResponse> {
 #[tauri::command]
 pub async fn platform_capabilities() -> AppResult<Capabilities> {
     Ok(platform::capabilities())
+}
+
+// ------------------------------------------------------------- updates
+
+/// Whether this copy updates itself. Not in development or test builds,
+/// and not when installed from the Microsoft Store, which updates the app
+/// itself (Store apps live under `...\WindowsApps\`).
+fn self_updating() -> bool {
+    if cfg!(any(debug_assertions, feature = "e2e")) {
+        return false;
+    }
+    if cfg!(windows) {
+        let in_store = std::env::current_exe()
+            .map(|p| {
+                p.components()
+                    .any(|c| c.as_os_str().eq_ignore_ascii_case("WindowsApps"))
+            })
+            .unwrap_or(false);
+        return !in_store;
+    }
+    true
+}
+
+fn update_error(e: tauri_plugin_updater::Error) -> AppError {
+    tracing::warn!(error = %e, "update failed");
+    AppError::internal("Couldn't update FilePorter. Try again later, or download the new version from the website.")
+}
+
+async fn find_update<R: Runtime>(
+    app: &AppHandle<R>,
+) -> AppResult<Option<tauri_plugin_updater::Update>> {
+    use tauri_plugin_updater::UpdaterExt;
+    if !self_updating() {
+        return Ok(None);
+    }
+    let updater = app.updater().map_err(update_error)?;
+    updater.check().await.map_err(update_error)
+}
+
+/// Checks the latest release for a newer, signed version. `null` when this
+/// is the newest, or when updates come from elsewhere (Microsoft Store,
+/// development builds).
+#[tauri::command]
+pub async fn app_update_check<R: Runtime>(app: AppHandle<R>) -> AppResult<Option<UpdateInfo>> {
+    let Some(update) = find_update(&app).await? else {
+        return Ok(None);
+    };
+    tracing::info!(version = %update.version, "update available");
+    Ok(Some(UpdateInfo {
+        version: update.version.clone(),
+        current_version: update.current_version.clone(),
+        notes: update.body.clone().filter(|b| !b.trim().is_empty()),
+    }))
+}
+
+/// Downloads the newer version, checks its signature, installs it and
+/// restarts FilePorter. Doesn't return on success. Nothing changes if the
+/// download or the signature check fails.
+#[tauri::command]
+pub async fn app_update_install<R: Runtime>(app: AppHandle<R>) -> AppResult<()> {
+    let Some(update) = find_update(&app).await? else {
+        return Err(AppError::not_found("FilePorter is already up to date."));
+    };
+    tracing::info!(version = %update.version, "installing update");
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(update_error)?;
+    // Windows: the installer has already closed the app. macOS: the new
+    // app is in place; start it.
+    app.restart();
 }
 
 // ------------------------------------------------------------ settings

@@ -1231,14 +1231,16 @@ mod tests {
     fn workers_stop_promptly_when_cancelled() {
         let token = CancellationToken::new();
         let ran = AtomicUsize::new(0);
-        // Cancel when the 50th item starts (counted, not by index: with a
-        // coarse scheduler, as on Windows, other workers can run well past
-        // index 50 before the worker holding it gets the CPU). After the
-        // cancel each worker can finish at most the item it already took.
+        // Cancel when the 50th item starts. Each item takes a moment, like a
+        // real file read: with no work at all, other threads (on Windows'
+        // scheduler especially) finish many items in the time the cancel
+        // call itself takes. After the cancel each worker can finish at most
+        // the item it already took.
         let res = par_map(&token, 10_000, 16, &|| {}, &|i, _| {
             if ran.fetch_add(1, Relaxed) + 1 == 50 {
                 token.cancel();
             }
+            std::thread::sleep(std::time::Duration::from_millis(1));
             Some(i)
         });
         assert_eq!(res.len(), 10_000);

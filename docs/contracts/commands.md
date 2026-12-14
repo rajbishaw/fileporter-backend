@@ -13,6 +13,8 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 | `settings_set` | `SettingsPatch` (only fields to change) | `Settings` (full, updated) | `E_INVALID_INPUT` | ✅ |
 | `operation_cancel` | `CancelRequest { operationId }` | `null` | — (idempotent) | ✅ |
 | `dev_simulate_job` | `SimulateJobRequest { steps, stepMs?, failAt? }` | `JobStarted` | `E_INVALID_INPUT`; `E_NOT_FOUND` in release builds | ✅ debug only |
+| `app_update_check` | — | `UpdateInfo { version, currentVersion, notes? }`, or `null` when this is the newest version or updates come from elsewhere (Microsoft Store, development builds) | `E_INTERNAL` (offline, or the update server can't be reached) | ✅ |
+| `app_update_install` | — | doesn't return on success: downloads the new version, checks its signature, installs it and restarts the app | `E_NOT_FOUND` (already up to date), `E_INTERNAL` (download, signature or install failed; nothing changed) | ✅ |
 
 `dev_simulate_job` starts a fake job that emits `op://progress` and `op://completed` (with a `partial` status and `E_FILE_IN_USE` if `failAt` is set). Use it to build progress bars, cancel buttons and partial-failure banners before the real features exist.
 
@@ -152,3 +154,7 @@ Full request and response details for each command are in [`0.7.0/`](0.7.0), wit
 | `suggestions_list`, `suggestions_dismiss`, `suggestions_restore`, `cleanup_preview`, `transfer_items`, `transfer_item_thumbnail`, `history_item_thumbnail` | Assistant, cleanup, previews | [frontend requests](0.7.0/frontend-requests.md) |
 
 Changed in 0.7.0 (additive): `duplicates_find`, `duplicates_list` (new defaults), `duplicates_preview`, `files_list`, `categorize_preview`, `operation_undo`, `history_list`, `rules_save`, `transfer_accept`, `settings_get`/`settings_set`, `platform_capabilities` and `app_ping`. New events: `folder://changed` and `rule://suggested`. Transfer events gain `reason`, `resumedFromBytes` and `secondsLeft`.
+
+## Added in app 0.2.2 (additive)
+
+`app_update_check` and `app_update_install`: signed automatic updates from the latest GitHub release (`latest.json`). The UI checks at launch and once a day and offers "Restart to update".

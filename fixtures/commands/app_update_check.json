@@ -1,0 +1,25 @@
+{
+  "command": "app_update_check",
+  "cases": [
+    {
+      "name": "update_available",
+      "response": {
+        "version": "0.2.3",
+        "currentVersion": "0.2.2",
+        "notes": "Faster transfers and smaller fixes."
+      }
+    },
+    {
+      "name": "up_to_date",
+      "response": null
+    },
+    {
+      "name": "offline",
+      "error": {
+        "code": "E_INTERNAL",
+        "message": "Couldn't update FilePorter. Try again later, or download the new version from the website.",
+        "retryable": false
+      }
+    }
+  ]
+}
