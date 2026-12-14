@@ -851,9 +851,13 @@ async fn send_accepted(a: &Side, b: &Side, paths: &[PathBuf]) -> String {
     tid
 }
 
-/// The hidden partial file a receiver writes `rel` (under `dir`) to.
+/// The hidden partial file a receiver writes `rel` (under `dir`) to. Built
+/// the way the receiver builds it: the folder canonicalised without the
+/// Windows `\\?\` prefix (and with long names, not 8.3 ones), and `rel`
+/// cleaned into native components (`d\x.bin` on Windows, not `d/x.bin`).
 fn part_of(dir: &Path, rel: &str) -> PathBuf {
-    fp_net::paths::part_path(&std::fs::canonicalize(dir).unwrap().join(rel))
+    let dest = fp_fs::paths::canonicalize(dir).unwrap();
+    fp_net::paths::part_path(&dest.join(fp_net::paths::sanitize_rel(rel).unwrap()))
 }
 
 fn no_parts(dir: &Path) {
@@ -1419,11 +1423,15 @@ async fn awkward_names_arrive_cleaned_instead_of_refusing_the_offer() {
     let src = tempfile::tempdir().unwrap();
     let dir = src.path().join("odd");
     let long = format!("{}.jpg", "n".repeat(250)); // 254: no room for ".fporter-part"
+    write(&dir.join(&long), b"long");
+    // Names a Windows sender can never have (its disk refuses them), so they
+    // are only sent from here on Unix. How a Windows receiver cleans them is
+    // covered by the unit tests in `paths`.
+    #[cfg(unix)]
     for (name, body) in [
         ("a:b.txt", "colon"),
         ("a_b.txt", "underscore"),
         ("con.txt", "device name"),
-        (long.as_str(), "long"),
     ] {
         write(&dir.join(name), body.as_bytes());
     }
@@ -1431,10 +1439,13 @@ async fn awkward_names_arrive_cleaned_instead_of_refusing_the_offer() {
     wait_state(&a, &tid, "completed").await;
     wait_state(&b, &tid, "completed").await;
     let got = |n: &str| std::fs::read_to_string(b.downloads.join("odd").join(n)).unwrap();
-    assert_eq!(got("a_b.txt"), "colon");
-    assert_eq!(got("a_b (2).txt"), "underscore");
-    assert_eq!(got("_con.txt"), "device name");
     assert_eq!(got(&long), "long");
+    #[cfg(unix)]
+    {
+        assert_eq!(got("a_b.txt"), "colon");
+        assert_eq!(got("a_b (2).txt"), "underscore");
+        assert_eq!(got("_con.txt"), "device name");
+    }
     no_parts(&b.downloads);
 }
 

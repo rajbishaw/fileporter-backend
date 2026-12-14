@@ -61,7 +61,12 @@ const READER_CACHE_KIB: i64 = 8 * 1024;
 /// Bytes of the database file read through a memory map instead of
 /// `read()` calls: whole-scan reads (duplicate checks, totals) got ~1.5-2x
 /// faster on a 200 MB database. File-backed, so the OS can drop it.
-const MMAP_BYTES: i64 = 256 * 1024 * 1024;
+///
+/// Not on Windows: there a file can't be made shorter while any handle
+/// maps it, and SQLite ignores that failure (`ERROR_USER_MAPPED_FILE`). With
+/// the readers' maps open, the checkpoint after `incremental_vacuum` never
+/// truncated the database, so it kept its largest size forever.
+const MMAP_BYTES: i64 = if cfg!(windows) { 0 } else { 256 * 1024 * 1024 };
 
 /// Handle to the database. Cheap to share behind an `Arc`.
 ///

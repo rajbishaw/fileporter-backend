@@ -126,7 +126,8 @@ pub fn preview_at_cached(
     root: &Path,
     path: &Path,
 ) -> AppResult<Option<String>> {
-    let Ok(rel) = path.strip_prefix(root) else {
+    // Tolerates a \\?\ prefix, `/` vs `\` and letter case on Windows.
+    let Some(rel) = crate::paths::strip_root(path, root) else {
         return Ok(None);
     };
     let rel = rel

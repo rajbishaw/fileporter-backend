@@ -27,18 +27,6 @@
         BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png">
         <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" />
       </uap:VisualElements>
-      <!-- Sharing: let other computers reach FilePorter (TCP; port 47800 or a
-           free port if that's busy) and find it (mDNS, UDP 5353) on private
-           networks. Windows adds these rules on install, removes them on
-           uninstall. -->
-      <Extensions>
-        <desktop2:Extension Category="windows.firewallRules">
-          <desktop2:FirewallRules Executable="FilePorter.exe">
-            <desktop2:Rule Direction="in" IPProtocol="TCP" LocalPortMin="1024" LocalPortMax="65535" Profile="domainAndPrivate" />
-            <desktop2:Rule Direction="in" IPProtocol="UDP" LocalPortMin="5353" LocalPortMax="5353" Profile="domainAndPrivate" />
-          </desktop2:FirewallRules>
-        </desktop2:Extension>
-      </Extensions>
     </Application>
   </Applications>
   <Capabilities>
@@ -46,4 +34,16 @@
     <Capability Name="privateNetworkClientServer" />
     <rescap:Capability Name="runFullTrust" />
   </Capabilities>
+  <!-- Sharing: let other computers reach FilePorter (TCP; port 47800 or a
+       free port if that's busy) and find it (mDNS, UDP 5353) on private
+       networks. Windows adds these rules on install and removes them on
+       uninstall. Firewall rules must be a package-level extension. -->
+  <Extensions>
+    <desktop2:Extension Category="windows.firewallRules">
+      <desktop2:FirewallRules Executable="FilePorter.exe">
+        <desktop2:Rule Direction="in" IPProtocol="TCP" LocalPortMin="1024" LocalPortMax="65535" Profile="domainAndPrivate" />
+        <desktop2:Rule Direction="in" IPProtocol="UDP" LocalPortMin="5353" LocalPortMax="5353" Profile="domainAndPrivate" />
+      </desktop2:FirewallRules>
+    </desktop2:Extension>
+  </Extensions>
 </Package>

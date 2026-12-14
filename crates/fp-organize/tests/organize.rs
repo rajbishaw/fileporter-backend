@@ -1143,7 +1143,10 @@ fn rule_validation() {
 
 #[test]
 fn rule_results_are_safe_names_everywhere() {
-    // A file a Mac allows, which Windows would refuse to open or delete.
+    // Files a Mac allows, which Windows would refuse to open or delete. On
+    // Windows itself a file named `nul` can't be made (writing it writes to
+    // the null device), so only `aux.c` is there; fp_core::names' own tests
+    // cover `nul`.
     let fx = fixture(&[("aux.c", b"1"), ("nul", b"2"), ("ok.txt", b"3")]);
     let id = save(
         &fx,
@@ -1170,7 +1173,12 @@ fn rule_results_are_safe_names_everywhere() {
         })
         .collect();
     to.sort();
-    assert_eq!(to, ["aux_.c", "nul_"]);
+    let want: &[&str] = if cfg!(windows) {
+        &["aux_.c"]
+    } else {
+        &["aux_.c", "nul_"]
+    };
+    assert_eq!(to, want);
     // A rule saved before names were checked is refused with the reason.
     let folder = fx.store.folders_list().unwrap()[0].id.clone();
     let mut r = rules::validate(

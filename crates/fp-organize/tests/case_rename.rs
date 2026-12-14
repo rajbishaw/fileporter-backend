@@ -36,7 +36,7 @@ fn names(dir: &Path) -> Vec<String> {
 /// A temp folder on a case-insensitive disk, or `None` (test skipped).
 fn folder() -> Option<(tempfile::TempDir, PathBuf)> {
     let dir = tempfile::tempdir().unwrap();
-    let root = fs::canonicalize(dir.path()).unwrap();
+    let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
     if !case_insensitive(&root) {
         eprintln!("skipped: temp dir is case-sensitive");
         return None;

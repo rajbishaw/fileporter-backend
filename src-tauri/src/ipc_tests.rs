@@ -297,9 +297,11 @@ fn scan_list_search_sort_metadata_end_to_end() {
     assert_eq!(name, "scan://completed", "scan should succeed: {done}");
     let summary = &done["summary"];
     assert_eq!(summary["filesScanned"], VISIBLE_FILES as u64);
+    // Tool.app and Tool.app/Contents are ordinary folders off macOS.
+    let folders_scanned = if cfg!(target_os = "macos") { 3 } else { 5 };
     assert_eq!(
-        summary["foldersScanned"], 3,
-        "Work, Work/2026, many (hidden and package folders not entered)"
+        summary["foldersScanned"], folders_scanned,
+        "Work, Work/2026, many (hidden folders, and on macOS package folders, not entered)"
     );
     let scan_id = summary["scanId"].as_str().unwrap().to_string();
     let op = done["operationId"].as_str().unwrap();
@@ -317,10 +319,11 @@ fn scan_list_search_sort_metadata_end_to_end() {
     let all = h.list_all(&scan_id, json!({}));
     assert_eq!(all.len(), VISIBLE_FILES);
     let names: Vec<&str> = all.iter().map(|f| f["name"].as_str().unwrap()).collect();
-    assert!(
-        !names.contains(&".DS_Store")
-            && !names.contains(&"secret.txt")
-            && !names.contains(&"Info.plist")
+    assert!(!names.contains(&".DS_Store") && !names.contains(&"secret.txt"));
+    assert_eq!(
+        names.contains(&"Info.plist"),
+        !cfg!(target_os = "macos"),
+        "files inside a package are listed only off macOS"
     );
     let mut sorted = names.clone();
     sorted.sort_by_key(|n| fp_core::text::name_key(n));

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use fp_core::dto::*;
 use fp_core::events::Recorder;
 use fp_core::ErrorCode;
+use fp_fs::scan::rel_to_path;
 use fp_organize::apply::{self, Env};
 use fp_organize::{cleanup, duplicates, file_cleanup, history, plan, undo};
 use fp_store::scans::ScanCounts;
@@ -1023,11 +1024,12 @@ fn replace_moves_the_row_and_duplicate_groups_follow() {
     // The incrementally rebuilt groups are what a whole rebuild finds.
     let after = group_paths(&f.page(|_| {}));
     let want = vec![vec![
-        f.root()
-            .join("Images/photo.jpg")
+        rel_to_path(f.root(), "Images/photo.jpg")
             .to_string_lossy()
             .into_owned(),
-        f.root().join("keep/new.bin").to_string_lossy().into_owned(),
+        rel_to_path(f.root(), "keep/new.bin")
+            .to_string_lossy()
+            .into_owned(),
     ]];
     assert_eq!(after, want);
     f.store.dup_sets_mark_stale(f.scan_id()).unwrap();

@@ -911,7 +911,11 @@ pub fn preview_with(
     }
     // Kept copies in other folders must stay granted too.
     for (p, _) in &keepers {
-        if let Some((s, _)) = spec.scans.iter().find(|(_, r)| p.starts_with(r)) {
+        if let Some((s, _)) = spec
+            .scans
+            .iter()
+            .find(|(_, r)| fp_fs::paths::is_within(p, r))
+        {
             if !folders.contains(&s.folder.id) {
                 folders.push(s.folder.id.clone());
             }

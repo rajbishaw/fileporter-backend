@@ -414,7 +414,7 @@ pub(crate) fn completed_scan(
         .ok_or_else(|| {
             AppError::not_found("That scan is no longer available. Scan the folder again.")
         })?;
-    let root = std::fs::canonicalize(&scan.folder.path).map_err(|_| {
+    let root = fp_fs::paths::canonicalize(&scan.folder.path).map_err(|_| {
         AppError::new(
             ErrorCode::PathNotFound,
             format!(
@@ -434,7 +434,7 @@ pub(crate) fn dest_folder(store: &Store, id: &str) -> Result<PathBuf, AppError> 
             "Choose a destination folder you've given FilePorter access to.",
         )
     })?;
-    std::fs::canonicalize(&f.path).map_err(|_| {
+    fp_fs::paths::canonicalize(&f.path).map_err(|_| {
         AppError::new(
             ErrorCode::DestUnavailable,
             "The destination folder isn't available. Reconnect the drive or pick another folder.",

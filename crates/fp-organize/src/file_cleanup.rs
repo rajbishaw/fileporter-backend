@@ -163,7 +163,11 @@ pub fn preview(store: &Store, req: &CleanupPreviewRequest) -> Result<StoredPlan,
             let mut moved = 0;
             for f in &files {
                 let src = f.abs_path();
-                if src.parent() == Some(to.as_path()) {
+                let in_to = src
+                    .parent()
+                    .and_then(|p| fp_fs::paths::strip_root(p, &to))
+                    .is_some_and(|rel| rel.as_os_str().is_empty());
+                if in_to {
                     continue; // already there
                 }
                 b.add(f, ActionKind::Move, src, Some(to.join(&f.item.name)));
@@ -231,7 +235,7 @@ fn entry_names(sp: &StoredPlan) -> Vec<String> {
             let rel = sp
                 .scan_root
                 .as_deref()
-                .and_then(|r| it.src.strip_prefix(r).ok())
+                .and_then(|r| fp_fs::paths::strip_root(&it.src, r))
                 .map(|r| {
                     r.components()
                         .map(|c| c.as_os_str().to_string_lossy())

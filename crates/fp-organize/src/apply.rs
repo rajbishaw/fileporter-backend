@@ -742,7 +742,7 @@ pub(crate) enum Change {
 }
 
 fn rel(root: &Path, p: &Path) -> Option<String> {
-    let r = p.strip_prefix(root).ok()?;
+    let r = fp_fs::paths::strip_root(p, root)?;
     let parts: Vec<String> = r
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
@@ -770,7 +770,7 @@ pub(crate) fn sync_records(store: &Store, sp: &StoredPlan, changes: &[Change]) {
     let locate = |p: &Path| -> Option<(&str, &Path, String)> {
         scans
             .iter()
-            .filter(|(_, r)| p.starts_with(r))
+            .filter(|(_, r)| fp_fs::paths::is_within(p, r))
             .max_by_key(|(_, r)| r.as_os_str().len())
             .and_then(|(s, r)| rel(r, p).map(|x| (*s, *r, x)))
     };
