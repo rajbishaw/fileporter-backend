@@ -993,7 +993,9 @@ mod tests {
             std::fs::read_dir(dir.path())
                 .unwrap()
                 .flatten()
-                .map(|e| e.metadata().unwrap().len())
+                // Not DirEntry::metadata: on Windows that is the directory
+                // listing's copy, which isn't updated while the file is open.
+                .map(|e| std::fs::metadata(e.path()).unwrap().len())
                 .sum()
         };
         let mut sizes = Vec::new();

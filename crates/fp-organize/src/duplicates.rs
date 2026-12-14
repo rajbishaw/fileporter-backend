@@ -1231,15 +1231,18 @@ mod tests {
     fn workers_stop_promptly_when_cancelled() {
         let token = CancellationToken::new();
         let ran = AtomicUsize::new(0);
+        // Cancel when the 50th item starts (counted, not by index: with a
+        // coarse scheduler, as on Windows, other workers can run well past
+        // index 50 before the worker holding it gets the CPU). After the
+        // cancel each worker can finish at most the item it already took.
         let res = par_map(&token, 10_000, 16, &|| {}, &|i, _| {
-            ran.fetch_add(1, Relaxed);
-            if i == 50 {
+            if ran.fetch_add(1, Relaxed) + 1 == 50 {
                 token.cancel();
             }
             Some(i)
         });
         assert_eq!(res.len(), 10_000);
-        assert!(ran.load(Relaxed) < 50 + 2 * workers(), "{ran:?}");
+        assert!(ran.load(Relaxed) <= 50 + 2 * workers(), "{ran:?}");
         assert!(res[9_999].is_none());
         // Without cancelling, every item runs once, in place.
         let all = par_map(&CancellationToken::new(), 5_000, 16, &|| {}, &|i, _| {
