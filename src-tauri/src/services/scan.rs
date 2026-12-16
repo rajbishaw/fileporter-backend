@@ -113,6 +113,8 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
                 folders: stats.folders,
                 bytes: stats.bytes,
                 skipped: stats.skipped,
+                skipped_protected: stats.skipped_protected.clone(),
+                skipped_protected_count: stats.skipped_protected_count,
             };
             // Completing replaces the folder's previous scan at once; its
             // rows are deleted below, after the event, in batches.
@@ -266,10 +268,11 @@ pub fn classifier(store: &Store) -> fp_fs::Classifier {
 /// Scan a granted folder now, on this thread (triggered rules). Emits the
 /// usual scan events and can be cancelled by its operation ID. `Ok(None)`
 /// if a scan of it is already running or this one didn't complete.
-pub fn rescan_blocking(
+pub(super) fn rescan_blocking(
     store: &Store,
     sink: &dyn EventSink,
     jobs: &JobRegistry,
+    watch: &super::watch::Ctx,
     folder_id: &str,
 ) -> Result<Option<String>, AppError> {
     let folder = store
@@ -283,7 +286,7 @@ pub fn rescan_blocking(
     let include_hidden = store.scan_include_hidden_for(folder_id)?.unwrap_or(false);
     let scan_id = fp_core::ids::new_id(fp_core::ids::SCAN);
     let op = fp_core::ids::new_id(fp_core::ids::OPERATION);
-    store.scan_create(&scan_id, &op, folder_id, include_hidden)?;
+    watch.create_scan(&scan_id, &op, folder_id, include_hidden)?;
     let token = jobs.start(&op);
     run(
         store,
@@ -486,6 +489,7 @@ mod tests {
         let store = Arc::new(Store::open_in_memory().unwrap());
         let folder = store.folder_grant(&root, "Dupes").unwrap();
         let jobs = Arc::new(JobRegistry::default());
+        let watcher = super::super::watch::WatchService::new(store.clone(), jobs.clone());
         let rec = Arc::new(Recorder::default());
         let sink: Arc<dyn EventSink> = rec.clone();
         enable_auto_duplicate_check(store.clone(), jobs.clone(), sink.clone());
@@ -504,7 +508,7 @@ mod tests {
         };
 
         // Never checked before: the scan starts no check.
-        let first = rescan_blocking(&store, &*rec, &jobs, &folder.id)
+        let first = rescan_blocking(&store, &*rec, &jobs, &watcher.ctx, &folder.id)
             .unwrap()
             .unwrap();
         assert!(jobs
@@ -526,7 +530,7 @@ mod tests {
         assert!(store.scan_dupes_checked(&first).unwrap());
 
         // Rescan of a checked folder: the new scan is checked by itself.
-        let second = rescan_blocking(&store, &*rec, &jobs, &folder.id)
+        let second = rescan_blocking(&store, &*rec, &jobs, &watcher.ctx, &folder.id)
             .unwrap()
             .unwrap();
         wait(2);
@@ -549,12 +553,13 @@ mod tests {
         let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("visible.txt"), b"a").unwrap();
         std::fs::write(root.join(".hidden.txt"), b"b").unwrap();
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let folder = store.folder_grant(&root, "Docs").unwrap();
-        let jobs = JobRegistry::default();
+        let jobs = Arc::new(JobRegistry::default());
+        let watcher = super::super::watch::WatchService::new(store.clone(), jobs.clone());
         let rec = Recorder::default();
         // Never scanned: hidden files off.
-        let first = rescan_blocking(&store, &rec, &jobs, &folder.id)
+        let first = rescan_blocking(&store, &rec, &jobs, &watcher.ctx, &folder.id)
             .unwrap()
             .unwrap();
         assert_eq!(store.files_count(&first).unwrap(), 1);
@@ -576,7 +581,7 @@ mod tests {
         );
         assert_eq!(store.files_count("scan-h").unwrap(), 2);
         // A change in the folder: the rescan keeps them.
-        let again = rescan_blocking(&store, &rec, &jobs, &folder.id)
+        let again = rescan_blocking(&store, &rec, &jobs, &watcher.ctx, &folder.id)
             .unwrap()
             .unwrap();
         assert_eq!(store.files_count(&again).unwrap(), 2);

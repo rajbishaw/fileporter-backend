@@ -1,0 +1,15 @@
+{
+  "command": "open_privacy_settings",
+  "cases": [
+    {
+      "name": "full_disk_access",
+      "request": { "pane": "fullDiskAccess" },
+      "response": null
+    },
+    {
+      "name": "files_and_folders",
+      "request": { "pane": "filesAndFolders" },
+      "response": null
+    }
+  ]
+}

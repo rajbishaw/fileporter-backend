@@ -22,9 +22,10 @@ const PART_MAX_AGE: Duration = Duration::from_secs(7 * 86_400);
 /// Most IDs per dismiss / restore call.
 pub const MAX_IDS: usize = 10_000;
 
-const ALL: [SuggestionKind; 4] = [
+const ALL: [SuggestionKind; 5] = [
     SuggestionKind::Large,
     SuggestionKind::Temporary,
+    SuggestionKind::Installer,
     SuggestionKind::Duplicates,
     SuggestionKind::Old,
 ];
@@ -59,6 +60,10 @@ fn reason(kind: SuggestionKind, r: &SuggestionRow, days: u32) -> String {
             Some("fporter-part") => "Unfinished FilePorter transfer, more than 7 days old".into(),
             _ => "Temporary or incomplete download".into(),
         },
+        SuggestionKind::Installer => {
+            "Installer or disk image in Downloads or Desktop; check whether you still need it"
+                .into()
+        }
         SuggestionKind::Duplicates => match (&r.keep_name, r.copies) {
             (Some(k), Some(n)) => format!("Identical copy of “{k}” ({n} copies)"),
             (Some(k), None) => format!("Identical copy of “{k}”"),

@@ -171,7 +171,7 @@ The 84 s preview was quadratic name-conflict handling: Downloads has 6,032 files
 
 ### Sharing transfers
 
-`transfer_bench` (`cargo test --release -p fp-net --test two_nodes transfer_bench -- --ignored --nocapture`) pairs two nodes over localhost TLS, so it measures FilePorter's own ceiling, not the network. M1, release:
+`transfer_bench` (`cargo test --release -p fp-net --test two_nodes transfer_bench -- --ignored --nocapture`) pairs two nodes over localhost TLS, so it measures FilePorter's own ceiling, not the network. The test is opt-in, but **its existing Node listeners bind all IPv4 interfaces**, not just loopback; run it only where that exposure is acceptable. Disabling discovery does not restrict the listener. M1, release:
 
 | Sent | Before | After |
 |---|---|---|
@@ -179,12 +179,79 @@ The 84 s preview was quadratic name-conflict handling: Downloads has 6,032 files
 | 200 × 1 MB | 139 MB/s | 384 MB/s |
 | 10,000 × 4 KB | 49.5 s (202 files/s) | **2.7 s (3,750 files/s)** |
 
+The historical benchmark printed binary MiB as "MB"; the rates above are
+MiB/s despite their original labels.
+
 Memory stays ~34 MB for both nodes whatever the file size (queues are capped at 32 × 256 KB chunks).
 
 Small files were limited by a full disk flush per file (`F_FULLFSYNC` on macOS, ~5 ms each). Received files are now flushed in groups of up to 256 files or 64 MB: on macOS a plain `fsync` per file and one `F_FULLFSYNC` per group; on Linux one `syncfs` per group; on Windows a flush per file as before. A file still appears under its real name only after its BLAKE3 hash matched and the flush finished, and a stopped transfer keeps the files already verified and leaves no `.fporter-part` behind (test `many_files_land_whole_across_batches_and_on_cancel`).
 
+#### LAN validation gap and matched workloads
+
+There is **no safe two-device benchmark mode yet**. `NodeConfig` only accepts
+a port: `Node::start` binds `0.0.0.0` and may silently fall back to another
+port. Both sender and receiver start listeners. Adding a LAN switch to this
+test would therefore expose listeners on every IPv4 interface, not just an
+explicitly selected LAN address. Discovery being off and pairing approval do
+not change the bind. Within the benchmark/docs-only scope this cannot be fixed
+safely. Supporting it requires a configurable bind address, loopback by
+default for the harness, explicit LAN opt-in on both devices, and a way to
+report the actual bound address and port; test those restrictions before
+enabling a two-device mode. No LAN throughput has been measured here.
+
+For a future LAN run, prepare the same data on the sender as the localhost
+benchmark: one 1,024 MiB file and a folder of 10,000 files of 4,096 bytes
+each, spread over 100 subfolders. The following creates real, non-sparse
+files in a **new** `bench-input` directory, requiring about 1.04 GiB:
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+root = Path("bench-input")
+root.mkdir()  # refuses to overwrite an existing workload
+block = bytes((i * 31 + 3) % 256 for i in range(256)) * (8 * 1024 * 1024 // 256)
+with (root / "big.bin").open("wb") as f:
+    for _ in range(128):
+        f.write(block)
+body = bytes((i * 31 + 9) % 256 for i in range(256)) * 16
+for i in range(10_000):
+    p = root / "small" / f"d{i % 100}" / f"f{i}.txt"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(body)
+PY
+```
+
+Once a safe LAN mode exists, use two user-controlled devices on the same
+network; pair them after checking the matching codes, then send `big.bin` and
+`small` as separate transfers to an empty destination. For each, record
+receiver acceptance to verified completion, payload bytes, file count,
+elapsed seconds, MiB/s (bytes / 1,048,576 / seconds), and files/s. Reject
+failed, cancelled, resumed or conflict-resolved runs; check both endpoints
+completed and the received file count and sizes match. Repeat each workload
+at least three times with fresh destinations, recording every run and the
+median. Record whether source/destination caches are warm, storage and OS,
+build/commit, sender and receiver, direction, effective sender upload cap
+(kbps, or unlimited), Wi-Fi band, RSSI and negotiated link rate when
+available, battery/power mode, and other network traffic. Do not equate
+manual stopwatch timings, which include human/UI delay, with benchmark timings.
+
+For a matching **localhost** baseline, use the same release build and run the
+ignored benchmark above with `FP_BENCH_MB=1024 FP_BENCH_SMALL=10000` and
+`FP_BENCH_CAP_KBPS=0` for unlimited, or the same sender cap in decimal kbps
+as the LAN run. The defaults are those values. The test also runs 200 × 1 MiB;
+report that separately. Its transfer timer runs from receiver acceptance to
+receiver completion, after the offer; it includes verification and disk
+flushes. Output is MiB/s, not decimal MB/s. Compare only equivalent timing
+boundaries and label localhost and LAN results separately.
+
 ## Evaluated and not done (yet)
 
+- **APFS clone metadata.** The current scan requests private-size/full-clone
+  attributes once per file on volumes that advertise clone mapping; the scan
+  benchmarks above predate this change and do not include that syscall cost.
+  Measure warm and cold scans on a large APFS tree before treating those
+  throughput figures as current. If the overhead is material, evaluate a
+  directory-bulk attribute read before weakening the accounting.
 - **Parallel directory walking.** Walking alone (no database) takes 0.37 s
   of a 2.7 s scan at 100K files, so up to 100K files the database is the
   bottleneck, and the pipeline already overlaps the walk with it. At 500K,

@@ -45,6 +45,13 @@ impl AppState {
                 "marked scans interrupted by a previous exit as failed"
             );
         }
+        let stale_scans = store.scans_mark_stale_after_restart()?;
+        if stale_scans > 0 {
+            tracing::info!(
+                stale_scans,
+                "marked completed scans stale after filesystem watcher downtime"
+            );
+        }
         let interrupted = store.transfers_reconcile_interrupted()?;
         if interrupted > 0 {
             tracing::warn!(
@@ -198,6 +205,8 @@ fn default_trash() -> Arc<fp_organize::apply::TrashFn<'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fp_core::dto::SettingsPatch;
+    use fp_store::scans::ScanCounts;
 
     #[test]
     fn legacy_data_moves_once_and_only_into_an_empty_folder() {
@@ -242,5 +251,125 @@ mod tests {
         let (old, new) = (d.path().join("Roaming"), d.path().join("Local"));
         assert!(move_legacy_data(&old, &new).unwrap().is_empty());
         assert!(!new.exists());
+    }
+
+    fn completed_scan(data_dir: &Path) -> (Store, String) {
+        let store = Store::open(&data_dir.join(DB_FILE)).unwrap();
+        let folder = store.folder_grant(data_dir, "Home").expect("grant folder");
+        store
+            .scan_create("scan-1", "op-1", &folder.id, false)
+            .unwrap();
+        store
+            .scan_complete("scan-1", ScanCounts::default())
+            .unwrap();
+        (store, folder.id)
+    }
+
+    #[test]
+    fn opening_the_app_marks_previous_scans_stale() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let (store, folder_id) = completed_scan(data_dir.path());
+        drop(store);
+
+        let state = AppState::open(data_dir.path(), None).unwrap();
+        assert!(
+            state
+                .store
+                .scan_latest_for(&folder_id)
+                .unwrap()
+                .unwrap()
+                .stale
+        );
+    }
+
+    #[test]
+    fn startup_invalidates_scans_with_watching_disabled() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let (store, folder_id) = completed_scan(data_dir.path());
+        store
+            .settings_update(
+                &Settings::defaults("test"),
+                SettingsPatch {
+                    watch_folders: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        drop(store);
+
+        let state = AppState::open(data_dir.path(), None).unwrap();
+        assert!(
+            !state
+                .store
+                .settings_get(&state.default_settings)
+                .unwrap()
+                .watch_folders
+        );
+        state.watch.refresh();
+        let summary = state.store.scan_latest_for(&folder_id).unwrap().unwrap();
+        assert!(summary.stale);
+        assert_eq!(summary.changed_since_scan, 0);
+    }
+
+    #[test]
+    fn startup_invalidates_scans_before_a_watcher_is_available() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let (store, folder_id) = completed_scan(data_dir.path());
+        drop(store);
+
+        // Refresh is a no-op before the watcher starts or if setup fails.
+        let state = AppState::open(data_dir.path(), None).unwrap();
+        assert!(
+            state
+                .store
+                .settings_get(&state.default_settings)
+                .unwrap()
+                .watch_folders
+        );
+        state.watch.refresh();
+        let summary = state.store.scan_latest_for(&folder_id).unwrap().unwrap();
+        assert!(summary.stale);
+        assert_eq!(summary.changed_since_scan, 0);
+    }
+
+    #[test]
+    fn startup_fails_interrupted_scan_and_invalidates_previous_result() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let (store, folder_id) = completed_scan(data_dir.path());
+        store
+            .scan_create("scan-running", "op-running", &folder_id, false)
+            .unwrap();
+        let scanned_root = data_dir.path().join("scanned");
+        std::fs::create_dir(&scanned_root).unwrap();
+        std::fs::write(scanned_root.join("partial.txt"), b"partial").unwrap();
+        let mut files = Vec::new();
+        fp_fs::scan(
+            &scanned_root,
+            &Default::default(),
+            &|| false,
+            &mut |file| files.push(file),
+            &mut |_| {},
+        )
+        .unwrap();
+        store.files_insert("scan-running", &files).unwrap();
+        assert_eq!(store.files_count("scan-running").unwrap(), 1);
+        drop(store);
+
+        let state = AppState::open(data_dir.path(), None).unwrap();
+        assert_eq!(
+            state
+                .store
+                .scan_get("scan-running")
+                .unwrap()
+                .unwrap()
+                .status,
+            "failed"
+        );
+        assert_eq!(state.store.files_count("scan-running").unwrap(), 0);
+        assert!(state.store.scan_running_for(&folder_id).unwrap().is_none());
+        let summary = state.store.scan_latest_for(&folder_id).unwrap().unwrap();
+        assert_eq!(summary.scan_id, "scan-1");
+        assert!(summary.stale);
+        assert_eq!(summary.changed_since_scan, 0);
     }
 }

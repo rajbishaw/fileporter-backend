@@ -81,6 +81,15 @@ fn archive_name(req: &CleanupPreviewRequest) -> Result<String, AppError> {
 /// Plan the cleanup of `req.file_ids`. Refuses unknown or removed files, and
 /// a plan that would remove every copy of a known duplicate group.
 pub fn preview(store: &Store, req: &CleanupPreviewRequest) -> Result<StoredPlan, AppError> {
+    preview_with_insight_roots(store, req, Vec::new(), 0)
+}
+
+pub(crate) fn preview_with_insight_roots(
+    store: &Store,
+    req: &CleanupPreviewRequest,
+    insight_roots: Vec<PathBuf>,
+    insight_policy_version: u32,
+) -> Result<StoredPlan, AppError> {
     let (scan, root) = completed_scan(store, &req.scan_id)?;
     if req.file_ids.is_empty() || req.file_ids.len() > MAX_CLEANUP_FILES {
         return Err(invalid("Choose between 1 and 10,000 files.", "fileIds"));
@@ -148,10 +157,17 @@ pub fn preview(store: &Store, req: &CleanupPreviewRequest) -> Result<StoredPlan,
     let n = files.len();
     let count = |n: usize| format!("{n} file{}", if n == 1 { "" } else { "s" });
     let mut b = Builder::new(ConflictPolicy::KeepBoth);
+    b.insight_roots = insight_roots;
+    b.insight_policy_version = insight_policy_version;
     let (title, verb) = match req.action {
         CleanupAction::Trash => {
             for f in &files {
-                b.add(f, ActionKind::Trash, f.abs_path(), None);
+                let src = if b.insight_roots.is_empty() {
+                    f.abs_path()
+                } else {
+                    fp_fs::scan::rel_to_path(&root, &f.rel_path)
+                };
+                b.add(f, ActionKind::Trash, src, None);
             }
             (
                 format!("Move {} to Trash", count(n)),

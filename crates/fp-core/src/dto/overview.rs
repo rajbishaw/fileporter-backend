@@ -3,9 +3,114 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::common::Timestamp;
 use super::files::ScanSummary;
 use super::organize::{CategorySummary, OperationSummary};
 use super::transfer::TransferSummary;
+
+/// Live mounted local-volume statistics, independent of folder grants.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct VolumeStorageSummary {
+    /// False when this platform does not implement volume enumeration.
+    pub supported: bool,
+    pub volumes: Vec<VolumeStorage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct VolumeStorage {
+    pub mount_path: String,
+    pub display_name: String,
+    pub is_startup: bool,
+    /// Null means the value could not be obtained or is unsupported.
+    #[ts(type = "number | null")]
+    pub total_bytes: Option<u64>,
+    /// Free filesystem blocks, including space unavailable to this user.
+    #[ts(type = "number | null")]
+    pub free_bytes: Option<u64>,
+    /// Space available to the current user, excluding reserved blocks.
+    #[ts(type = "number | null")]
+    pub available_bytes: Option<u64>,
+    /// macOS capacity available for important resources; distinct from statfs availability.
+    #[ts(type = "number | null")]
+    pub important_usage_available_bytes: Option<u64>,
+    /// Reclaimable space, when provided by the operating system.
+    #[ts(type = "number | null")]
+    pub purgeable_bytes: Option<u64>,
+    /// APFS snapshot count for this mounted volume. Null when unsupported or unavailable.
+    #[ts(type = "number | null")]
+    pub snapshot_count: Option<u32>,
+    /// APFS snapshots marked purgeable by diskutil. Null when unavailable.
+    #[ts(type = "number | null")]
+    pub purgeable_snapshot_count: Option<u32>,
+}
+
+/// Read-only measurements of known storage locations outside
+/// explicitly granted folders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceInsightsSummary {
+    /// False when this platform or the user's home path is unsupported.
+    pub supported: bool,
+    pub measured_at: Timestamp,
+    /// Sum of measured and partial rows; incomplete when `complete` is false.
+    #[ts(type = "number")]
+    pub measured_bytes: u64,
+    /// False if any location was unavailable, partial, or not measured.
+    pub complete: bool,
+    pub items: Vec<SpaceInsight>,
+}
+
+/// Preview cleanup only for explicitly selected catalog IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceInsightsPreviewRequest {
+    pub ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SpaceInsight {
+    /// Stable identifier from FilePorter's fixed per-OS catalog.
+    pub id: String,
+    pub label: String,
+    /// Home-relative display path; never accepted back as a filesystem path.
+    pub location: String,
+    pub status: SpaceInsightStatus,
+    /// Partial rows contain a lower bound; absent when unavailable or not measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub bytes: Option<u64>,
+    pub file_count: u32,
+    pub size_basis: SpaceInsightSizeBasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SpaceInsightStatus {
+    Measured,
+    Partial,
+    Unavailable,
+    NotMeasured,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SpaceInsightSizeBasis {
+    Allocated,
+    Logical,
+}
 
 /// `overview_summary` response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -78,9 +183,9 @@ pub struct FolderSpace {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct LifetimeTotals {
-    /// Bytes of files sent to the Trash (duplicates removed, files replaced).
-    #[ts(type = "number")]
-    pub bytes_freed: u64,
+    /// Actual operation-attributable reclaimed bytes, or null when unavailable.
+    #[ts(type = "number | null")]
+    pub bytes_freed: Option<u64>,
     /// Duplicate copies removed (to the Trash or the review folder).
     pub duplicates_removed: u32,
     /// Files moved, renamed or copied by Organise and rules.

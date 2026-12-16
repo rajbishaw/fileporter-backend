@@ -19,6 +19,50 @@ use crate::state::AppState;
 /// Mock apps share global runtime state; run these tests one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+#[test]
+fn space_insights_preview_ipc_rejects_invalid_selection() {
+    let _guard = SERIAL.lock().unwrap();
+    let h = harness();
+    assert!(h.ok("app_ping", None)["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "space_insights_preview"));
+    let error = h.err("space_insights_preview", Some(json!({"ids": []})));
+    assert_eq!(error["code"], "E_INVALID_INPUT");
+    assert_eq!(error["details"]["field"], "ids");
+}
+
+#[test]
+fn storage_volumes_ipc_reports_support_and_null_unknowns() {
+    let _guard = SERIAL.lock().unwrap();
+    let h = harness();
+    assert!(h.ok("app_ping", None)["commands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "storage_volumes"));
+    let response = h.ok("storage_volumes", None);
+    assert_eq!(
+        response["supported"],
+        cfg!(any(target_os = "macos", target_os = "linux", windows))
+    );
+    let volumes = response["volumes"].as_array().unwrap();
+    if cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+        if cfg!(target_os = "macos") {
+            assert!(volumes.iter().any(|v| v["isStartup"] == true));
+        }
+        assert!(volumes
+            .iter()
+            .all(|v| v.get("purgeableBytes") == Some(&Value::Null)
+                && v.get("importantUsageAvailableBytes").is_some()
+                && v.get("snapshotCount").is_some()
+                && v.get("purgeableSnapshotCount").is_some()));
+    } else {
+        assert!(volumes.is_empty());
+    }
+}
+
 struct Harness {
     _app: App<tauri::test::MockRuntime>,
     webview: WebviewWindow<tauri::test::MockRuntime>,
@@ -1150,11 +1194,40 @@ fn duplicates_and_rules_through_ipc() {
     assert_eq!(page["checked"], true, "kept once the check finished");
     assert_eq!(page["groupCount"], 1);
     assert_eq!(page["fileCount"], 2);
-    assert_eq!(page["recoverableBytes"], 70_000);
+    let files = h.store.files_for_scan(&scan_id).unwrap();
+    let photo = files
+        .iter()
+        .find(|file| file.rel_path == "photo.jpg")
+        .unwrap();
+    let copy = files
+        .iter()
+        .find(|file| file.rel_path == "old/photo copy.jpg")
+        .unwrap();
+    assert!(photo.hard_link_count.is_none_or(|count| count == 1));
+    assert!(copy.hard_link_count.is_none_or(|count| count == 1));
+    if let (Some(photo_id), Some(copy_id)) = (&photo.file_identity, &copy.file_identity) {
+        assert_ne!(photo_id, copy_id, "fixture files are separate copies");
+    }
+    let expected_recoverable_bytes = photo
+        .item
+        .allocated_bytes
+        .unwrap_or(photo.item.size_bytes)
+        .min(copy.item.allocated_bytes.unwrap_or(copy.item.size_bytes));
+    assert_eq!(page["recoverableBytes"], expected_recoverable_bytes);
+    let overview = h.ok("overview_summary", None);
+    assert_eq!(
+        overview["duplicates"]["groupCount"], page["groupCount"],
+        "Overview and duplicates_list use the same filtered groups"
+    );
+    assert_eq!(overview["duplicates"]["fileCount"], page["fileCount"]);
+    assert_eq!(
+        overview["duplicates"]["recoverableBytes"],
+        page["recoverableBytes"]
+    );
     let groups = &page["items"];
     assert_eq!(groups.as_array().unwrap().len(), 1);
     let g = &groups[0];
-    assert_eq!(g["recoverableBytes"], 70_000);
+    assert_eq!(g["recoverableBytes"], expected_recoverable_bytes);
     assert_eq!(g["fileCount"], 2);
     assert_eq!(
         g["files"][0]["id"], g["suggestedKeepId"],
@@ -1272,6 +1345,19 @@ fn project_aware_duplicates_and_folder_cleanups_through_ipc() {
     w("site/b.txt", &[4u8; 500]);
     w("site copy/a.txt", &[3u8; 400]);
     w("site copy/b.txt", &[4u8; 500]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    for path in [
+        "web/node_modules",
+        "web/node_modules/a",
+        "web/node_modules/b",
+        "web/node_modules/a/LICENSE",
+        "web/node_modules/b/LICENSE",
+    ] {
+        std::fs::File::open(root.join(path))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+    }
     let folder = h.grant(&root);
     let (_, done) = h.scan(&folder);
     let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
@@ -1472,8 +1558,10 @@ fn tabs_commands_through_ipc() {
 
     let folder = h.grant(&root);
     let (_, done) = h.scan(&folder);
-    assert_eq!(done["summary"]["stale"], false);
+    // The test harness does not start the folder watcher.
+    assert_eq!(done["summary"]["stale"], true);
     assert_eq!(done["summary"]["changedSinceScan"], 0);
+    assert_eq!(h.ok("scans_latest", None)["stale"], true);
     let scan_id = done["summary"]["scanId"].as_str().unwrap().to_string();
     let logs = h.list_all(&scan_id, json!({ "kind": "code" }));
     assert!(logs.iter().any(|f| f["name"] == "server.log"), "{logs:?}");

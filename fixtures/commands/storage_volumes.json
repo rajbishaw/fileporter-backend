@@ -1,0 +1,41 @@
+{
+  "command": "storage_volumes",
+  "cases": [
+    {
+      "name": "local_volumes",
+      "response": {
+        "supported": true,
+        "volumes": [
+          {
+            "mountPath": "/",
+            "displayName": "Startup volume",
+            "isStartup": true,
+            "totalBytes": 1000,
+            "freeBytes": 300,
+            "availableBytes": 250,
+            "importantUsageAvailableBytes": null,
+            "purgeableBytes": null,
+            "snapshotCount": 1,
+            "purgeableSnapshotCount": 0
+          },
+          {
+            "mountPath": "/Volumes/Backup",
+            "displayName": "Backup",
+            "isStartup": false,
+            "totalBytes": null,
+            "freeBytes": null,
+            "availableBytes": null,
+            "importantUsageAvailableBytes": null,
+            "purgeableBytes": null,
+            "snapshotCount": null,
+            "purgeableSnapshotCount": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsupported",
+      "response": { "supported": false, "volumes": [] }
+    }
+  ]
+}

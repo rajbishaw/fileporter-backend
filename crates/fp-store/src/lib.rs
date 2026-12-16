@@ -588,7 +588,9 @@ mod tests {
                 "files_live_modified",
                 "files_live_name",
                 "files_live_size",
+                "files_scan_clone_identity",
                 "files_scan_dupes",
+                "files_scan_identity",
                 "files_scan_path",
                 "files_scan_temp"
             ]

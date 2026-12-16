@@ -2,7 +2,7 @@
 //!
 //! Conventions (see `docs/contracts/README.md`):
 //! - JSON field names are camelCase (`#[serde(rename_all = "camelCase")]`).
-//! - Optional fields are omitted when absent, never `null`.
+//! - Optional fields are omitted when absent, except explicitly nullable volume metrics.
 //! - Byte counts are `number` in TypeScript (safe up to 9 PB).
 //! - Timestamps are RFC 3339 strings in UTC, e.g. `2026-12-12T09:41:00Z`.
 //! - IDs are opaque strings (see [`crate::ids`]).

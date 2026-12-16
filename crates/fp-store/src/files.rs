@@ -24,6 +24,14 @@ pub struct FileRecord {
     pub content_hash: Option<String>,
     /// First-64-KB hash prefix from a duplicate check (see `files_set_hashes`).
     pub partial_hash: Option<String>,
+    /// Per-volume physical identity; shared by hard links in the same scan.
+    pub file_identity: Option<String>,
+    /// Number of hard links to this physical file across its volume.
+    pub hard_link_count: Option<u64>,
+    /// Bytes immediately freed if the file is deleted, where reported.
+    pub private_bytes: Option<u64>,
+    /// Same-volume identity shared by exact full clones.
+    pub clone_identity: Option<String>,
 }
 
 impl FileRecord {
@@ -60,7 +68,8 @@ pub(crate) fn kind_from(s: &str) -> FileKind {
 pub(crate) const SELECT: &str =
     "SELECT fl.id, fl.name, fl.rel_path, fl.extension, fl.size_bytes, fl.created_at,
         fl.modified_at, fl.file_kind, fl.is_placeholder, fl.is_symlink, fl.is_hidden,
-        fl.content_hash, g.id, g.path, fl.partial_hash
+        fl.content_hash, g.id, g.path, fl.partial_hash, fl.allocated_bytes, fl.file_identity,
+        fl.hard_link_count, fl.private_bytes, fl.clone_identity
     FROM files fl
     JOIN scans s ON s.id = fl.scan_id AND s.status NOT IN ('replaced', 'cancelled', 'failed')
     JOIN granted_folders g ON g.id = s.folder_id";
@@ -77,6 +86,9 @@ pub(crate) fn file_from_row(r: &Row<'_>) -> rusqlite::Result<FileRecord> {
         location,
         extension: r.get(3)?,
         size_bytes: r.get::<_, i64>(4)? as u64,
+        allocated_bytes: r
+            .get::<_, Option<i64>>(15)?
+            .map(|bytes| bytes.max(0) as u64),
         created_at: r.get(5)?,
         modified_at: r.get(6)?,
         file_kind: kind_from(&r.get::<_, String>(7)?),
@@ -89,6 +101,14 @@ pub(crate) fn file_from_row(r: &Row<'_>) -> rusqlite::Result<FileRecord> {
         is_hidden: r.get(10)?,
         content_hash: r.get(11)?,
         partial_hash: r.get(14)?,
+        file_identity: r.get(16)?,
+        hard_link_count: r
+            .get::<_, Option<i64>>(17)?
+            .map(|count| count.max(0) as u64),
+        private_bytes: r
+            .get::<_, Option<i64>>(18)?
+            .map(|bytes| bytes.max(0) as u64),
+        clone_identity: r.get(19)?,
         folder_id: r.get(12)?,
         root,
     })
@@ -211,8 +231,9 @@ impl Store {
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO files(id, scan_id, rel_path, name, name_key, extension, size_bytes,
-                    created_at, modified_at, file_kind, is_hidden, is_symlink, is_placeholder)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    created_at, modified_at, file_kind, is_hidden, is_symlink, is_placeholder,
+                    allocated_bytes, file_identity, hard_link_count, private_bytes, clone_identity)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             )?;
             for f in files {
                 stmt.execute(params![
@@ -229,6 +250,13 @@ impl Store {
                     f.is_hidden,
                     f.is_symlink,
                     f.is_placeholder,
+                    f.allocated_bytes
+                        .and_then(|bytes| i64::try_from(bytes).ok()),
+                    f.file_identity,
+                    f.hard_link_count
+                        .and_then(|count| i64::try_from(count).ok()),
+                    f.private_bytes.and_then(|bytes| i64::try_from(bytes).ok()),
+                    f.clone_identity,
                 ])?;
             }
         }
@@ -956,6 +984,11 @@ mod tests {
             extension: name.rsplit_once('.').map(|(_, e)| e.to_lowercase()),
             name,
             size_bytes: size,
+            allocated_bytes: None,
+            file_identity: None,
+            hard_link_count: None,
+            private_bytes: None,
+            clone_identity: None,
             created: None,
             modified: mtime.map(|s| UNIX_EPOCH + Duration::from_secs(s)),
             kind,
@@ -988,6 +1021,7 @@ mod tests {
             folders: 3,
             bytes: 0,
             skipped: 0,
+            ..Default::default()
         };
         let on_disk = || -> u64 {
             std::fs::read_dir(dir.path())
@@ -1006,7 +1040,7 @@ mod tests {
             for chunk in rows.chunks(2000) {
                 s.files_insert(&id, chunk).unwrap();
             }
-            s.scan_complete(&id, counts).unwrap();
+            s.scan_complete(&id, counts.clone()).unwrap();
             sizes.push(on_disk());
         }
         let free: i64 = s
@@ -1023,6 +1057,158 @@ mod tests {
         s.files_insert("scan-x", &rows).unwrap();
         s.scan_abort("scan-x", ScanStatus::Cancelled).unwrap();
         assert!(on_disk() < sizes[0] * 3 / 2);
+    }
+
+    #[test]
+    fn allocated_scan_total_counts_hard_links_once() {
+        let s = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = s.folder_grant(dir.path(), "Home").unwrap();
+        s.scan_create("scan-links", "op", &folder.id, false)
+            .unwrap();
+
+        let mut first = file("first.bin", 1000, FileKind::Other, None);
+        first.allocated_bytes = Some(512);
+        first.file_identity = Some("device:file".into());
+        first.hard_link_count = Some(2);
+        first.private_bytes = Some(256);
+        let mut second = file("second.bin", 1000, FileKind::Other, None);
+        second.allocated_bytes = Some(512);
+        second.file_identity = first.file_identity.clone();
+        second.hard_link_count = first.hard_link_count;
+        second.private_bytes = first.private_bytes;
+        s.files_insert("scan-links", &[first, second]).unwrap();
+        s.scan_complete(
+            "scan-links",
+            ScanCounts {
+                files: 2,
+                bytes: 2000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let summary = s.scan_latest().unwrap().unwrap();
+        assert_eq!(summary.total_bytes, 2000);
+        assert_eq!(summary.allocated_bytes, Some(512));
+        assert_eq!(summary.private_bytes, Some(256));
+    }
+
+    #[test]
+    fn allocated_scan_total_keeps_clone_private_allocation_in_upper_bound() {
+        let s = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = s.folder_grant(dir.path(), "Home").unwrap();
+        s.scan_create("scan-clones", "op", &folder.id, false)
+            .unwrap();
+
+        let mut first = file("clone-a.bin", 1000, FileKind::Other, None);
+        first.allocated_bytes = Some(1024);
+        first.hard_link_count = Some(1);
+        first.clone_identity = Some("device:clone".into());
+        first.private_bytes = Some(64);
+        let mut second = file("clone-b.bin", 1000, FileKind::Other, None);
+        second.allocated_bytes = Some(1024);
+        second.hard_link_count = Some(1);
+        second.clone_identity = first.clone_identity.clone();
+        second.private_bytes = Some(32);
+        s.files_insert("scan-clones", &[first, second]).unwrap();
+        s.scan_complete(
+            "scan-clones",
+            ScanCounts {
+                files: 2,
+                bytes: 2000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let summary = s.scan_latest().unwrap().unwrap();
+        assert_eq!(summary.allocated_bytes, Some(2048));
+        assert_eq!(summary.private_bytes, Some(96));
+    }
+
+    #[test]
+    fn partial_clone_sharing_is_reported_as_allocation_bounds() {
+        let s = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = s.folder_grant(dir.path(), "Home").unwrap();
+        s.scan_create("scan-partial-clones", "op", &folder.id, false)
+            .unwrap();
+
+        let mut first = file("clone-a.bin", 1000, FileKind::Other, None);
+        first.allocated_bytes = Some(1024);
+        first.hard_link_count = Some(1);
+        first.private_bytes = Some(640);
+        let mut second = file("clone-b.bin", 1000, FileKind::Other, None);
+        second.allocated_bytes = Some(1024);
+        second.hard_link_count = Some(1);
+        second.private_bytes = Some(512);
+        s.files_insert("scan-partial-clones", &[first, second])
+            .unwrap();
+        s.scan_complete(
+            "scan-partial-clones",
+            ScanCounts {
+                files: 2,
+                bytes: 2000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let summary = s.scan_latest().unwrap().unwrap();
+        assert_eq!(summary.private_bytes, Some(1152));
+        assert_eq!(summary.allocated_bytes, Some(2048));
+        assert!(summary.private_bytes.unwrap() <= summary.allocated_bytes.unwrap());
+    }
+
+    #[test]
+    fn allocated_scan_total_is_unknown_if_platform_metadata_is_missing() {
+        let s = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = s.folder_grant(dir.path(), "Home").unwrap();
+        s.scan_create("scan-unknown", "op", &folder.id, false)
+            .unwrap();
+        s.files_insert(
+            "scan-unknown",
+            &[file("file.bin", 1000, FileKind::Other, None)],
+        )
+        .unwrap();
+        s.scan_complete(
+            "scan-unknown",
+            ScanCounts {
+                files: 1,
+                bytes: 1000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            s.scan_latest().unwrap().unwrap().allocated_bytes,
+            None,
+            "unavailable allocation data must not look like zero bytes"
+        );
+    }
+
+    #[test]
+    fn private_total_is_unknown_for_links_outside_scan() {
+        let s = Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = s.folder_grant(dir.path(), "Home").unwrap();
+        s.scan_create("scan-external-link", "op", &folder.id, false)
+            .unwrap();
+        let mut entry = file("linked.bin", 1000, FileKind::Other, None);
+        entry.allocated_bytes = Some(1024);
+        entry.private_bytes = Some(1024);
+        entry.file_identity = Some("device:file".into());
+        entry.hard_link_count = Some(2);
+        s.files_insert("scan-external-link", &[entry]).unwrap();
+        s.scan_complete("scan-external-link", ScanCounts::default())
+            .unwrap();
+        let summary = s.scan_latest().unwrap().unwrap();
+        assert_eq!(summary.allocated_bytes, Some(1024));
+        assert_eq!(summary.private_bytes, None);
     }
 
     fn setup() -> (Store, String) {
@@ -1059,6 +1245,7 @@ mod tests {
                 folders: 1,
                 bytes: 11_680_030,
                 skipped: 0,
+                ..Default::default()
             },
         )
         .unwrap();

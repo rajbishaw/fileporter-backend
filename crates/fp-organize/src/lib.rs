@@ -18,6 +18,7 @@ pub mod duplicates;
 pub mod dupsets;
 pub mod file_cleanup;
 pub mod history;
+pub mod insights_cleanup;
 pub mod plan;
 pub mod recover;
 pub mod rules;

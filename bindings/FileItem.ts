@@ -13,7 +13,12 @@ path: string,
  * Folder segments relative to the scanned folder, for friendly display,
  * e.g. `["Work", "2026"]`.
  */
-location: Array<string>, extension?: string, sizeBytes: number, createdAt?: string, modifiedAt?: string, fileKind: FileKind, 
+location: Array<string>, extension?: string, sizeBytes: number, 
+/**
+ * Filesystem-reported allocation; APFS clone-shared extents may be
+ * counted more than once. Absent when the platform doesn't report it.
+ */
+allocatedBytes?: number, createdAt?: string, modifiedAt?: string, fileKind: FileKind, 
 /**
  * Cloud placeholder (iCloud / OneDrive) not downloaded locally. Such
  * files are never read or hashed.

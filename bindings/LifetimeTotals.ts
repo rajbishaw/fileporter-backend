@@ -6,9 +6,9 @@
  */
 export type LifetimeTotals = { 
 /**
- * Bytes of files sent to the Trash (duplicates removed, files replaced).
+ * Actual operation-attributable reclaimed bytes, or null when unavailable.
  */
-bytesFreed: number, 
+bytesFreed: number | null, 
 /**
  * Duplicate copies removed (to the Trash or the review folder).
  */

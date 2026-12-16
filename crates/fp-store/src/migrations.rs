@@ -17,12 +17,101 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0011_frontend_requests.sql"),
     include_str!("../migrations/0012_live_indexes.sql"),
     include_str!("../migrations/0013_plain_windows_paths.sql"),
+    // The handoff scripts retain their original names, but follow production
+    // 12/13 as merged versions 14/15/16; see reconciliation below.
+    include_str!("../migrations/0012_scan_protected_paths.sql"),
+    include_str!("../migrations/0013_file_allocations.sql"),
+    include_str!("../migrations/0014_apfs_clone_accounting.sql"),
+    include_str!("../migrations/0017_storage_index_stats.sql"),
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;
 
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
+    reconcile_colliding_versions(conn)?;
     run_with(conn, MIGRATIONS)
+}
+
+/// Handoff builds used versions 12–14 for a different migration sequence.
+/// Recognize complete schema signatures before trusting those version numbers.
+fn reconcile_colliding_versions(conn: &mut Connection) -> StoreResult<()> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(12..=14).contains(&version) {
+        return Ok(());
+    }
+
+    let mut markers = Vec::new();
+    for (table, column) in [
+        ("scans", "skipped_protected_json"),
+        ("scans", "skipped_protected_count"),
+        ("scans", "allocated_bytes"),
+        ("files", "allocated_bytes"),
+        ("files", "file_identity"),
+        ("files", "hard_link_count"),
+        ("files", "private_bytes"),
+        ("files", "clone_identity"),
+        ("scans", "private_bytes"),
+    ] {
+        markers.push(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, column],
+            |r| r.get::<_, bool>(0),
+        )?);
+    }
+    let mut indexes = Vec::new();
+    for name in [
+        "files_live_name",
+        "files_live_size",
+        "files_live_modified",
+        "files_live_kind",
+        "dup_groups_rank",
+        "dup_groups_totals",
+        "files_scan_identity",
+        "files_scan_clone_identity",
+    ] {
+        indexes.push(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+            [name],
+            |r| r.get::<_, bool>(0),
+        )?);
+    }
+    let production = indexes[..6].iter().all(|v| *v);
+    let no_production = indexes[..6].iter().all(|v| !*v);
+    let handoff_level = |level: usize| {
+        markers.iter().enumerate().all(|(i, v)| {
+            *v == (i < match level {
+                0 => 0,
+                1 => 2,
+                2 => 6,
+                _ => 9,
+            })
+        }) && indexes[6] == (level >= 2)
+            && indexes[7] == (level >= 3)
+    };
+
+    if production && ((version <= 13 && handoff_level(0)) || (version == 14 && handoff_level(1))) {
+        return Ok(());
+    }
+    let level = (version - 11) as usize;
+    if !no_production || !handoff_level(level) {
+        return Err(rusqlite::Error::InvalidParameterName(format!(
+            "ambiguous database schema at version {version}; refusing colliding migrations"
+        ))
+        .into());
+    }
+
+    // Apply the original production migrations, including the Rust data
+    // rewrite, and remaining handoff migrations atomically.
+    let tx = conn.transaction()?;
+    tx.execute_batch(MIGRATIONS[11])?;
+    tx.execute_batch(MIGRATIONS[12])?;
+    rust_step(13, &tx)?;
+    for sql in &MIGRATIONS[(13 + level)..] {
+        tx.execute_batch(sql)?;
+    }
+    tx.pragma_update(None, "user_version", LATEST)?;
+    tx.commit()?;
+    Ok(())
 }
 
 /// Apply `migrations` past the current version, each in its own
@@ -187,6 +276,155 @@ fn simplify_json(v: &mut serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn version(conn: &Connection) -> i64 {
+        conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    fn seed_path(conn: &Connection) {
+        conn.execute(
+            r"INSERT INTO granted_folders(id, path, display_name, granted_at)
+              VALUES ('f', '\\?\C:\Users\Name', 'Name', 't')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn assert_upgraded(conn: &Connection) {
+        assert_eq!(version(conn), LATEST);
+        let path: String = conn
+            .query_row("SELECT path FROM granted_folders WHERE id = 'f'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(path, r"C:\Users\Name");
+        conn.prepare("SELECT skipped_protected_json, skipped_protected_count, allocated_bytes, private_bytes FROM scans").unwrap();
+        conn.prepare("SELECT allocated_bytes, file_identity, hard_link_count, private_bytes, clone_identity FROM files").unwrap();
+        for index in [
+            "files_live_name",
+            "dup_groups_rank",
+            "files_scan_identity",
+            "files_scan_clone_identity",
+        ] {
+            let present: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(present, "missing {index}");
+        }
+    }
+
+    #[test]
+    fn production_13_upgrades_without_rewriting_its_paths_again() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_with(&mut conn, &MIGRATIONS[..13]).unwrap();
+        seed_path(&conn);
+        run(&mut conn).unwrap();
+        assert_eq!(version(&conn), LATEST);
+        // Production 13 already ran its rewrite; upgrading must not repeat it.
+        let path: String = conn
+            .query_row("SELECT path FROM granted_folders WHERE id = 'f'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(path, r"\\?\C:\Users\Name");
+        conn.prepare("SELECT skipped_protected_json, allocated_bytes, private_bytes FROM scans")
+            .unwrap();
+    }
+
+    #[test]
+    fn handoff_versions_upgrade_both_lineages() {
+        for level in 1..=3 {
+            let mut conn = Connection::open_in_memory().unwrap();
+            run_with(&mut conn, &MIGRATIONS[..11]).unwrap();
+            seed_path(&conn);
+            for sql in &MIGRATIONS[13..13 + level] {
+                conn.execute_batch(sql).unwrap();
+            }
+            conn.execute_batch(
+                "INSERT INTO scans(id, folder_id, operation_id, started_at, status, skipped_protected_json, skipped_protected_count)
+                 VALUES ('s', 'f', 'op', 't', 'completed', '[\"kept\"]', 1);
+                 INSERT INTO files(id, scan_id, rel_path, name, name_key, size_bytes, file_kind)
+                 VALUES ('file', 's', 'a', 'a', 'a', 5, 'other');",
+            ).unwrap();
+            if level >= 2 {
+                conn.execute_batch("UPDATE files SET allocated_bytes = 12, file_identity = 'identity', hard_link_count = 1").unwrap();
+            }
+            if level >= 3 {
+                conn.execute_batch("UPDATE files SET private_bytes = 7, clone_identity = 'clone'")
+                    .unwrap();
+            }
+            conn.pragma_update(None, "user_version", 11 + level as i64)
+                .unwrap();
+            run(&mut conn).unwrap();
+            assert_upgraded(&conn);
+            let protected: (String, i64) = conn.query_row(
+                "SELECT skipped_protected_json, skipped_protected_count FROM scans WHERE id = 's'",
+                [], |r| Ok((r.get(0)?, r.get(1)?)),
+            ).unwrap();
+            assert_eq!(protected, ("[\"kept\"]".into(), 1));
+            let file: (Option<i64>, Option<i64>) = conn
+                .query_row(
+                    "SELECT allocated_bytes, private_bytes FROM files WHERE id = 'file'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                file,
+                (
+                    if level >= 2 { Some(12) } else { None },
+                    if level >= 3 { Some(7) } else { None }
+                )
+            );
+            run(&mut conn).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_merged_upgrades_resume() {
+        for count in 14..=16 {
+            let mut conn = Connection::open_in_memory().unwrap();
+            run_with(&mut conn, &MIGRATIONS[..count]).unwrap();
+            run(&mut conn).unwrap();
+            assert_eq!(version(&conn), LATEST);
+        }
+    }
+
+    #[test]
+    fn ambiguous_colliding_schema_is_rejected_without_changes() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_with(&mut conn, &MIGRATIONS[..12]).unwrap();
+        conn.execute_batch("ALTER TABLE scans ADD COLUMN skipped_protected_json TEXT")
+            .unwrap();
+        let err = run(&mut conn).unwrap_err();
+        assert!(err.to_string().contains("ambiguous database schema"));
+        assert_eq!(version(&conn), 12);
+    }
+
+    #[test]
+    fn failed_handoff_reconciliation_rolls_back() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_with(&mut conn, &MIGRATIONS[..11]).unwrap();
+        conn.execute_batch(MIGRATIONS[13]).unwrap();
+        conn.pragma_update(None, "user_version", 12).unwrap();
+        // A damaged base schema makes production 12 fail after creating indexes.
+        conn.execute_batch("DROP TABLE dup_groups").unwrap();
+        assert!(run(&mut conn).is_err());
+        assert_eq!(version(&conn), 12);
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'files_live_name')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!present);
+    }
 
     #[test]
     fn refuses_newer_schema() {

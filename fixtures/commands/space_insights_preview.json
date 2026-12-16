@@ -1,0 +1,40 @@
+{
+  "command": "space_insights_preview",
+  "cases": [
+    {
+      "name": "success",
+      "request": { "ids": ["user-caches"] },
+      "response": {
+        "planId": "plan-12345678",
+        "kind": "cleanup",
+        "title": "Move 1 file to Trash",
+        "actions": [
+          {
+            "actionId": "a1",
+            "action": "trash",
+            "fileId": "file-12345678",
+            "name": "cache.dat",
+            "from": "/Users/alex/Library/Caches/cache.dat",
+            "sizeBytes": 1234
+          }
+        ],
+        "actionCount": 1,
+        "conflictCount": 0,
+        "totalBytes": 1234,
+        "needsReplaceConfirmation": false,
+        "createdAt": "2026-12-13T09:40:00Z",
+        "expiresAt": "2026-12-13T10:10:00Z"
+      }
+    },
+    {
+      "name": "invalid_selection",
+      "request": { "ids": [] },
+      "error": {
+        "code": "E_INVALID_INPUT",
+        "message": "Choose distinct, known storage insight IDs.",
+        "retryable": false,
+        "details": { "field": "ids" }
+      }
+    }
+  ]
+}
