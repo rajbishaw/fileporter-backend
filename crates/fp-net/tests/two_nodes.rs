@@ -698,20 +698,28 @@ async fn many_files_land_whole_across_batches_and_on_cancel() {
 /// Transfer throughput between two paired nodes over localhost TLS (the
 /// network itself is not measured: it shows FilePorter's own ceiling).
 /// `cargo test --release -p fp-net --test two_nodes transfer_bench -- --ignored --nocapture`
-/// FP_BENCH_MB (default 1024) for the big file, FP_BENCH_SMALL (default 10000) small files.
+/// FP_BENCH_MB (default 1024) for the big file, FP_BENCH_SMALL (default 10000)
+/// small files, FP_BENCH_CAP_KBPS (default 0, unlimited) for the sender.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn transfer_bench() {
     use std::io::Write;
-    let env = |k: &str, d: usize| {
-        std::env::var(k)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(d)
+    let env = |k: &str, d: usize| -> usize {
+        match std::env::var(k) {
+            Ok(v) => v.parse().unwrap_or_else(|_| panic!("invalid {k}: {v}")),
+            Err(std::env::VarError::NotPresent) => d,
+            Err(e) => panic!("invalid {k}: {e}"),
+        }
     };
     let mb = env("FP_BENCH_MB", 1024);
     let small = env("FP_BENCH_SMALL", 10_000);
+    let cap = u32::try_from(env("FP_BENCH_CAP_KBPS", 0)).expect("FP_BENCH_CAP_KBPS too large");
+    assert!(mb > 0 && small > 0, "workload sizes must be positive");
+    let big_len = mb.checked_mul(1024 * 1024).expect("FP_BENCH_MB too large");
+    let small_bytes = small.checked_mul(4096).expect("FP_BENCH_SMALL too large");
     let (a, b) = paired().await;
+    a.node.set_bandwidth_limit_kbps(cap);
+    println!("XFER localhost TLS; sender cap {cap} kbps (0 = unlimited)");
 
     async fn run(a: &Side, b: &Side, label: &str, paths: Vec<PathBuf>, bytes: u64, files: usize) {
         let sel = a
@@ -759,7 +767,7 @@ async fn transfer_bench() {
         }
         let secs = t1.elapsed().as_secs_f64();
         let mbs = bytes as f64 / 1_048_576.0 / secs;
-        println!("XFER {label:<28} {files:>6} files {:>9.1} MB  offer {:>6.1} ms  transfer {:>7.2} s  {:>7.1} MB/s  {:>7.0} files/s",
+        println!("XFER {label:<28} {files:>6} files {:>9.1} MiB  offer {:>6.1} ms  transfer {:>7.2} s  {:>7.1} MiB/s  {:>7.0} files/s",
             bytes as f64 / 1_048_576.0, approval.as_secs_f64() * 1e3, secs, mbs, files as f64 / secs);
     }
 
@@ -769,8 +777,11 @@ async fn transfer_bench() {
     {
         let mut f = std::fs::File::create(&big).unwrap();
         let block = pattern(8 * 1024 * 1024, 3);
-        for _ in 0..(mb / 8).max(1) {
-            f.write_all(&block).unwrap();
+        let mut remaining = big_len;
+        while remaining > 0 {
+            let n = remaining.min(block.len());
+            f.write_all(&block[..n]).unwrap();
+            remaining -= n;
         }
     }
     let big_bytes = std::fs::metadata(&big).unwrap().len();
@@ -791,7 +802,7 @@ async fn transfer_bench() {
         &b,
         "many 4 KB files",
         vec![dir],
-        (small * 4096) as u64,
+        small_bytes as u64,
         small,
     )
     .await;

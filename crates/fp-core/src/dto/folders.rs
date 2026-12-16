@@ -40,3 +40,58 @@ pub struct GrantFolderResponse {
     #[ts(optional)]
     pub folder: Option<GrantedFolder>,
 }
+
+/// Best-effort access checks for common macOS protected folders.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ComputerAccessStatus {
+    /// `unknown` when macOS has no existing protected location to probe.
+    pub full_disk_access: FullDiskAccessStatus,
+    pub protected_folders: Vec<ProtectedFolderAccess>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum FullDiskAccessStatus {
+    Granted,
+    Restricted,
+    Unknown,
+    NotApplicable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct ProtectedFolderAccess {
+    /// Common folder name, never an absolute path.
+    pub path: String,
+    pub status: FolderAccessStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum FolderAccessStatus {
+    Accessible,
+    Restricted,
+    Unavailable,
+    Error,
+}
+
+/// A macOS Privacy & Security pane to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum PrivacySettingsPane {
+    FilesAndFolders,
+    FullDiskAccess,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct OpenPrivacySettingsRequest {
+    pub pane: PrivacySettingsPane,
+}

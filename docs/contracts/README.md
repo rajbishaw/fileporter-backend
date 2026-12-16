@@ -1,6 +1,6 @@
 # FilePorter backend contract
 
-**Contract version: 0.7.0 (draft, not yet approved by Developer 2)**
+**Contract version: 0.14.0 (draft, not yet approved by Developer 2)**
 
 This folder is the agreement between the Rust backend (Developer 1) and the UI (Developer 2). Neither side renames a command, event or field, or changes a payload's shape, without updating this folder, the fixtures and the generated types in one PR that both developers approve.
 
@@ -23,7 +23,7 @@ This folder is the agreement between the Rust backend (Developer 1) and the UI (
   ```
 - **Command names** are `domain_verb` in snake_case: `files_scan`, `operation_apply`, `pair_request`.
 - **Event names** are `domain://name`: `scan://progress`, `transfer://state`.
-- **JSON fields** are camelCase. Optional fields are **omitted**, never `null`. The one exception: a command whose whole response is "nothing" returns `null` (e.g. `scans_latest` before any scan, or commands with no response body).
+- **JSON fields** are camelCase. Optional fields are **omitted**, except explicitly nullable `storage_volumes` metrics and `LifetimeTotals.bytesFreed`. A command whose whole response is "nothing" returns `null` (e.g. `scans_latest` before any scan, or commands with no response body).
 - **Enums** are camelCase strings (`"keepBoth"`, `"awaitingApproval"`). Tagged unions use a `type` field (`{ "type": "olderThan", "days": 30 }`).
 - **Byte counts** are plain numbers. **Timestamps** are RFC 3339 UTC strings (`2026-12-12T09:41:00Z`). The UI formats them for display.
 - **IDs** are opaque strings with a readable prefix (`op-…`, `file-…`, `tx-…`). Don't parse them.

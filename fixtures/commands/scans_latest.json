@@ -10,9 +10,13 @@
         "filesScanned": 1284,
         "foldersScanned": 37,
         "totalBytes": 18400000000,
+        "allocatedBytes": 17900000000,
+        "privateBytes": 16400000000,
         "finishedAt": "2026-12-12T09:31:12Z",
         "stale": false,
-        "changedSinceScan": 0
+        "changedSinceScan": 0,
+        "skippedProtected": [],
+        "skippedProtectedCount": 0
       }
     },
     {
@@ -26,7 +30,9 @@
         "totalBytes": 18400000000,
         "finishedAt": "2026-12-12T09:31:12Z",
         "stale": true,
-        "changedSinceScan": 7
+        "changedSinceScan": 7,
+        "skippedProtected": [],
+        "skippedProtectedCount": 0
       }
     },
     {

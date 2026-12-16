@@ -3,4 +3,4 @@
 /**
  * Why a file is suggested for review.
  */
-export type SuggestionKind = "large" | "temporary" | "duplicates" | "old";
+export type SuggestionKind = "large" | "temporary" | "installer" | "duplicates" | "old";

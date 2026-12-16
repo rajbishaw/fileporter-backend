@@ -1,7 +1,13 @@
 //! Platform facts and capability flags. Real Windows/macOS adapters grow here
 //! (and in `fp-fs`) during Milestone 8.
 
-use fp_core::dto::{Capabilities, Os};
+use fp_core::dto::{
+    Capabilities, ComputerAccessStatus, FolderAccessStatus, FullDiskAccessStatus, Os,
+    PrivacySettingsPane, ProtectedFolderAccess,
+};
+#[cfg(not(target_os = "macos"))]
+use fp_core::ErrorCode;
+use fp_core::{AppError, AppResult};
 
 pub fn os_version() -> String {
     let info = os_info::get();
@@ -43,5 +49,188 @@ pub fn capabilities() -> Capabilities {
             Os::Linux => "Files",
         }
         .to_string(),
+    }
+}
+
+/// Check common macOS protected folders without reading their contents.
+/// Full Disk Access is inferred only from existing locations that are
+/// protected by macOS; it remains unknown when none can be probed.
+pub fn computer_access_status() -> AppResult<ComputerAccessStatus> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(ComputerAccessStatus {
+            full_disk_access: FullDiskAccessStatus::NotApplicable,
+            protected_folders: Vec::new(),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| {
+                AppError::internal("FilePorter couldn't locate the current user's home folder.")
+            })?;
+        Ok(computer_access_status_for_home(&home))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn computer_access_status_for_home(home: &std::path::Path) -> ComputerAccessStatus {
+    let protected_folders = [
+        "Desktop",
+        "Documents",
+        "Downloads",
+        "Pictures",
+        "Movies",
+        "Music",
+    ]
+    .into_iter()
+    .map(|name| ProtectedFolderAccess {
+        path: name.to_string(),
+        status: probe_folder(&home.join(name)),
+    })
+    .collect();
+
+    let probes = [
+        "Library/Mail",
+        "Library/Messages",
+        "Library/Safari",
+        "Library/Calendars",
+    ]
+    .into_iter()
+    .map(|path| probe_folder(&home.join(path)))
+    .collect::<Vec<_>>();
+    let full_disk_access = full_disk_access_status(&probes);
+
+    ComputerAccessStatus {
+        full_disk_access,
+        protected_folders,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn full_disk_access_status(probes: &[FolderAccessStatus]) -> FullDiskAccessStatus {
+    let existing = probes
+        .iter()
+        .filter(|status| **status != FolderAccessStatus::Unavailable)
+        .collect::<Vec<_>>();
+    if existing.is_empty() {
+        FullDiskAccessStatus::Unknown
+    } else if existing
+        .iter()
+        .all(|status| **status == FolderAccessStatus::Accessible)
+    {
+        FullDiskAccessStatus::Granted
+    } else if existing
+        .iter()
+        .any(|status| **status == FolderAccessStatus::Restricted)
+    {
+        FullDiskAccessStatus::Restricted
+    } else {
+        FullDiskAccessStatus::Unknown
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_folder(path: &std::path::Path) -> FolderAccessStatus {
+    match std::fs::read_dir(path) {
+        Ok(mut entries) => match entries.next() {
+            Some(Err(error)) => folder_access_error(&error),
+            Some(Ok(_)) | None => FolderAccessStatus::Accessible,
+        },
+        Err(error) => folder_access_error(&error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn folder_access_error(error: &std::io::Error) -> FolderAccessStatus {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => FolderAccessStatus::Restricted,
+        std::io::ErrorKind::NotFound => FolderAccessStatus::Unavailable,
+        _ => FolderAccessStatus::Error,
+    }
+}
+
+pub fn open_privacy_settings(pane: PrivacySettingsPane) -> AppResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let url = match pane {
+            PrivacySettingsPane::FilesAndFolders => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+            }
+
+            PrivacySettingsPane::FullDiskAccess => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+            }
+        };
+        let status = std::process::Command::new("open")
+            .arg(url)
+            .status()
+            .map_err(|error| AppError::from_io(&error))?;
+        if status.success() {
+            return Ok(());
+        }
+        return Err(AppError::internal(
+            "macOS couldn't open the requested Privacy & Security settings pane.",
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pane;
+        Err(AppError::new(
+            ErrorCode::InvalidInput,
+            "Privacy & Security deep links are only available on macOS.",
+        ))
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn probes_report_accessible_and_unavailable_folders() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("Desktop")).unwrap();
+        std::fs::create_dir_all(home.path().join("Library/Safari")).unwrap();
+
+        let status = computer_access_status_for_home(home.path());
+        assert_eq!(
+            status
+                .protected_folders
+                .iter()
+                .find(|folder| folder.path == "Desktop")
+                .unwrap()
+                .status,
+            FolderAccessStatus::Accessible
+        );
+        assert_eq!(
+            status
+                .protected_folders
+                .iter()
+                .find(|folder| folder.path == "Documents")
+                .unwrap()
+                .status,
+            FolderAccessStatus::Unavailable
+        );
+        assert_eq!(status.full_disk_access, FullDiskAccessStatus::Granted);
+    }
+
+    #[test]
+    fn unavailable_privacy_probes_leave_full_disk_access_unknown() {
+        assert_eq!(
+            full_disk_access_status(&[
+                FolderAccessStatus::Unavailable,
+                FolderAccessStatus::Unavailable,
+            ]),
+            FullDiskAccessStatus::Unknown
+        );
+        assert_eq!(
+            full_disk_access_status(&[
+                FolderAccessStatus::Accessible,
+                FolderAccessStatus::Restricted,
+            ]),
+            FullDiskAccessStatus::Restricted
+        );
     }
 }

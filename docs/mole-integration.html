@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FilePorter × Mole: integration and product inspiration plan</title>
+<meta name="description" content="A clean-room review of tw93/Mole's full CLI feature set, with practical ways to improve FilePorter's storage insights, cleanup, safety, and overall product delivery.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#1a1a19);--ink:light-dark(#111,#ececea);--mute:light-dark(#55554f,#a9a9a3);--plane:light-dark(#d8d8d4,#2a2a28);--line:light-dark(#111,#ececea);--hi:#ffe600;--warn:#e5484d}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Hanken Grotesk",system-ui,sans-serif;overflow-x:clip}
+.band{padding-block:clamp(28px,4vw,60px);padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+h1{font-size:clamp(32px,4.2vw,50px);line-height:1.05;font-weight:500;margin:0 0 12px}
+h2{font-size:clamp(24px,2.6vw,32px);line-height:1.1;font-weight:500;margin:0 0 10px}
+h3{font-size:18px;margin:18px 0 6px}
+p,li{max-width:75ch}p{margin:0 0 12px}
+.lede{color:var(--mute);font-size:17px}
+.grey{background:var(--plane)}
+nav.scroll{position:sticky;top:0;background:var(--bg);display:flex;gap:6px;padding:10px max(5vw,16px);border-bottom:1px solid var(--plane);white-space:nowrap;overflow-x:auto;z-index:2}
+nav a{color:var(--ink);text-decoration:none;padding:10px 12px;border-radius:6px;font-weight:500;flex:none}
+nav a:hover,nav a:focus-visible{background:var(--plane);outline:none}
+code{overflow-wrap:anywhere;font-size:14px}
+pre{background:var(--plane);padding:12px 14px;border-radius:6px;overflow-x:auto;font-size:13.5px;line-height:1.45}
+.grey pre{background:var(--bg)}
+.hero{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:clamp(20px,4vw,56px);align-items:center}
+.hero svg{width:100%;height:auto;display:block}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr));gap:clamp(20px,4vw,48px)}
+.note{border-left:4px solid var(--hi);padding:4px 0 4px 14px;margin:16px 0}
+.warn{border-left:4px solid var(--warn);padding:4px 0 4px 14px;margin:16px 0}
+table{border-collapse:collapse;width:100%;font-size:15px}
+.tw{overflow-x:auto}
+th,td{text-align:left;padding:9px 12px 9px 0;border-bottom:1px solid var(--plane);vertical-align:top}
+.grey th,.grey td{border-bottom-color:var(--bg)}
+th{border-bottom:1px solid var(--line)!important}
+td:first-child{font-weight:700;white-space:nowrap}
+.pill{display:inline-block;padding:1px 8px;border-radius:999px;font-size:13px;font-weight:700;border:1px solid var(--line);white-space:nowrap}
+.p0{background:var(--hi);color:#111;border-color:#111}
+.no{background:var(--warn);color:#fff;border-color:var(--warn)}
+.card{border-top:1px solid var(--line);padding-top:14px;margin-top:22px}
+.meta{color:var(--mute);font-size:14px;margin:0 0 8px}
+footer{color:var(--mute);font-size:14px}
+</style>
+</head>
+<body>
+
+<nav class="scroll" aria-label="Sections">
+  <a href="#summary">Summary</a>
+  <a href="#license">License</a>
+  <a href="#gaps">Gap analysis</a>
+  <a href="#options">Integration options</a>
+  <a href="#features">Features</a>
+  <a href="#contract">Contract 0.14.0</a>
+  <a href="#product">Product impact</a>
+  <a href="#order">Order of work</a>
+  <a href="#whole-project">Whole-project review</a>
+  <a href="#transfer-speed">Transfer speed</a>
+  <a href="#implementation-status">Implementation status</a>
+</nav>
+
+<section class="band" id="summary">
+<div class="wrap hero">
+  <div>
+    <p class="meta">Updated 16 Dec 2026 · Mole reviewed at <code>tw93/Mole@5331f3a</code> · FilePorter contract <code>0.14.0</code> (draft)</p>
+    <h1>Borrow Mole's product thinking, not its code</h1>
+    <p class="lede"><a href="https://github.com/tw93/Mole/tree/5331f3a">Mole</a> is an open-source command-line toolkit, not a native desktop app: disk explorer, cleanup, project purge, uninstaller, system maintenance, and live status. Its strongest transferable lesson is not a particular feature; it is how it helps a user understand a finding, judge risk, and see what happened.</p>
+    <p>This expanded review maps the full user-facing feature set in the repository to FilePorter's current product. Storage accounting, bounded insights, APFS snapshot counts, and restricted Trash-backed cleanup are implemented in the backend. Storage and insight previews are integrated in the desktop development build only; exact partial-clone and purgeable-byte totals and Finder-parity validation remain open.</p>
+  </div>
+  <svg viewBox="0 0 520 300" role="img" aria-label="Disk bar: what FilePorter sees today versus what it sees with Mole-style analytics">
+    <text x="0" y="18" font-size="14" font-weight="700" fill="currentColor">Today: indexed user folders only</text>
+    <rect x="0" y="28" width="520" height="34" fill="none" stroke="currentColor"/>
+    <rect x="0" y="28" width="150" height="34" fill="#ffe600"/>
+    <text x="8" y="50" font-size="13" fill="#111">Indexed files</text>
+    <text x="300" y="50" font-size="13" fill="currentColor" opacity=".6">? (unexplained)</text>
+    <text x="0" y="104" font-size="14" font-weight="700" fill="currentColor">With storage analytics</text>
+    <rect x="0" y="114" width="520" height="34" fill="none" stroke="currentColor"/>
+    <rect x="0" y="114" width="150" height="34" fill="#ffe600"/>
+    <rect x="150" y="114" width="90" height="34" fill="#f5a524"/>
+    <rect x="240" y="114" width="70" height="34" fill="#46a758"/>
+    <rect x="310" y="114" width="60" height="34" fill="#8e4ec6"/>
+    <rect x="370" y="114" width="90" height="34" fill="#8d8d86"/>
+    <g font-size="12" fill="currentColor">
+      <rect x="0" y="170" width="12" height="12" fill="#ffe600"/><text x="18" y="181">User files (indexed)</text>
+      <rect x="0" y="192" width="12" height="12" fill="#f5a524"/><text x="18" y="203">Hidden space: caches, dev data, backups</text>
+      <rect x="0" y="214" width="12" height="12" fill="#46a758"/><text x="18" y="225">Rebuildable project folders</text>
+      <rect x="0" y="236" width="12" height="12" fill="#8e4ec6"/><text x="18" y="247">Purgeable + local snapshots</text>
+      <rect x="0" y="258" width="12" height="12" fill="#8d8d86"/><text x="18" y="269">System / apps (explained, not touched)</text>
+      <text x="0" y="294" opacity=".7">Concept only: volume metrics and indexed-file totals are separate.</text>
+    </g>
+  </svg>
+</div>
+</section>
+
+<section class="band grey" id="license">
+<div class="wrap">
+  <h2>License first: Mole is GPL-3.0, FilePorter is proprietary</h2>
+  <div class="two">
+    <div>
+      <p>Mole's <code>LICENSE</code> is GNU GPL v3. Our workspace is <code>license = "UNLICENSED"</code> (<code>Cargo.toml</code>). Copying code or creating a derivative can create GPL obligations; how those obligations apply to a particular integration is a legal question, not a conclusion this engineering proposal can make.</p>
+      <p>The rules for this work:</p>
+      <ul>
+        <li><b>Allowed:</b> using the <em>ideas</em> and publicly documented OS facts Mole relies on (e.g. <code>st_blocks</code>, <code>getattrlist</code> clone IDs, <code>tmutil listlocalsnapshots</code>, the location of Xcode DerivedData). These come from Apple, the tool vendors and the CACHEDIR.TAG spec, not from Mole.</li>
+        <li><b>Not allowed:</b> pasting Go/shell code, comments, test fixtures, or Mole's curated path tables verbatim. Write our catalogs from each tool's own docs and cite those.</li>
+        <li><b>Not recommended:</b> bundling <code>mo</code> and shelling out. Distribution and process-boundary questions need legal review, and there are product reasons against it anyway (see <a href="#options">options</a>).</li>
+      </ul>
+    </div>
+    <div class="warn">
+      <p><b>Action:</b> get a licensing review before shipping or distributing Mole-inspired features. This document records product observations, not implementation text. If a stricter clean-room process is required, separate the researcher from the implementer and have the implementer work from platform/vendor documentation and FilePorter's own requirements.</p>
+    </div>
+  </div>
+</div>
+</section>
+
+<section class="band" id="gaps">
+<div class="wrap">
+  <h2>Gap analysis: where Mole's coverage still goes further</h2>
+  <p>Checked against the current backend. Implemented baselines are distinguished from remaining parity and product gaps; "Ours" points to the closest existing piece.</p>
+  <div class="tw"><table>
+    <thead><tr><th>Capability</th><th>Mole (where)</th><th>FilePorter today</th><th>Gap</th></tr></thead>
+    <tbody>
+      <tr><td>Real used / free / purgeable</td><td>Uses Finder's free figure when available, then <code>diskutil</code> APFS container free, then statfs. Purgeable = Finder free − statfs free (<code>cmd/status/metrics_disk.go</code>)</td><td>Live macOS/Linux/Windows local-volume totals/free/available; macOS also reports Foundation important-usage capacity; <code>purgeableBytes</code> remains null</td><td>We deliberately do not infer purgeable space from unlike filesystem metrics; Finder-equivalent purgeable measurement remains open</td></tr>
+      <tr><td>Local snapshots</td><td>Counts <code>tmutil listlocalsnapshots /</code> entries (TM + third-party) (<code>snapshots.go</code>)</td><td>APFS snapshot and purgeable-snapshot counts are exposed per mounted volume and shown in Storage</td><td>Snapshot-specific retained bytes are not reported by the underlying listing</td></tr>
+      <tr><td>All volumes</td><td>Local, writable, browsable <code>/Volumes/*</code> from <code>getfsstat(MNT_NOWAIT)</code>, no waking of disks (<code>volumes.go</code>)</td><td>macOS/Linux local-volume and Windows fixed/removable-drive enumeration reports total/free/available</td><td>APFS volumes and Linux subvolumes can share capacity; their per-volume figures must not be summed</td></tr>
+      <tr><td>Allocated size</td><td><code>min(st_blocks×512, len)</code> (<code>scanner.go</code>)</td><td>Filesystem-reported allocation plus logical size; hard links count once, but APFS clones (including exact full clones) are not deduplicated and may count more than once in scan totals</td><td>Partially shared APFS extents cannot be mapped exactly; the total is not a guaranteed upper bound on physical usage</td></tr>
+      <tr><td>Hard links</td><td>Counts each <code>(dev, ino)</code> once when <code>nlink &gt; 1</code></td><td>Unix device/inode and link count are persisted; scan totals count hard links once and duplicate estimates exclude unobserved external links</td><td>Covered for measured metadata; unavailable platform values remain unknown</td></tr>
+      <tr><td>APFS clones</td><td><code>getattrlist</code> <code>ATTR_CMNEXT_CLONEID</code> + <code>EF_SHARES_ALL_BLOCKS</code> (<code>clone_darwin.go</code>)</td><td>Gated by <code>VOL_CAP_FMT_CLONE_MAPPING</code>; clone IDs are not deduplicated in scan totals, and <code>privateBytes</code> reports the filesystem's per-file immediate-free lower bound</td><td>Partially shared extents and group-wide freed bytes are estimates; unsupported attributes remain unknown</td></tr>
+      <tr><td>Hidden space outside user folders</td><td>Overview "insight" rows: logs, Homebrew/pip/uv/Gradle/CocoaPods/JetBrains caches, Xcode DerivedData/Archives/Simulators, Docker/OrbStack data, iOS backups, Spotify cache (<code>insights.go</code>)</td><td><code>space_insights</code> measures a fixed per-OS catalog; eligible cache/temp entries have previews in development Storage</td><td>Coverage is intentionally bounded; broader location coverage and incremental re-measurement remain open</td></tr>
+      <tr><td>Old Downloads</td><td>Downloads items untouched for 90+ days, hard-link-aware</td><td><code>SuggestionKind::Old</code> = 365 days, any folder</td><td>No Downloads-specific, shorter rule</td></tr>
+      <tr><td>Installer leftovers</td><td><code>mo installer</code>: <code>.dmg .pkg .mpkg .iso .xip</code> (+ zips that contain an app) in Downloads, Desktop, Mail Downloads, Telegram, iCloud Downloads, Homebrew cache</td><td><code>dmg</code>/<code>iso</code> are only <code>FileKind::Archive</code></td><td>No "you already installed this" suggestion</td></tr>
+      <tr><td>Rebuildable project folders</td><td><code>mo purge</code>: wider list (<code>.turbo .vite .parcel-cache .nx .svelte-kit .angular .astro .dart_tool DerivedData Carthage .build coverage .ruff_cache</code>), CACHEDIR.TAG written by Cargo or SwiftPM, a minimum age of 7 days, in-use (<code>lsof</code>) and "contains authored files" checks</td><td><code>fp-organize/src/cleanup.rs</code> <code>regenerable()</code>, marker-based (strong), smaller list, no age or in-use check</td><td>Coverage and safety guards</td></tr>
+      <tr><td>Cloud provider folders</td><td>Skips <code>Mobile Documents</code> and <code>CloudStorage</code> in overview sizing so it doesn't trigger downloads</td><td>Handles iCloud <code>.icloud</code> stubs only</td><td>Dropbox, Google Drive and OneDrive File Provider trees can be materialized by our walk</td></tr>
+      <tr><td>Incremental re-measure</td><td>Subtree size cache (7-day TTL), only for subtrees worth caching (≥100 files or ≥10 MB), capped at 5,000 entries / 50 MB</td><td>Full rescan every time</td><td>Our open request B-6</td></tr>
+      <tr><td>Trash size</td><td>Measured and cached; shown in status</td><td>None</td><td>Easy win: "Empty Trash to free X"</td></tr>
+      <tr><td>Disk health signal</td><td>"Critical" when used % and absolute free both cross thresholds (<code>metrics_health.go</code>)</td><td>None</td><td>Nothing on Overview tells the user to act</td></tr>
+    </tbody>
+  </table></div>
+  <p class="note">Where FilePorter is already ahead: plan → preview → apply with undo and a journal (Mole deletes permanently in <code>clean</code>/<code>purge</code>), project-aware duplicate detection, folder-level duplicates, Trash-only deletes, Windows parity, and a typed contract with generated TS bindings. The plan keeps all of these. Every new cleanup goes through <code>Plan</code> and <code>operation_apply</code>.</p>
+</div>
+</section>
+
+<section class="band grey" id="options">
+<div class="wrap">
+  <h2>Integration options</h2>
+  <div class="tw"><table>
+    <thead><tr><th>Option</th><th>How</th><th>Pros</th><th>Cons</th><th>Verdict</th></tr></thead>
+    <tbody>
+      <tr><td>A. Bundle <code>mo</code></td><td>Ship the binary as a Tauri sidecar; parse <code>mo analyze --json</code></td><td>Fast to demo</td><td>GPL exposure; macOS-only (separate Windows branch); bash + Go runtime in our bundle; output not stable; its deletes bypass our undo journal; extra notarization surface</td><td><span class="pill no">Reject</span></td></tr>
+      <tr><td>B. Detect a user-installed Mole</td><td>If <code>mo</code> is on PATH, offer to read its JSON</td><td>No bundling</td><td>Small audience; still an unstable interface; two sources of truth</td><td><span class="pill">No</span></td></tr>
+      <tr><td>C. Clean-room Rust port of the ideas</td><td>Implemented in <code>fp-fs</code> / <code>fp-organize</code>, typed DTOs in <code>fp-core</code>, and commands in <code>src-tauri</code></td><td>One engine and contract; file-level cleanup previews flow through the existing plan and Trash path</td><td>Frontend integration and remaining platform-parity work</td><td><span class="pill p0">Adopted</span></td></tr>
+    </tbody>
+  </table></div>
+  <h3>Where the code goes</h3>
+<pre>crates/fp-core/src/dto/overview.rs    EXT  VolumeStorage*, SpaceInsightsSummary, SpaceInsight
+crates/fp-fs/src/disk.rs               EXT  macOS local volume metrics; purgeable remains unknown
+crates/fp-fs/src/platform.rs           EXT  APFS private bytes/full-clone identity, capability-gated
+crates/fp-fs/src/scan.rs               EXT  allocated bytes + hard-link and clone identities per file
+crates/fp-fs/src/insights.rs           NEW  fixed per-OS catalog, bounded read-only measuring
+src-tauri/src/commands/app.rs          EXT  storage_volumes, space_insights
+crates/fp-organize/src/cleanup.rs      EXT  more regenerable kinds, min age, CACHEDIR.TAG, in-use guard
+crates/fp-organize/src/suggest.rs      EXT  SuggestionKind::Installer, ::OldDownload
+crates/fp-organize/src/duplicates.rs   EXT  exclude clone/hard-link "copies" from recoverableBytes
+crates/fp-store/migrations/            EXT  file allocation, hard-link, APFS private/clone metadata
+space_insights_preview                 IMPLEMENTED (0.11.0); cache/temp allowlist, granted scans, Trash-backed plan</pre>
+</div>
+</section>
+
+<section class="band" id="features">
+<div class="wrap">
+  <h2>Features</h2>
+  <p>Effort is backend-only engineering days, including tests. P0 items fix wrong numbers; P1 items add savings; P2 items are polish.</p>
+
+  <div class="card">
+    <h3>F1 · Volume inventory (capacity parity still open) <span class="pill p0">P0</span> <span class="pill">baseline implemented</span> <span class="pill">closes B-5</span></h3>
+    <p><code>storage_volumes()</code> now enumerates local volumes on macOS and Linux and fixed/removable drives on Windows. It reports total, free and user-available bytes; macOS also reports Foundation's separate important-usage capacity estimate. This is not a Finder-matching storage summary yet.</p>
+    <ul>
+      <li><b>Implemented:</b> macOS uses <code>getfsstat(MNT_NOWAIT)</code> and <code>statfs</code>; Linux parses local mounts from <code>/proc/self/mountinfo</code>; Windows enumerates fixed and removable drives. Network/synthetic mounts are excluded; shared capacity must not be summed.</li>
+      <li><b>Implemented:</b> per-volume APFS snapshot and purgeable-snapshot counts are read from <code>diskutil</code>'s structured output.</li>
+      <li><b>Still open:</b> Finder-equivalent capacity validation, a reliable purgeable-byte total, and critical-space thresholds. Unknown values stay explicit, not guessed.</li>
+      <li><b>Capacity semantics:</b> macOS <code>NSURLVolumeAvailableCapacityForImportantUsageKey</code> is reported separately from <code>statfs</code>; it is not treated as an exact Finder or purgeable-space measurement.</li>
+    </ul>
+    <p><b>Future acceptance:</b> compare supported metrics against Finder on a Mac with snapshots; retain explicit unsupported/null results where the platform cannot provide a reliable value.</p>
+  </div>
+
+  <div class="card">
+    <h3>F2 · Bytes you can actually get back (allocated size, hard links, APFS clones) <span class="pill p0">P0</span> <span class="pill">backend implemented with limits</span></h3>
+    <p><code>FileItem.allocatedBytes</code>, hard-link identity, and APFS clone metadata are persisted alongside logical size. Scan totals deduplicate hard links; exact full clones may also be counted more than once. Duplicate recovery uses filesystem private bytes where available.</p>
+    <ul>
+      <li>Unix uses <code>st_blocks × 512</code> for allocation. Windows scan allocation is unavailable rather than inferred from logical size. Cloud placeholders are not read.</li>
+      <li>Hard links: when <code>nlink &gt; 1</code>, count bytes only the first time a <code>(dev, ino)</code> pair appears within a scan.</li>
+      <li>APFS extended file attributes are queried with the extended-attribute flag; unsupported attributes remain absent. <code>privateBytes</code> is a lower-bound estimate; <code>allocatedBytes</code> sums file allocations, deduplicating hard links but not clone IDs. The two are separate metrics, not a guaranteed range for shared extents.</li>
+      <li>Duplicates: hard links do not inflate scan allocation totals; APFS clone IDs are not deduplicated, so exact full clones may count more than once. Recovery estimates use per-file private bytes where reported; a full-clone group without private-size data contributes zero rather than falling back to logical size.</li>
+      <li>Actual bytes freed and consistent allocated-size accounting across every opportunity and History view remain open.</li>
+    </ul>
+    <p><b>Current evidence:</b> regression tests cover APFS private-size retrieval, full-clone scan totals (which may count exact clones more than once), hard links, clone-aware duplicate estimates, and separate metrics for partially shared extents. Sparse/compressed-file comparisons against native disk tools remain future validation.</p>
+  </div>
+
+  <div class="card">
+    <h3>F3 · Hidden space ("Space outside your folders") <span class="pill p0">P1</span> <span class="pill">backend implemented with limits</span> <span class="pill">feeds B-12</span></h3>
+    <p>A fixed catalog of well-known locations is measured without building a full index. <code>space_insights()</code> returns explicit partial/unavailable states, and <code>space_insights_preview({ ids })</code> creates a file-level cleanup plan for a restricted cache/temp allowlist. Users must grant and scan a folder covering the selected locations, inspect the plan, then explicitly apply it through Trash and History/undo.</p>
+    <div class="tw"><table>
+      <thead><tr><th>Group</th><th>Examples (we write our own list from each vendor's docs)</th><th>Safety</th><th>Action</th></tr></thead>
+      <tbody>
+        <tr><td>App caches</td><td><code>~/Library/Caches</code>, <code>~/.cache</code>, Linux <code>~/.thumbnails</code>, Windows <code>%LOCALAPPDATA%\D3DSCache</code> and user temp/cache paths</td><td><code>review</code></td><td>Only explicit per-OS cache/temp allowlist is cleanup-eligible</td></tr>
+        <tr><td>Package caches</td><td>Homebrew, npm/pnpm/yarn, pip, uv, Cargo registry, Gradle, Maven, CocoaPods</td><td><code>review</code></td><td>Not separate insight IDs; some may be nested under eligible user-cache roots, while others are outside the measured catalog</td></tr>
+        <tr><td>Developer data</td><td>Xcode DerivedData, Archives, iOS DeviceSupport, DocumentationCache, CoreSimulator caches and old Simulator devices</td><td><code>review</code> (Archives are needed to symbolicate crash reports)</td><td>DerivedData, DocumentationCache and Simulator caches can be previewed; archives, device support and simulator devices are measurement-only</td></tr>
+        <tr><td>VMs and containers</td><td>Docker Desktop, OrbStack, Podman disk images</td><td><code>appOnly</code></td><td>Not measured; manage inside the owning app</td></tr>
+        <tr><td>Device backups</td><td>iPhone/iPad backups (MobileSync), Windows Apple Devices backup</td><td><code>review</code></td><td>macOS MobileSync is measurement-only; Windows backup coverage remains open</td></tr>
+        <tr><td>Logs &amp; crash reports</td><td><code>~/Library/Logs/DiagnosticReports</code>, Windows <code>%LOCALAPPDATA%\Microsoft\Windows\WER</code></td><td><code>review</code></td><td>Measurement-only</td></tr>
+        <tr><td>Trash</td><td><code>~/.Trash</code>, Windows Recycle Bin</td><td><code>review</code></td><td>Not measured by this API</td></tr>
+      </tbody>
+    </table></div>
+    <ul>
+      <li>Only fixed per-OS locations are measured. No arbitrary path input, file contents, or symlink traversal. The cooperative budget is 5 seconds total, 50,000 entries per location, and depth 64; partial and unavailable measurements are labeled rather than presented as complete.</li>
+      <li>Unix uses allocated size and counts hard links once per location; Windows reports logical size. Missing or restricted locations stay visible with an explicit status. Depth truncation and skipped cloud placeholders are partial; symlinked directories are not followed. No cache or progress event is implemented yet.</li>
+      <li>Cleanup previews accept only macOS <code>user-caches</code>, <code>xcode-derived-data</code>, <code>xcode-documentation-cache</code>, <code>simulator-caches</code>; Windows <code>user-temp</code>, <code>directx-shader-cache</code>; and Linux <code>user-caches</code>, <code>legacy-thumbnail-cache</code>. Backups, archives, simulator devices, application data and diagnostic reports remain measurement-only. The plan is limited to already-scanned files under a granted root, capped at 10,000 files, and revalidates grant/path/metadata before each Trash operation; plans from older cleanup policies are stale.</li>
+    </ul>
+    <p><b>Current acceptance:</b> measurement and cleanup share one fixed catalog; cache/temp eligibility is default-deny; previews are file-level, scan- and grant-scoped, and apply through the existing Trash/history/undo path. The UI is enabled only in desktop development; progress/caching and broader coverage remain open.</p>
+  </div>
+
+  <div class="card">
+    <h3>F4 · Installer leftovers and old Downloads <span class="pill p0">P1</span> <span class="pill">2 d</span></h3>
+    <ul>
+      <li><code>SuggestionKind::Installer</code>: <code>dmg pkg mpkg iso xip</code> (+ <code>msi</code>, and <code>exe</code> named <code>*setup*</code>/<code>*installer*</code> on Windows) in Downloads/Desktop. Raise confidence when an app with a matching name is in <code>/Applications</code> (from bundle names) or Windows' uninstall registry.</li>
+      <li><code>SuggestionKind::OldDownload</code>: top-level Downloads items not modified for <code>oldDownloadDays</code> (default 90), hard-link-aware.</li>
+      <li>Both work on existing scans, so there's no new indexing; they reuse <code>suggestions_list</code> paging and dismissals.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>F5 · Safer, wider rebuildable-folder detection <span class="pill">P1</span> <span class="pill">3 d</span></h3>
+    <ul>
+      <li>New names, each tied to a marker as we already do: <code>.turbo .vite .parcel-cache .nx .svelte-kit .angular .astro .docusaurus</code> (needs <code>package.json</code>), <code>.dart_tool</code> (<code>pubspec.yaml</code>), <code>.build</code> (<code>Package.swift</code>), <code>Carthage</code> (<code>Cartfile</code>), <code>DerivedData</code> next to an <code>.xcodeproj</code>, <code>coverage</code>/<code>.nyc_output</code>, <code>.ruff_cache</code>.</li>
+      <li>Any folder with a <code>CACHEDIR.TAG</code> that starts with the standard signature <em>and</em> names Cargo or SwiftPM as its writer. Backup tools also write this tag, so the tag alone isn't enough.</li>
+      <li>Guards: skip folders modified in the last <code>minAgeDays</code> (default 7). Skip <code>build/</code>/<code>dist/</code> that contain git-tracked files (checked with <code>git ls-files</code> when <code>.git</code> exists). On macOS, mark folders with an open handle as <code>inUse</code> using <code>proc_pidinfo</code>, best effort and opt-in.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3>F6 · Don't wake cloud drives <span class="pill p0">P0</span> <span class="pill">1 d</span></h3>
+    <p>In <code>fp-fs/src/scan.rs</code>, treat <code>~/Library/CloudStorage/*</code> (File Provider: Dropbox, Google Drive, OneDrive, Box) like iCloud: don't descend unless the user granted that folder explicitly, and report it in <code>skippedProtected</code> with a new reason <code>"cloud"</code>. On Windows, prune cloud-placeholder directories using <code>FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS</code> / <code>RECALL_ON_OPEN</code>; placeholder files remain listed as placeholders but are never opened or hashed.</p>
+    <p><b>Acceptance:</b> scanning <code>~</code> with Google Drive set to stream-only downloads 0 bytes (checked in Activity Monitor network usage).</p>
+  </div>
+
+  <div class="card">
+    <h3>F7 · Incremental rescans <span class="pill">P1</span> <span class="pill">5 d</span> <span class="pill">closes B-6</span></h3>
+    <p>Incremental subtree reuse is not implemented. A directory's unchanged modification time is not sufficient proof that nested file contents or metadata are unchanged, and the current watcher has no durable change journal across downtime. A future design needs reliable change tracking and a full-scan fallback. Completed scans are now marked stale after an app restart rather than presented as verified.</p>
+  </div>
+
+  <div class="card">
+    <h3>F8 · Storage health and real "bytes freed" <span class="pill">P2</span> <span class="pill">2 d</span> <span class="pill">closes B-15</span></h3>
+    <ul>
+      <li>Storage health and a reliably deduplicated reclaimable total across insights, rebuildable items, duplicates and suggestions remain proposals, not implemented metrics.</li>
+      <li>Actual operation-attributable freed bytes remain unavailable. A before/after free-space difference would be a noisy net volume change, not proof of what one operation freed. A Trash move alone does not establish reclaimed space.</li>
+    </ul>
+  </div>
+</div>
+</section>
+
+<section class="band grey" id="contract">
+<div class="wrap">
+  <h2>Contract map: implemented 0.14.0 additions and remaining proposals</h2>
+<pre>// commands
+storage_volumes() -&gt; VolumeStorageSummary                           // implemented; macOS, Linux, Windows local volumes
+space_insights() -&gt; SpaceInsightsSummary                            // implemented; bounded, read-only
+space_insights_preview({ ids: string[] }) -&gt; Plan                   // implemented; cleanup-eligible IDs only
+
+// implemented DTOs
+type VolumeStorage = { mountPath; displayName; isStartup; totalBytes; freeBytes;
+                       availableBytes; importantUsageAvailableBytes; purgeableBytes;
+                       snapshotCount; purgeableSnapshotCount } // metrics may be null
+type SpaceInsight = { id; label; location; status: "measured"|"partial"|"unavailable"|"notMeasured";
+                      bytes?; fileCount; sizeBasis: "allocated"|"logical"; note? }
+type SpaceInsightsSummary = { supported; measuredAt; measuredBytes; complete; items: SpaceInsight[] }
+
+// additions to existing types
+FileItem.allocatedBytes?: number
+ScanSummary.privateBytes?: number
+LifetimeTotals.bytesFreed: number | null // breaking change; null means unavailable
+SuggestionKind += "installer" | "oldDownload"
+RegenerableKind += "frameworkCache" | "appleBuild"
+ProtectedFolderSkipReason += "cloud"
+// proposed: total storage health and measured bytes-freed outcomes</pre>
+  <p>Volume metrics and <code>LifetimeTotals.bytesFreed</code> may be null when unavailable; other fields are optional as documented in the generated types. Contract 0.14.0 is a breaking draft that requires frontend agreement. Fixtures and <code>bindings/*.ts</code> are checked and regenerated by the Rust contract tests.</p>
+</div>
+</section>
+
+<section class="band" id="product">
+<div class="wrap">
+  <h2>How this improves the product</h2>
+  <div class="tw"><table>
+    <thead><tr><th>Surface</th><th>Today</th><th>After</th></tr></thead>
+    <tbody>
+      <tr><td>Overview › Storage</td><td>Startup disk free (statfs) + indexed files by type; most of the disk unexplained</td><td>Cross-platform volume inventory, APFS snapshot counts, and bounded known-space measurements are shown in desktop development builds; Finder parity and purgeable byte sizes remain open</td></tr>
+      <tr><td>Overview › Opportunities</td><td>Duplicates + suggestions within indexed folders; can overstate (clones)</td><td>Scan totals deduplicate hard links but may count exact full clones more than once; known-space totals remain separate, with previews for explicitly eligible cache/temp locations in Storage</td></tr>
+      <tr><td>Clean up</td><td>All files · To organise · Duplicates · Large</td><td>Installer/rebuildable suggestions and eligible insight caches use preview → apply → Trash/history/undo; measurement-only insights remain non-actionable</td></tr>
+      <tr><td>Rebuildable folders</td><td>node_modules, venv, target, …</td><td>Modern JS, Swift, Flutter and Xcode outputs, and never touches a folder used in the last 7 days</td></tr>
+      <tr><td>Scans</td><td>Full rescan; may download cloud files</td><td>Incremental, and never materializes cloud files</td></tr>
+      <tr><td>History</td><td>Item counts</td><td>Real bytes freed, with an explanation when snapshots delay it</td></tr>
+    </tbody>
+  </table></div>
+  <p class="note"><b>Positioning:</b> Mole is a power-user terminal tool that deletes permanently. FilePorter can offer the same depth of insight in a GUI where every change can be undone, on macOS and Windows. That's a clear story against CleanMyMac and DaisyDisk.</p>
+</div>
+</section>
+
+<section class="band grey" id="order">
+<div class="wrap">
+  <h2>Suggested order</h2>
+  <div class="tw"><table>
+    <thead><tr><th>#</th><th>Work</th><th>Why now</th><th>Effort</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>F6 cloud-drive skip</td><td>Smallest change; stops a scan from silently downloading gigabytes</td><td>1 d</td></tr>
+      <tr><td>2</td><td>F2 allocated / link / clone sizes</td><td>Fixes overstated numbers before we show bigger ones</td><td>4–5 d</td></tr>
+      <tr><td>3</td><td>F1 storage summary</td><td>Closes B-5; needed by F8</td><td>3–4 d</td></tr>
+      <tr><td>4</td><td>F4 installers + old downloads</td><td>Cheap and visible savings on existing scans</td><td>2 d</td></tr>
+      <tr><td>5</td><td>F3 hidden space</td><td>Backend catalog and restricted cleanup preview are implemented; UI integration, wider coverage, and re-measure remain</td><td>5–6 d (original estimate)</td></tr>
+      <tr><td>6</td><td>F5 rebuildable upgrades</td><td>Builds on existing code</td><td>3 d</td></tr>
+      <tr><td>7</td><td>F7 incremental rescans</td><td>Closes B-6; makes "refresh" fast enough to run often</td><td>5 d</td></tr>
+      <tr><td>8</td><td>F8 health + bytes freed</td><td>Ties it together on Overview/History; closes B-15</td><td>2 d</td></tr>
+    </tbody>
+  </table></div>
+  <p>The ≈25–28 backend-day estimate and contract drops <b>0.9.0</b>/<b>0.9.1</b>/<b>0.10.0</b> are the original planning sequence; the current implementation has since advanced to contract <b>0.14.0</b>. Production release and remaining storage-parity/rescan work are still open.</p>
+  <h3>Risks</h3>
+  <ul>
+    <li><b>Lower headline numbers</b> after F2. Mitigate with a one-time "we now count storage the way macOS does" note.</li>
+    <li><b>Catalog maintenance</b> (F3): app cache paths change. The shared <code>catalog_paths()</code> API currently keeps measurement and cleanup aligned; consider structured per-entry documentation and safety metadata as coverage grows.</li>
+    <li><b>Privacy prompts:</b> F1 must not use <code>osascript</code>. F3 must not touch TCC-protected containers without Full Disk Access.</li>
+    <li><b>License:</b> see <a href="#license">above</a>. Clean-room only.</li>
+  </ul>
+</div>
+</section>
+
+<section class="band" id="whole-project">
+<div class="wrap">
+  <p class="meta">Expanded repository review · Mole default branch at <code>5331f3a</code> · mapped to FilePorter backend contract <code>0.9.0</code> and the current frontend</p>
+  <h2>Whole-project review: the full Mole feature set, translated for FilePorter</h2>
+  <p><b>Scope correction:</b> this is the public <code>tw93/Mole</code> CLI repository. It is not the separate Mole native Mac/Windows application. The checked-out default branch is macOS-focused; the README links Windows and Linux branches, and some commands or techniques are platform-specific. FilePorter should take inspiration from the workflows and safeguards, not promise the same system-level capabilities on every OS.</p>
+  <p>Mole's public entry points include <code>clean</code>, <code>uninstall</code>, <code>optimize</code>, <code>analyze</code>, <code>status</code>, <code>purge</code>, <code>installer</code>, <code>slim</code>, <code>history</code>, <code>update</code>, <code>remove</code>, <code>touchid</code>, and <code>completion</code>, plus optional launchers and agent integrations. The map below accounts for each domain; it separates reusable product lessons from capabilities that don't belong in FilePorter.</p>
+
+  <h3>Feature-by-feature map</h3>
+  <div class="tw"><table>
+    <thead><tr><th>Mole area</th><th>What the repository does</th><th>FilePorter today</th><th>What to borrow / what to avoid</th></tr></thead>
+    <tbody>
+      <tr><td><code>analyze</code></td><td>Interactive disk-usage explorer, overview of home/library/apps and eligible volumes, large-file views, search/filter/navigation, partial scan states, JSON output and cache.</td><td>Granted-folder scan, paged file/category lists, search/sort, scan progress and cancel; storage and whole-volume analysis are limited.</td><td><b>Borrow:</b> a visual space map, drill-down by folder, biggest items and explicit complete/partial/unknown coverage. Keep exploration read-only; a finding must be separately selected for a plan. Don't copy Mole's TUI or cache.</td></tr>
+      <tr><td><code>clean</code></td><td>One guided cleanup flow spanning user/system caches, app-specific and developer cleanup, leftovers, and advisory hints, with dry-run and protections.</td><td>Suggestions, categories, duplicates, regenerable folders and cleanup preview already use plans, Trash, history and undo.</td><td><b>Borrow:</b> group opportunities by reason and impact; make exclusions/keep rules easy to understand; distinguish safe, review, blocked and unavailable. Keep FilePorter scoped to user-authorized files and never add silent/system deletion.</td></tr>
+      <tr><td><code>uninstall</code></td><td>Finds installed Mac apps and associated files; separates personal data from app-owned data, detects shared use, allows per-path choice and reports configuration references without editing them.</td><td>No app inventory/uninstaller; file operations target granted roots.</td><td><b>Borrow only the review pattern:</b> show related items separately, preserve user data by default, explain shared references. App removal is a separate product/security scope and should not be implied by storage cleanup.</td></tr>
+      <tr><td><code>optimize</code></td><td>Bounded Finder/network/database/system maintenance with per-task outcomes, dry-run, whitelist and separately requested administrator access.</td><td>File scans, organize jobs and transfers report progress, errors and cancellation.</td><td><b>Borrow:</b> per-step status and actionable skip reasons. Avoid cache rebuilds, service resets, privileged maintenance and vague “speed up” buttons; they are outside FilePorter's file-management promise.</td></tr>
+      <tr><td><code>status</code></td><td>Read-only live dashboard for CPU, memory, disk, network, battery/power, thermals, processes and health, with TUI, JSON and watch modes.</td><td>Overview, scan/operation/transfer events, transfer speed/state and disk-space primitives.</td><td><b>Borrow narrowly:</b> clear transfer throughput/ETA, receiver free-space preflight, network/device state, and a concise local-disk warning during transfers. A full system monitor would distract from organizing and sharing.</td></tr>
+      <tr><td><code>purge</code></td><td>Finds rebuildable project artifacts, grouped by project, with custom roots, age/in-use/repository/content checks, search and final path review.</td><td>Marker-based regenerable-folder and duplicate-folder discovery; plans and Trash-bound cleanup.</td><td><b>Borrow:</b> better explanation of why a folder is reproducible, last-used/in-use checks, project grouping, explicit unknown states and no double-counting. Extend existing cleanup logic instead of adding a second delete engine.</td></tr>
+      <tr><td><code>installer</code></td><td>Targets installer packages/downloads in known locations and gives them a dedicated selection/review flow.</td><td>Archive file categorization and suggestions, but no installer's-specific workflow.</td><td><b>Borrow:</b> a focused “installers and disk images” filter on already granted scans; identify likely installers conservatively, show the exact path and age, and preview moves to Trash. Never infer that an app is installed from filename alone.</td></tr>
+      <tr><td><code>slim</code></td><td>On Apple Silicon, removes Intel slices from selected universal apps after estimate, staging and verification.</td><td>No binary rewriting.</td><td><b>Do not implement in FilePorter:</b> architecture-specific mutation can break signatures, updates and apps. The transferable principle—estimate, stage, verify, retain rollback—is already aligned with our file plans.</td></tr>
+      <tr><td><code>history</code></td><td>Reads action logs in text/JSON, groups runs and indicates incomplete/ambiguous records.</td><td>Persistent operation journal, paged history/detail, pruning and undo.</td><td><b>Borrow:</b> make operation grouping, measured vs estimated bytes, partial outcomes and “why undo is unavailable” clear. Preserve the journal as source of truth; don't build a second logging model.</td></tr>
+      <tr><td><code>update</code> / <code>remove</code></td><td>Respects Homebrew/Nix/script install ownership, release channels, retry outcomes and removes only Mole-managed integration/config.</td><td>Backend app version/capabilities; release/update UX is separate from these file commands.</td><td><b>Borrow:</b> clearly show app version/update channel, explain managed installs, and never overwrite user-owned config. Keep updater/self-removal in the app distribution layer, not filesystem cleanup.</td></tr>
+      <tr><td><code>touchid</code></td><td>Configures privileged macOS sudo/PAM behavior with hardware checks and staged changes.</td><td>No authentication-policy management.</td><td><b>Do not implement:</b> unrelated high-impact system authentication changes.</td></tr>
+      <tr><td><code>completion</code></td><td>Installs Bash/Zsh/Fish shell completions and can preview/clean its own shell integration.</td><td>Native desktop UI, no shell profile management.</td><td><b>Not applicable</b> unless FilePorter later ships a first-class CLI. Never write into a shell profile as part of the desktop product.</td></tr>
+      <tr><td>Launchers / agent skills</td><td>Optional Raycast/Alfred launchers and agent plugins teach explicit consent and dry-run-first cleanup.</td><td>Native UI with typed Tauri API and backend capability detection.</td><td><b>Borrow:</b> visible consent, useful entry points, explainable recommendations. An optional agent integration must call the same typed preview/apply flow and must never execute arbitrary cleanup from natural language.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>What makes Mole feel complete—and how FilePorter can improve beyond it</h3>
+  <div class="two">
+    <div>
+      <h3>1. Tell the user what the number means</h3>
+      <p>Mole distinguishes measured, partial, unavailable and estimated results, uses bounded scans, and says when a scan was incomplete. FilePorter should carry that through every surface: total logical size vs allocated bytes, scan coverage, last refresh, protected/cloud skips, and confidence that space is actually reclaimable. Never show “X GB saved” when the value is only file length or a cache estimate.</p>
+      <p><b>Project action:</b> add a measurement/provenance type to storage and opportunity DTOs; show “measured”, “estimate” or “not available” beside totals; use one calculation for Overview, Clean up and History.</p>
+    </div>
+    <div>
+      <h3>2. Make scope and overlap visible</h3>
+      <p>Storage roots can overlap (home and Library), mounted volumes can be slow, and cache candidates may be nested. Mole's overview deliberately controls these cases. FilePorter should show the selected scan roots and their volume, collapse overlapping roots, flag mounted/cloud locations, and ensure child insights are not added on top of their parent.</p>
+      <p><b>Project action:</b> present an explicit “What was scanned / skipped” disclosure with reason and a rescan action. Keep user-selected scope, whole-volume storage accounting and indexed files as separate concepts.</p>
+    </div>
+    <div>
+      <h3>3. Turn scan results into safe, reversible decisions</h3>
+      <p>Mole is strong at finding candidates; FilePorter can improve the delivery by making the last mile safer: one selection, one preview, stale-state recheck, apply to Trash, per-item outcome, then undo. That is already our core architecture, so specialized storage findings should become another plan kind rather than a destructive side path.</p>
+      <p><b>Project action:</b> share one selection basket across Large, Duplicates, Suggestions, Rebuildable and Storage insights; show “why this is suggested”, “what will happen”, “what stays”, and “undo until…” before apply.</p>
+    </div>
+    <div>
+      <h3>4. Make each workflow feel like the same product</h3>
+      <p>Mole reuses clear section summaries, bounded progress, safety rules, and understandable outcomes across multiple commands. FilePorter already has progress events, error DTOs, operation history, keyboard-accessible React components and seven themes. Apply the same interaction language to scans, cleanup plans, transfers and settings: consistent progress, pause/cancel where safe, success/partial/failed states, and a next step.</p>
+      <p><b>Project action:</b> create shared UI patterns for job status, itemized results, empty/error/permission states and confirmation; use the backend event stream as the authoritative job state.</p>
+    </div>
+    <div>
+      <h3>5. Let sharing benefit from storage intelligence</h3>
+      <p>FilePorter's second core promise is nearby-device transfer, not only cleanup. A storage-aware transfer can check destination availability before sending, estimate whether the selection fits, show live speed/ETA and report “receiver is low on space” before acceptance. Mole's live status and FilePorter's existing transfer progress are inspiration here; no broad system dashboard is needed.</p>
+      <p><b>Project action:</b> add an opt-in receiver capacity preflight and an actionable disk-full recovery path, while retaining receiver approval, integrity verification and resumability.</p>
+    </div>
+    <div>
+      <h3>6. Keep OS-specific powers honest</h3>
+      <p>Mole's main repository is macOS-oriented and its branches/features differ. FilePorter promises macOS and Windows. Each capability should state supported platform, permission requirement, fallback, and known measurement limits. Do not disguise “unsupported” as zero or silently open cloud placeholders.</p>
+      <p><b>Project action:</b> extend <code>platform_capabilities()</code> with granular storage/preview capabilities only when needed; test platform adapters separately and render an explicit unavailable state.</p>
+    </div>
+  </div>
+
+  <h3>Whole-project opportunities by priority</h3>
+  <div class="tw"><table>
+    <thead><tr><th>Priority</th><th>Project improvement</th><th>Where it lands</th><th>Success measure</th></tr></thead>
+    <tbody>
+      <tr><td><span class="pill p0">P0</span> Trust</td><td>Unify honest storage metrics: allocated vs logical size, clone/hardlink handling, coverage/unknown state, no cloud materialization, no overlapping totals.</td><td><code>fp-fs</code>, <code>fp-core</code>, storage contracts, Overview and Clean up</td><td>Fixture and integration cases for sparse files, links, clones, skipped paths and nested roots; Overview total agrees with detail rows.</td></tr>
+      <tr><td><span class="pill p0">P0</span> Delivery</td><td>Standardize job progress/results and explain partial success, permission denial, cancellation and retries consistently.</td><td>Scan/operation/transfer events, shared React job components and error messages</td><td>Every long action has a terminal state and next step; cancellation never looks like success.</td></tr>
+      <tr><td><span class="pill p1">P1</span> Discovery</td><td>Add the storage map, focused installer filter, expanded rebuildable explanations and opt-in known-cache insights, all under explicit scan scope and normal plans.</td><td>Storage commands/DTOs, existing suggestions and organize plans, Overview/Clean up</td><td>Each candidate states path, reason, bytes, certainty, safety and expected action; no candidate can bypass plan validation.</td></tr>
+      <tr><td><span class="pill p1">P1</span> Sharing</td><td>Preflight receiver disk capacity and improve live speed/ETA/low-space recovery without weakening paired-device trust or integrity checks.</td><td><code>fp-net</code> transfer protocol, typed events, Transfers UI</td><td>Insufficient capacity is known before file write; progress and terminal result agree on both peers.</td></tr>
+      <tr><td><span class="pill">P2</span> Polish</td><td>Unify history filters and itemized outcome language; add “why” explanations, scan coverage disclosure, and configurable, understandable keep/exclusion controls.</td><td>Existing history, settings, plans, React shared components</td><td>Users can answer what changed, what did not, what was estimated, and how to undo without consulting logs.</td></tr>
+      <tr><td><span class="pill">Separate scope</span></td><td>Native app uninstall, system optimization, privileged maintenance, Touch ID/PAM changes, architecture thinning, shell profile editing, general CPU/process monitor.</td><td>Do not add to current product; reconsider only with explicit product/security/legal decision.</td><td>No file organizer action unexpectedly modifies system services, installed apps or authentication configuration.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>Suggested implementation sequence</h3>
+  <ol>
+    <li><b>Close correctness gaps first:</b> cloud-safe scanning, truthful byte accounting and complete/partial/unavailable reporting. These are prerequisites for trustworthy savings numbers.</li>
+    <li><b>Unify the user experience:</b> shared progress/partial-result patterns; show scan scope and protected folders; ensure every proposed mutation uses the existing plan, stale check, Trash, journal and undo path.</li>
+    <li><b>Build a coherent storage surface:</b> volumes and Finder-consistent capacity, hidden-space insights with explicit permissions, project/installer candidates, and an explanation of how each amount is measured.</li>
+    <li><b>Connect storage to transfers:</b> destination-capacity preflight and clearer transfer throughput/ETA/recovery, preserving pair approval, TLS identity checks, file integrity and resume behavior.</li>
+    <li><b>Polish based on user evidence:</b> improve history summaries and keep rules; defer app uninstall, system optimization and optional agent integrations until validated demand and a separate safety review.</li>
+  </ol>
+  <p class="note"><b>Product thesis:</b> Mole shows that users value deep discovery, but FilePorter's differentiator should be <em>deep insight plus safe, local, reversible action plus nearby sharing</em>. The goal is not to become a system optimizer; it is to make the file decisions FilePorter already owns more complete, more trustworthy and easier to finish.</p>
+</div>
+</section>
+
+<section class="band grey" id="transfer-speed">
+<div class="wrap">
+  <p class="meta">Additional user observation · 16 Dec 2026 · FilePorter transfer path reviewed in the current backend/frontend worktrees</p>
+  <h2>Nearby sharing: investigate the ~25 MB/s ceiling</h2>
+  <p>The reported observation is about <b>25 MB/s between two devices over 5 GHz Wi-Fi</b>, with both devices in normal (not battery-saver) mode. That is approximately <b>200 Mbit/s</b>. It is a useful symptom, but it does not by itself prove a FilePorter bottleneck: “5 GHz” identifies the Wi-Fi band, not the negotiated link rate or achievable application throughput.</p>
+
+  <h3>What the current implementation tells us</h3>
+  <ul>
+    <li>Transfers use one TCP connection wrapped in TLS, and the sender streams the file in <b>256 KiB chunks</b>. Each chunk is BLAKE3-hashed and sent as a length-prefixed protocol frame; the wire writer flushes each frame. The receiver writes and hashes the chunk as it arrives, verifies the full-file hash, then batches durable flushes for completed files.</li>
+    <li>There is an upload speed limit in Settings. <code>bandwidthLimitKbps: 0</code> means unlimited; the UI expresses a non-zero limit in MB/s. A setting of 25 MB/s would intentionally cap the sender close to the observed rate, so check the sending device's saved setting first.</li>
+    <li><b>Stay awake during transfers</b> is enabled by default where supported, but it prevents idle sleep only. It does not raise CPU, Wi-Fi, or storage performance. Normal battery mode also does not guarantee that the Wi-Fi link, thermals, or disk are unconstrained.</li>
+    <li>The backend's release-mode two-node benchmark over <b>localhost</b> reports roughly 500 MB/s for one 1 GB file on an M1. That shows the protocol can be much faster than 25 MB/s in that specific local setup; it is <b>not</b> a LAN/Wi-Fi benchmark and cannot establish the cause on these devices. See <code>docs/PERFORMANCE.md</code>.</li>
+  </ul>
+  <p class="note"><b>Current assessment:</b> the number is plausible for real Wi-Fi throughput and is not enough evidence to promise a fixed faster rate. First exclude the configured cap and measure the actual network and disk ceilings; then optimize only the component the measurements identify.</p>
+
+  <h3>How to isolate the bottleneck</h3>
+  <div class="tw"><table>
+    <thead><tr><th>Check</th><th>What to do</th><th>What it distinguishes</th></tr></thead>
+    <tbody>
+      <tr><td>Speed limit</td><td>On the sending device, inspect Settings → Sharing → Upload speed limit. Leave it empty for no cap; save the setting and repeat the same transfer.</td><td>A configured 25 MB/s limit from a network or implementation ceiling. FilePorter stores this limit in kilobits/s; 25 MB/s is about 200,000 kbps.</td></tr>
+      <tr><td>Comparable workload</td><td>Send one large file (e.g. 1–5 GB) and separately a folder containing many small files. Repeat each a few times with the same source and destination.</td><td>Large-file throughput vs per-file metadata, directory creation, and durability costs. A many-small-files slowdown is expected to behave differently.</td></tr>
+      <tr><td>Network path</td><td>Confirm both devices are on the same 5 GHz access point and subnet, with no guest-network/client isolation or mesh/repeater backhaul in the path. Check each device's negotiated Wi-Fi link rate and signal quality in the OS/router diagnostics.</td><td>Wi-Fi rate, interference, channel width, spatial streams, distance, and mesh backhaul. A router's 2.5 GbE port or WAN rating does not mean a Wi-Fi client is transferring at that rate.</td></tr>
+      <tr><td>Independent network baseline</td><td>For engineering diagnosis, measure throughput between the same two devices on the same network with a controlled network test, then compare a wired Ethernet run if available.</td><td>Whether the network alone can sustain more than the FilePorter result. Keep this as a test setup, not a requirement for end users.</td></tr>
+      <tr><td>Storage and workload</td><td>Check whether either endpoint is writing to a slow external disk, nearly full volume, or a destination scanned by antivirus/indexing. Compare internal SSDs where possible.</td><td>Receiver write speed, source read speed, background disk work, and file-count overhead.</td></tr>
+      <tr><td>Power and thermals</td><td>Repeat once while plugged into power with both devices cool, and record OS power/thermal status. Do not treat “battery saver off” as proof that no power or thermal limits apply.</td><td>Power-management or thermal throttling; whether battery state changes the result.</td></tr>
+    </tbody>
+  </table></div>
+
+  <h3>FilePorter improvements to make this diagnosable—and then faster</h3>
+  <ol>
+    <li><b>Make the cap unmistakable:</b> label it “Maximum upload speed”, show the active cap on the send progress view when set, and provide a direct link to the setting. Add a focused test that 0 is unlimited and non-zero MB/s converts to the intended bit rate.</li>
+    <li><b>Measure end-to-end, not just protocol speed:</b> add repeatable release benchmarks for large files and many-small-file batches on localhost and real LAN, with macOS and Windows receivers, Wi-Fi and wired runs, and representative disk types. Report median and variance, both endpoints' CPU/disk use, and effective Mbps/MB/s.</li>
+    <li><b>Expose useful diagnostics with consent:</b> record transfer duration, bytes, smoothed rate, retry/resume events, file count and error category. Offer a user-initiated diagnostics export that excludes file names, paths, and content. Avoid claiming Wi-Fi signal/link speed unless a supported OS API can report it reliably.</li>
+    <li><b>Use measurements to tune the transport:</b> benchmark larger chunks and buffered/batched frame writes against the current 256 KiB + per-frame flush behavior. Keep the current bounded memory use, cancellation responsiveness, heartbeat, BLAKE3 integrity check, and partial-file resume guarantees. Do not add parallel streams or weaken flush/verification rules without a demonstrated gain and failure tests.</li>
+    <li><b>Complete the transfer UX:</b> show a stable rolling rate and ETA, make “waiting for approval”, “reconnecting”, and “verifying” distinct from active payload speed, and include receiver disk-space preflight. If the measured network ceiling is 25 MB/s, present it as a clear observed rate rather than a failed transfer.</li>
+  </ol>
+  <p><b>Acceptance criteria for an optimization:</b> reproduce the baseline on the same hardware/network; demonstrate a statistically repeatable improvement on a large-file LAN transfer; show no regression in many-small-file runs, memory bounds, cancellation, resume, integrity verification, or either platform; and ensure the UI speed cap remains respected. Do not set an arbitrary “expected 5 GHz speed” threshold—the available throughput depends on the radio, channel, signal, network path and endpoint hardware.</p>
+  <p class="meta">Relevant implementation: <code>crates/fp-net/src/wire.rs</code> (frame and chunk size), <code>crates/fp-net/src/node.rs</code> (send/receive, limiter and progress), <code>crates/fp-core/src/dto/settings.rs</code> (upload cap / keep-awake settings), <code>docs/PERFORMANCE.md</code> (localhost benchmark), and the frontend Sharing settings and transfer progress components.</p>
+</div>
+</section>
+
+<section class="band" id="implementation-status">
+<div class="wrap">
+  <p class="meta">Implementation tracker · Updated 16 Dec 2026 · Work in progress, not the final gap-closure report</p>
+  <h2>Implementation status</h2>
+  <p>Browse the <a href="../api/">Swagger UI API catalog</a> for registered Tauri commands and explicitly planned storage operations. It is documentation-only; FilePorter does not expose an HTTP API.</p>
+  <div class="tw"><table>
+    <thead><tr><th>Area</th><th>Status</th><th>What changed / what remains</th><th>Verification</th></tr></thead>
+    <tbody>
+      <tr><td>Cloud-safe scans</td><td><span class="pill p0">Implemented</span></td><td>On macOS, ancestor scans skip <code>~/Library/CloudStorage</code> and <code>~/Library/Mobile Documents</code>; on Windows, cloud-placeholder directories are pruned using OS attributes. Scanning a granted folder rooted inside a known cloud root remains allowed. Skips use the typed <code>cloud</code> reason, persist in the existing scan summary, and appear as a warning in Scan.</td><td>Cloud-root, explicit-root and scope tests; core/filesystem and Tauri command tests pass.</td></tr>
+      <tr><td>Storage accounting / volumes</td><td><span class="pill p0">Implemented with limits</span></td><td>Scans report filesystem allocation and APFS private bytes separately; exact clone extents are not mapped. macOS, Linux, and Windows enumerate local volumes; APFS snapshot counts are bounded and may be unavailable. The development UI shows available metrics; purgeable byte sizes remain unknown.</td><td>Native storage and store tests, contract fixtures, and desktop IPC tests cover the changed behavior.</td></tr>
+      <tr><td>Insights and cleanup coverage</td><td><span class="pill p0">Development UI / backend implemented with limits</span></td><td>Known locations have bounded measurement and an explicit cache/temp allowlist. Development Storage shows per-location results and full Trash-backed previews; apply retains grants, revalidation, History and undo. Backups, archives, simulator devices, application data and diagnostics remain measurement-only. Production stays gated; broader coverage, progress and caching remain open.</td><td>Focused measurement, cleanup, frontend rendering and contract tests cover the relevant paths.</td></tr>
+      <tr><td>Rescan and history</td><td><span class="pill">Partially implemented</span></td><td>Scans become stale after restart, when monitoring is unavailable or stops, and when nested roots change; already-open views may need a refresh. History pruning preserves item counts, and <code>LifetimeTotals.bytesFreed</code> is <code>null</code> rather than misrepresenting Trash sizes as freed space. Incremental subtree reuse, storage health and operation-attributable freed-byte measurement remain open.</td><td>Store, restart and watcher tests, contract fixtures, serial History/undo integration tests and cleanup tests pass.</td></tr>
+      <tr><td>Transfer throughput</td><td><span class="pill">Investigating</span></td><td>The ~25 MB/s Wi-Fi observation is documented with settings/network/disk diagnostics; localhost benchmark workloads and upload-cap controls are clearer. A safe explicit peer/bind path is still needed for a real LAN run, so no transport tuning is justified yet.</td><td>Two-node localhost tests pass; no end-to-end Wi-Fi throughput has been measured.</td></tr>
+    </tbody>
+  </table></div>
+  <p class="note"><b>Validation (16 Dec):</b> Core and store unit tests, contract fixtures, scan restart tests, all 46 serial organization integration tests and 10 focused insight-cleanup tests pass. Linux and Windows filesystem code was cross-compiled but not exercised on native systems. Organization-suite validation should remain serialized because <code>partial_undo_puts_back_chosen_files_and_their_replaced_copies</code> is intermittent under parallel runs. API catalog consistency and Rust formatting pass. Frontend focused tests, all 24 development-browser checks and a Vite production bundle pass. The full frontend build remains blocked by existing contract mismatches (<code>DuplicatesCheckStatus</code>, <code>UpdateInfo</code>, and <code>Plan.skippedOnlineOnly</code>).</p>
+  <p><b>This is not the final report.</b> Desktop development builds include the Storage and preview UI, but production release, storage-health/Finder parity, purgeable byte sizes, exact clone extent accounting, incremental rescans, and throughput validation remain open.</p>
+</div>
+</section>
+
+<footer class="band">
+<div class="wrap">
+  <p>Sources: <a href="https://github.com/tw93/Mole/tree/5331f3a">Mole repository at 5331f3a</a> (GPL-3.0), researched for product comparison only: <code>README.md</code>; <code>cmd/analyze/</code>; <code>cmd/status/</code>; <code>bin/</code>; <code>lib/clean/</code>; <code>lib/uninstall/</code>; <code>lib/optimize/</code>; <code>lib/manage/</code>; <code>plugins/</code>; <code>skills/</code>. FilePorter: <code>crates/fp-fs/</code>, <code>crates/fp-organize/</code>, <code>crates/fp-net/</code>, <code>crates/fp-core/src/dto/</code>, <code>src-tauri/src/commands/</code>, <code>docs/contracts/commands.md</code>, <code>docs/contracts/CHANGELOG.md</code>, <code>docs/PERFORMANCE.md</code>, and the current frontend in <code>../FilePorter-Frontend/</code>.</p>
+</div>
+</footer>
+</body>
+</html>

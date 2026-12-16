@@ -96,6 +96,7 @@ pub async fn files_scan<R: Runtime>(
     req: ScanRequest,
 ) -> AppResult<ScanStarted> {
     let store = state.store.clone();
+    let watch = state.watch.clone();
     let (folder, scan_id, operation_id) = blocking(move || {
         let folder = store
             .folder_get(&req.folder_id)?
@@ -111,7 +112,7 @@ pub async fn files_scan<R: Runtime>(
         }
         let scan_id = ids::new_id(ids::SCAN);
         let operation_id = ids::new_id(ids::OPERATION);
-        store.scan_create(&scan_id, &operation_id, &folder.id, req.include_hidden)?;
+        watch.create_scan(&scan_id, &operation_id, &folder.id, req.include_hidden)?;
         let classifier = scan_service::classifier(&store);
         Ok((
             (folder, req.include_hidden, classifier),

@@ -1145,6 +1145,7 @@ dependencies = [
  "image",
  "libc",
  "objc2-foundation",
+ "plist",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

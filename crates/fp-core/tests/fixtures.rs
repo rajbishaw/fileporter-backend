@@ -127,6 +127,11 @@ fn command_fixtures_match_dtos() {
     // app & settings
     check_command::<NoArgs, PingResponse>("app_ping", &mut s);
     check_command::<NoArgs, Capabilities>("platform_capabilities", &mut s);
+    check_command::<NoArgs, VolumeStorageSummary>("storage_volumes", &mut s);
+    check_command::<NoArgs, SpaceInsightsSummary>("space_insights", &mut s);
+    check_command::<SpaceInsightsPreviewRequest, Plan>("space_insights_preview", &mut s);
+    check_command::<NoArgs, ComputerAccessStatus>("computer_access_status", &mut s);
+    check_command::<OpenPrivacySettingsRequest, ()>("open_privacy_settings", &mut s);
     check_command::<NoArgs, Settings>("settings_get", &mut s);
     check_command::<SettingsPatch, Settings>("settings_set", &mut s);
     check_command::<CancelRequest, ()>("operation_cancel", &mut s);

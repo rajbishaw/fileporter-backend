@@ -9,12 +9,44 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 |---|---|---|---|---|
 | `app_ping` | — | `PingResponse` | — | ✅ |
 | `platform_capabilities` | — | `Capabilities` | — | ✅ |
+| `storage_volumes` | — | `VolumeStorageSummary` (live local volumes, independent of grants) | `E_INTERNAL` | ✅ |
+| `space_insights` | — | `SpaceInsightsSummary` (bounded read-only measurements from a fixed per-OS catalog) | — | ✅ |
+| `space_insights_preview` | `SpaceInsightsPreviewRequest { ids }` | `Plan` | `E_INVALID_INPUT`, `E_PATH_NOT_FOUND`, `E_PERMISSION_DENIED`, `E_PATH_NOT_ALLOWED`, `E_PLAN_STALE` | ✅ |
+| `computer_access_status` | — | `ComputerAccessStatus` (best-effort protected-folder checks; `notApplicable` elsewhere) | `E_INTERNAL` | ✅ |
+| `open_privacy_settings` | `OpenPrivacySettingsRequest { pane: "filesAndFolders" \| "fullDiskAccess" }` | `null` | `E_INTERNAL`, `E_PERMISSION_DENIED`, `E_PATH_NOT_FOUND`, `E_INVALID_INPUT` (non-macOS) | ✅ |
 | `settings_get` | — | `Settings` | `E_INTERNAL` | ✅ |
 | `settings_set` | `SettingsPatch` (only fields to change) | `Settings` (full, updated) | `E_INVALID_INPUT` | ✅ |
 | `operation_cancel` | `CancelRequest { operationId }` | `null` | — (idempotent) | ✅ |
 | `dev_simulate_job` | `SimulateJobRequest { steps, stepMs?, failAt? }` | `JobStarted` | `E_INVALID_INPUT`; `E_NOT_FOUND` in release builds | ✅ debug only |
 
 `dev_simulate_job` starts a fake job that emits `op://progress` and `op://completed` (with a `partial` status and `E_FILE_IN_USE` if `failAt` is set). Use it to build progress bars, cancel buttons and partial-failure banners before the real features exist.
+
+`storage_volumes` enumerates mounted local disk-backed volumes on macOS and Linux, and fixed or removable drives on Windows; network and synthetic filesystems are excluded. Linux read-only mounts and macOS mounts marked hidden are omitted; the read-only macOS startup volume is retained. Other platforms return `{ "supported": false, "volumes": [] }`. Values are live and may change or be `null` if unavailable. `freeBytes` includes reserved blocks; `availableBytes` is the filesystem's user-available capacity, not a guarantee that the mount accepts writes. On macOS, `importantUsageAvailableBytes` is Foundation's separate estimate of capacity for important resources. `snapshotCount` and `purgeableSnapshotCount` are APFS snapshot counts from `diskutil`'s structured output; they are null for non-APFS or when that query fails or exceeds the shared three-second snapshot-query budget. `purgeableBytes` remains null because the public snapshot listing does not expose a reliable per-snapshot byte size. Volumes can share capacity (for example APFS volumes or Linux subvolumes), so do not sum them. This call does not grant access to files.
+
+`ScanSummary.allocatedBytes` sums filesystem-reported allocation, deduplicating hard links but not APFS clone identities. Exact full clones and partially shared extents may be counted more than once, so this is not a guaranteed upper bound on physical space used. `ScanSummary.privateBytes` is the filesystem-reported lower-bound estimate of bytes exclusively owned by scanned files (currently available on supported APFS volumes). Display these separately, not as a guaranteed range or exact reclaimable total; missing values remain unknown.
+
+`space_insights` measures only fixed cache, developer-data, crash-report, and backup locations for the current OS. It does not accept paths and does not read file contents or follow symlinks. Measurements stop at the five-second call budget, 50,000 entries per location, or depth 64; partial, unavailable, and not-measured rows are explicit. Skipped cloud placeholders also make a measurement partial. Unix reports allocated bytes and deduplicates hard links within each location; Windows reports logical bytes. This measurement command is read-only; see `space_insights_preview` for restricted cleanup previews.
+
+`space_insights_preview` accepts distinct cleanup-eligible catalog IDs, never paths. Initially eligible IDs are macOS `user-caches`, `xcode-derived-data`, `xcode-documentation-cache`, and `simulator-caches`; Windows `user-temp` and `directx-shader-cache`; Linux `user-caches` and `legacy-thumbnail-cache`. Backups, archives, simulator devices, application data, and diagnostic reports remain measurement-only; selecting one returns `E_PATH_NOT_ALLOWED`, including when mixed with an eligible ID. Grant and complete a scan of one folder covering every selected location first. The plan includes only eligible scanned files in those locations, not whole folders; hidden, skipped, newly added, symlink and cloud-placeholder files may be omitted. Scan settings and results therefore affect coverage, and plan sizes are logical bytes rather than the measured allocated bytes or a guarantee of recovered space. A selection with no eligible files or more than 10,000 files is rejected; unavailable locations, overlapping selections, stale files, and missing grants produce errors. Inspect the entire plan, including pages from `plan_actions`, before applying. Preview only saves a plan; `operation_apply` moves its files to Trash with normal duplicate-keeper checks, History and undo (automatic undo depends on whether the platform reports Trash locations). Insight plans created under earlier cleanup rules become stale.
+
+## Changed in 0.14.0
+
+- **BREAKING:** `LifetimeTotals.bytesFreed` is a nullable number. `null` means actual reclaimed bytes are unavailable, not zero. Moving a file to Trash does not establish that physical space was freed.
+- Completed scan results are marked stale when the app starts after watcher downtime. Scans are also marked stale when their folder is unmonitored or monitoring fails, and nested changes invalidate ancestor scans. A stale result with `changedSinceScan: 0` has unknown changes, not necessarily zero changes or confirmed changes. Open views may need a refresh after monitoring stops.
+- Pruning History preserves the same item counts as the unpruned journal.
+
+## Changed in 0.13.0
+
+- Scan allocation totals deduplicate hard links but not clone identities; exact clones may count more than once.
+
+## Added in 0.12.0
+
+- Add APFS `VolumeStorage.snapshotCount` and `purgeableSnapshotCount` using structured `diskutil` output.
+- Clarify that `privateBytes` is a lower bound while `allocatedBytes` sums filesystem-reported allocation and is not guaranteed to be an upper bound when clone extents are shared.
+
+## Added in 0.11.0
+
+- Add `space_insights_preview`, a user-selected cleanup plan restricted to cache/temp insight IDs. It requires a granted, completed scan; apply uses Trash and the existing History/undo path.
 
 ## Folders & scanning
 
@@ -37,8 +69,10 @@ Request and response types are in [`/bindings`](../../bindings), and examples fo
 - **Hidden items:** names starting with `.`, and items with the OS hidden flag, are skipped unless `includeHidden` is set. Skipping a hidden folder skips everything inside it.
 - **Never entered:** macOS packages (`.app`, `.photoslibrary`, `.fcpbundle`, …), even with `includeHidden`. Reorganising their contents would break them.
 - **Cloud placeholders** (iCloud "dataless" files and `.name.icloud` stubs, OneDrive/Dropbox online-only files) are listed with `isPlaceholder: true` and are never opened. Stubs show the real file name and `sizeBytes: 0`.
+- **Storage sizes:** `sizeBytes` is the logical file length. `ScanSummary.allocatedBytes` sums filesystem-reported allocations, counting hard-linked inodes once but not deduplicating APFS clone identities; exact full clones and partial shared extents may be counted more than once. It is not a guaranteed upper bound on physical usage. `ScanSummary.privateBytes`, when available on APFS, is a lower-bound estimate of exclusive bytes; it is absent if metadata or complete hard-link coverage is unavailable. Display the metrics separately, not as a guaranteed range or exact reclaimable total.
 - **File thumbnails:** `files_thumbnail` reads only non-placeholder, non-symlink files in granted folders. JPEG, PNG, GIF and WebP images up to 20 MiB are decoded with resource limits and reduced to a 512px PNG. On macOS, Quick Look also supplies previews for supported videos, PDFs, Office documents, HEIC and TIFF files up to 2 GiB. Unsupported formats and platforms return `null`.
 - **Unreadable entries** and names that aren't valid Unicode are skipped and counted in `ScanCompleted.skippedEntries`; the scan still succeeds.
+- **Protected, unavailable, or cloud-only paths** are reported in `ScanSummary.skippedProtected` with a relative path and reason (`tcc`, `permission`, `unavailable`, or `cloud`). The list is capped at 50 entries; `skippedProtectedCount` gives the total. macOS TCC denials are identified from the OS permission error and reported without failing the rest of the scan. On macOS, broad ancestor scans prune `~/Library/CloudStorage` and `~/Library/Mobile Documents`; on Windows, cloud-placeholder directories are pruned using their OS attributes. Explicitly scanning a granted folder rooted inside a known cloud root remains allowed. Online-only files are never opened or hashed.
 - **One result set per folder:** when a scan completes, the folder's previous scan results are deleted, so older `scanId`s and `fileId`s return `E_NOT_FOUND`. A cancelled or failed scan keeps nothing and leaves the previous results in place.
 - **Search** (`query`) is a case-insensitive substring match on the file name that ignores Unicode composition (a typed "é" matches macOS's decomposed "é"). `%` and `_` are literal.
 - **Sorting:** `name` (default), `kind`, `size`, `modified` (files without a time go last), `location`. Ties break by name.
@@ -83,7 +117,7 @@ A plan expires 30 minutes after it's created. Applying checks that every file st
 ### Duplicates behaviour (0.5.0)
 
 - **Finding.** `duplicates_find` compares files of the same size: first a BLAKE3 hash of the first 64 KB, then a full hash of those that still match. Empty files, symlinks and cloud placeholders are skipped, and so are files changed since the scan. It is a job (progress phase `hashing`, cancel with `operation_cancel`) but is not listed in History.
-- **Groups.** `duplicates_list` returns pages of groups, most recoverable bytes first. `suggestedKeepId` is the oldest copy (by modified time). `files` lists at most 50 copies (`fileCount` is the real number), suggested keep first and always included; unlisted copies are kept unless their IDs are sent. `recoverableBytes` is size × (copies − 1). `groupId` is stable for the same content.
+- **Groups.** `duplicates_list` returns pages of groups, most recoverable bytes first. `suggestedKeepId` is the oldest copy (by modified time). `files` lists at most 50 copies (`fileCount` is the real number), suggested keep first and always included; unlisted copies are kept unless their IDs are sent. `recoverableBytes` is an estimate based on allocated bytes, hard-link identity, and APFS private bytes when available; external hard links are excluded, and full-clone estimates use only reported private bytes. `groupId` is stable for the same content.
 - **Preview.** `duplicates_preview` with `action: "trash"` plans moves to the Trash / Recycle Bin; `"moveToReview"` moves them to `FilePorter Review/` in the scanned folder (Keep both on name clashes). At least one copy of every group must stay out of `fileIds`, counting unlisted copies. Only the groups of the chosen files are checked.
 - **Apply** also checks that the copies you kept still exist with the same size; otherwise `E_PLAN_STALE`, and nothing changes.
 
@@ -151,4 +185,25 @@ Full request and response details for each command are in [`0.7.0/`](0.7.0), wit
 | `overview_summary`, `rules_reorder`, `rules_suggestions`, `history_prune` | Overview, Rules, History | [tabs](0.7.0/tabs.md) |
 | `suggestions_list`, `suggestions_dismiss`, `suggestions_restore`, `cleanup_preview`, `transfer_items`, `transfer_item_thumbnail`, `history_item_thumbnail` | Assistant, cleanup, previews | [frontend requests](0.7.0/frontend-requests.md) |
 
+`overview_summary.duplicates` uses the same default filters and user exclusions as `duplicates_list`, so its totals match the first page's totals for `latestScan`.
+
 Changed in 0.7.0 (additive): `duplicates_find`, `duplicates_list` (new defaults), `duplicates_preview`, `files_list`, `categorize_preview`, `operation_undo`, `history_list`, `rules_save`, `transfer_accept`, `settings_get`/`settings_set`, `platform_capabilities` and `app_ping`. New events: `folder://changed` and `rule://suggested`. Transfer events gain `reason`, `resumedFromBytes` and `secondsLeft`.
+
+## Added in 0.8.0
+
+- `computer_access_status` reports best-effort access checks for common protected macOS folders. `fullDiskAccess` is `granted` only when every existing probe folder (`~/Library/Mail`, `~/Library/Messages`, `~/Library/Safari`, and `~/Library/Calendars`) is readable, `restricted` when a probe is denied, and `unknown` when no probe can determine the state. This is a filesystem probe, not a query of macOS's private TCC database.
+- `folders_grant` remains the user-mediated way to grant an individual folder. Full Disk Access itself must be granted by the user in System Settings.
+- `open_privacy_settings` opens the macOS Files & Folders or Full Disk Access pane. On other platforms it returns `E_INVALID_INPUT`.
+- `ScanSummary` includes `skippedProtected` (up to 50 relative paths) and `skippedProtectedCount` (the total skipped protected, unavailable, or cloud-only paths).
+- `overview_summary.duplicates` follows the default `duplicates_list` filters and user exclusions.
+
+## Added in 0.9.0
+
+- Add optional `ScanSummary.privateBytes` from APFS clone-mapping metadata for bytes immediately freed if scanned files were deleted.
+- Scan allocation totals deduplicate hard links but may count exact full APFS clones more than once; duplicate recovery uses per-file private bytes where reported. Exact extent maps and purgeable byte sizes remain unavailable.
+- Add `space_insights`, a bounded read-only measurement of fixed known locations; no arbitrary path input or cleanup action is supported.
+
+## Added in 0.10.0
+
+- Enumerate local disk-backed volumes on macOS and Linux and fixed or removable drives on Windows.
+- Add optional macOS `VolumeStorage.importantUsageAvailableBytes`; purgeable byte sizes remain unknown.

@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 /// How long a preview stays valid.
 pub const PLAN_TTL: Duration = Duration::from_secs(30 * 60);
+pub(crate) const INSIGHT_CLEANUP_POLICY_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlanItem {
@@ -61,6 +62,12 @@ pub struct StoredPlan {
     /// What one item is called in summaries: "file" (default) or "folder".
     #[serde(default)]
     pub noun: String,
+    /// Canonical insight locations restricting sources in an insight cleanup.
+    #[serde(default)]
+    pub insight_roots: Vec<PathBuf>,
+    /// Invalidates insight cleanup plans after eligibility rules change.
+    #[serde(default)]
+    pub insight_policy_version: u32,
 }
 
 impl StoredPlan {
@@ -254,6 +261,8 @@ pub(crate) struct Builder {
     pub folder_keepers: Vec<PathBuf>,
     pub extra_scans: Vec<(String, PathBuf)>,
     pub noun: &'static str,
+    pub insight_roots: Vec<PathBuf>,
+    pub insight_policy_version: u32,
 }
 
 impl Builder {
@@ -270,6 +279,8 @@ impl Builder {
             folder_keepers: vec![],
             extra_scans: vec![],
             noun: "file",
+            insight_roots: vec![],
+            insight_policy_version: 0,
         }
     }
 
@@ -474,6 +485,8 @@ impl Builder {
             folder_keepers: self.folder_keepers,
             extra_scans: self.extra_scans,
             noun: self.noun.to_string(),
+            insight_roots: self.insight_roots,
+            insight_policy_version: self.insight_policy_version,
         };
         stored.save(store)?;
         Ok(stored)

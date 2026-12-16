@@ -412,7 +412,12 @@ fn tabs_bench() {
     });
     row("overview_summary", &mut || {
         serde_json::to_value(
-            crate::commands::organize::overview(&store, DeviceCounts::default()).unwrap(),
+            crate::commands::organize::overview(
+                &store,
+                DeviceCounts::default(),
+                &fp_core::dto::DuplicateExclusions::default(),
+            )
+            .unwrap(),
         )
         .unwrap()
     });

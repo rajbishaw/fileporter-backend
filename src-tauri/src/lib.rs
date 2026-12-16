@@ -22,6 +22,11 @@ macro_rules! with_commands {
         $cb!(
             app::app_ping,
             app::platform_capabilities,
+            app::storage_volumes,
+            app::space_insights,
+            organize::space_insights_preview,
+            app::computer_access_status,
+            app::open_privacy_settings,
             app::settings_get,
             app::settings_set,
             app::operation_cancel,

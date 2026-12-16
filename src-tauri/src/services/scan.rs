@@ -110,6 +110,8 @@ pub fn run(store: &Store, sink: &dyn EventSink, job: ScanJob<'_>, token: &Cancel
                 folders: stats.folders,
                 bytes: stats.bytes,
                 skipped: stats.skipped,
+                skipped_protected: stats.skipped_protected.clone(),
+                skipped_protected_count: stats.skipped_protected_count,
             };
             let summary = store
                 .scan_complete(job.scan_id, counts)
@@ -178,10 +180,11 @@ pub fn classifier(store: &Store) -> fp_fs::Classifier {
 /// Scan a granted folder now, on this thread (triggered rules). Emits the
 /// usual scan events and can be cancelled by its operation ID. `Ok(None)`
 /// if a scan of it is already running or this one didn't complete.
-pub fn rescan_blocking(
+pub(super) fn rescan_blocking(
     store: &Store,
     sink: &dyn EventSink,
     jobs: &JobRegistry,
+    watch: &super::watch::Ctx,
     folder_id: &str,
 ) -> Result<Option<String>, AppError> {
     let folder = store
@@ -192,7 +195,7 @@ pub fn rescan_blocking(
     }
     let scan_id = fp_core::ids::new_id(fp_core::ids::SCAN);
     let op = fp_core::ids::new_id(fp_core::ids::OPERATION);
-    store.scan_create(&scan_id, &op, folder_id, false)?;
+    watch.create_scan(&scan_id, &op, folder_id, false)?;
     let token = jobs.start(&op);
     run(
         store,

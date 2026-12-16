@@ -1,0 +1,29 @@
+{
+  "command": "computer_access_status",
+  "cases": [
+    {
+      "name": "not_applicable",
+      "response": {
+        "fullDiskAccess": "notApplicable",
+        "protectedFolders": []
+      }
+    },
+    {
+      "name": "restricted",
+      "response": {
+        "fullDiskAccess": "restricted",
+        "protectedFolders": [
+          { "path": "Documents", "status": "restricted" },
+          { "path": "Desktop", "status": "accessible" }
+        ]
+      }
+    },
+    {
+      "name": "unknown",
+      "response": {
+        "fullDiskAccess": "unknown",
+        "protectedFolders": []
+      }
+    }
+  ]
+}

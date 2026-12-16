@@ -50,9 +50,69 @@ fn lexically_inside(p: &Path, roots: &[PathBuf]) -> bool {
         && roots.iter().any(|r| p.starts_with(r))
 }
 
+fn legacy_regenerable_plan(sp: &StoredPlan) -> bool {
+    sp.plan.kind == PlanKind::Duplicates
+        && (sp.plan.title.ends_with(" dependency folder to Trash")
+            || sp.plan.title.ends_with(" dependency folders to Trash"))
+        && !sp.keepers.iter().any(|(_, size)| *size == u64::MAX)
+}
+
+fn check_insight_item(store: &Store, sp: &StoredPlan, it: &PlanItem) -> Result<(), AppError> {
+    if sp.insight_policy_version != crate::plan::INSIGHT_CLEANUP_POLICY_VERSION {
+        return Err(AppError::new(
+            ErrorCode::PlanStale,
+            "Insight cleanup rules changed. Preview again.",
+        ));
+    }
+    let source = std::fs::canonicalize(&it.src).map_err(|_| {
+        AppError::new(
+            ErrorCode::PlanStale,
+            "A scanned file changed. Preview again.",
+        )
+    })?;
+    let mut granted = false;
+    for id in &sp.folder_ids {
+        if let Some(folder) = store.folder_get(id)? {
+            if std::fs::canonicalize(folder.path).is_ok_and(|root| source.starts_with(root)) {
+                granted = true;
+            }
+        }
+    }
+    if !granted || source != it.src || !sp.insight_roots.iter().any(|root| source.starts_with(root))
+    {
+        return Err(AppError::new(
+            ErrorCode::PathNotAllowed,
+            "A file in this plan is outside the selected location or its grant.",
+        ));
+    }
+    if !std::fs::symlink_metadata(&it.src).is_ok_and(|m| {
+        m.is_file() && m.len() == it.size && (it.mtime.is_none() || mtime_of(&it.src) == it.mtime)
+    }) {
+        return Err(AppError::new(
+            ErrorCode::PlanStale,
+            "A scanned file changed. Preview again.",
+        ));
+    }
+    Ok(())
+}
+
 /// Everything that must hold before the first change: replace confirmed,
 /// folders still granted and present, every file unchanged since preview.
 pub fn check_ready(store: &Store, sp: &StoredPlan, confirm_replace: bool) -> Result<(), AppError> {
+    if !sp.insight_roots.is_empty()
+        && sp.insight_policy_version != crate::plan::INSIGHT_CLEANUP_POLICY_VERSION
+    {
+        return Err(AppError::new(
+            ErrorCode::PlanStale,
+            "Insight cleanup rules changed. Preview again.",
+        ));
+    }
+    if legacy_regenerable_plan(sp) {
+        return Err(AppError::new(
+            ErrorCode::PlanStale,
+            "This folder preview predates the current safety checks. Preview again.",
+        ));
+    }
     if sp.plan.needs_replace_confirmation && !confirm_replace {
         return Err(AppError::invalid_input(
             "Some existing files would be replaced. Confirm that they'll be moved to the Trash, or preview again with Keep both.",
@@ -108,15 +168,39 @@ pub fn check_ready(store: &Store, sp: &StoredPlan, confirm_replace: bool) -> Res
         // Paths were built from canonical roots; refuse anything that drifted.
         let src_ok =
             std::fs::canonicalize(&it.src).is_ok_and(|c| roots.iter().any(|r| c.starts_with(r)));
+        let insight_ok = sp.insight_roots.is_empty()
+            || std::fs::canonicalize(&it.src)
+                .is_ok_and(|c| c == it.src && sp.insight_roots.iter().any(|r| c.starts_with(r)));
         let dst_ok = it.dst.as_ref().is_none_or(|d| lexically_inside(d, &roots));
-        if !src_ok || !dst_ok {
+        if !src_ok || !insight_ok || !dst_ok {
             return Err(AppError::new(
                 ErrorCode::PathNotAllowed,
                 "A file in this plan is outside the folders FilePorter may change.",
             ));
         }
     }
+    let regenerable = if sp.keepers.iter().any(|(_, size)| *size == u64::MAX) {
+        sp.scan_id
+            .as_deref()
+            .and_then(|id| crate::cleanup::regenerable_list(store, id).ok())
+    } else {
+        None
+    };
     for (path, size) in &sp.keepers {
+        if *size == u64::MAX {
+            if !regenerable.as_ref().is_some_and(|list| {
+                list.items.iter().any(|item| {
+                    Path::new(&item.path) == path
+                        && sp
+                            .items
+                            .iter()
+                            .any(|planned| planned.src == *path && planned.size == item.size_bytes)
+                })
+            }) {
+                changed += 1;
+            }
+            continue;
+        }
         if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == *size) {
             changed += 1;
         }
@@ -608,7 +692,52 @@ pub fn apply(env: &Env<'_>, op: &str, sp: &StoredPlan, token: &CancellationToken
             break;
         }
         prog.emit(env, op, phase_for(it.action), i as u32, bytes, i == 0);
-        match run_item(env, op, &mut seq, it) {
+        let is_regenerable = sp
+            .keepers
+            .iter()
+            .any(|(path, size)| *size == u64::MAX && *path == it.src);
+        let still_safe = !legacy_regenerable_plan(sp)
+            && (!is_regenerable
+                || sp
+                    .scan_id
+                    .as_deref()
+                    .and_then(|id| crate::cleanup::regenerable_list(env.store, id).ok())
+                    .is_some_and(|list| {
+                        list.items.iter().any(|item| {
+                            Path::new(&item.path) == it.src && item.size_bytes == it.size
+                        })
+                    }));
+        let insight_check = if sp.insight_roots.is_empty() {
+            Ok(())
+        } else {
+            check_insight_item(env.store, sp, it)
+        };
+        let step = if still_safe && insight_check.is_ok() {
+            run_item(env, op, &mut seq, it)
+        } else {
+            let err = insight_check.err().unwrap_or_else(|| {
+                AppError::new(
+                    ErrorCode::PlanStale,
+                    "The folder changed or is in use. Preview again.",
+                )
+            });
+            let row = JournalRow {
+                seq,
+                action: it.action,
+                src: it.src.to_string_lossy().into_owned(),
+                dst: None,
+                size: it.size,
+                mtime: None,
+                status: ItemOutcome::Failed,
+                error_code: Some(err.code.as_str().into()),
+            };
+            seq += 1;
+            match env.store.journal_begin(op, &row) {
+                Ok(()) => Step::Failed(err),
+                Err(e) => Step::Failed(e.into()),
+            }
+        };
+        match step {
             Step::Done(to) => {
                 c.succeeded += 1;
                 bytes += it.size;

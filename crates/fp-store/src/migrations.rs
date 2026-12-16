@@ -15,6 +15,9 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0009_project_aware_duplicates.sql"),
     include_str!("../migrations/0010_tabs.sql"),
     include_str!("../migrations/0011_frontend_requests.sql"),
+    include_str!("../migrations/0012_scan_protected_paths.sql"),
+    include_str!("../migrations/0013_file_allocations.sql"),
+    include_str!("../migrations/0014_apfs_clone_accounting.sql"),
 ];
 
 pub const LATEST: i64 = MIGRATIONS.len() as i64;

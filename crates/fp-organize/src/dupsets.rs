@@ -9,7 +9,8 @@ use std::path::PathBuf;
 
 use fp_core::dto::{CopyContext, DuplicateExclusions, DuplicateScope};
 use fp_core::AppError;
-use fp_store::dupes::{folder_set_key, DupGroupRow, DupMember, FolderSetRow, ALL_SET};
+use fp_store::dupes::{folder_set_key, DupFileRow, DupGroupRow, DupMember, FolderSetRow, ALL_SET};
+use fp_store::files::FileRecord;
 use fp_store::scans::ScanRecord;
 use fp_store::Store;
 
@@ -20,7 +21,7 @@ use crate::context::{
 use crate::plan::completed_scan;
 
 /// Bump when the way groups are built changes, so stored sets are rebuilt.
-const VERSION: &str = "groups-v1";
+const VERSION: &str = "groups-v2-hardlink-recovery";
 const FOLDERS_VERSION: &str = "folders-v1";
 
 /// The scans one set compares.
@@ -134,6 +135,25 @@ fn build_groups(
 ) -> Result<(), AppError> {
     let t = std::time::Instant::now();
     let rows = store.dup_file_rows(&spec.scan_ids())?;
+    let mut records = HashMap::with_capacity(rows.len());
+    let mut ids_by_scan: HashMap<&str, Vec<String>> = HashMap::new();
+    for row in &rows {
+        ids_by_scan
+            .entry(&row.scan_id)
+            .or_default()
+            .push(row.file_id.clone());
+    }
+    for (scan, _) in &spec.scans {
+        if let Some(ids) = ids_by_scan.get(scan.id.as_str()) {
+            for record in store
+                .files_get_in_scan(&scan.id, ids)?
+                .into_iter()
+                .flatten()
+            {
+                records.insert(record.item.id.clone(), record);
+            }
+        }
+    }
     let excluder = Excluder::new(ex);
     let kept = if rows.is_empty() {
         HashSet::new()
@@ -189,12 +209,13 @@ fn build_groups(
             members.push((id.clone(), r.file_id.clone(), context_str(c.context)));
         }
         let n = live.len() as u32;
+        let recoverable = live_recoverable_bytes(&live, &records);
         groups.push(DupGroupRow {
             group_id: id,
             size: first.size,
             hash: first.hash.clone(),
             file_count: n,
-            recoverable: first.size * u64::from(n - 1),
+            recoverable,
             context: context_str(ctx).into(),
             confidence: confidence_str(conf).into(),
             reason: reason(ctx, &copies),
@@ -220,6 +241,76 @@ fn build_groups(
         "duplicate groups built"
     );
     Ok(())
+}
+
+/// Estimate reclaimable allocated space while retaining one listed copy.
+/// Filesystem allocation metadata may count APFS clone-shared extents more
+/// than once; those shared extents aren't measurable from this metadata.
+/// Identities with an unobserved hard link aren't counted as reclaimable.
+fn live_recoverable_bytes(live: &[&DupFileRow], records: &HashMap<String, FileRecord>) -> u64 {
+    let Some(files) = live
+        .iter()
+        .map(|row| records.get(&row.file_id))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return 0;
+    };
+    estimate_recoverable_bytes(&files)
+}
+
+fn estimate_recoverable_bytes(files: &[&FileRecord]) -> u64 {
+    let mut by_identity: HashMap<&str, Vec<&FileRecord>> = HashMap::new();
+    let mut unidentified = Vec::new();
+    for file in files {
+        if let Some(identity) = file.file_identity.as_deref() {
+            by_identity.entry(identity).or_default().push(file);
+        } else {
+            unidentified.push(*file);
+        }
+    }
+
+    let mut reclaimable = Vec::with_capacity(by_identity.len() + unidentified.len());
+    let mut has_unobserved_links = false;
+    for linked in by_identity.values() {
+        let links = linked.iter().filter_map(|file| file.hard_link_count).max();
+        if links.is_none_or(|count| count > linked.len() as u64) {
+            has_unobserved_links = true;
+            continue;
+        }
+        reclaimable.push(
+            linked
+                .iter()
+                .map(|file| recoverable_bytes(file))
+                .min()
+                .unwrap_or(0),
+        );
+    }
+    for file in unidentified {
+        if file.hard_link_count.is_some_and(|count| count > 1) {
+            has_unobserved_links = true;
+            continue;
+        }
+        reclaimable.push(recoverable_bytes(file));
+    }
+
+    let total = reclaimable
+        .iter()
+        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
+    if has_unobserved_links {
+        total
+    } else {
+        total.saturating_sub(reclaimable.into_iter().max().unwrap_or(0))
+    }
+}
+
+fn recoverable_bytes(file: &FileRecord) -> u64 {
+    file.private_bytes.unwrap_or_else(|| {
+        if file.clone_identity.is_some() {
+            0
+        } else {
+            file.item.allocated_bytes.unwrap_or(file.item.size_bytes)
+        }
+    })
 }
 
 // ------------------------------------------------------ folder duplicates
@@ -387,4 +478,103 @@ fn build_folders(store: &Store, scan_id: &str, key: &str, fp: &str) -> Result<()
         "folder duplicates built"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fp_core::dto::{FileItem, FileKind};
+
+    fn file(
+        id: &str,
+        allocated_bytes: u64,
+        identity: Option<&str>,
+        hard_link_count: Option<u64>,
+    ) -> FileRecord {
+        FileRecord {
+            item: FileItem {
+                id: id.into(),
+                name: format!("{id}.bin"),
+                path: format!("/{id}.bin"),
+                location: vec![],
+                extension: Some("bin".into()),
+                size_bytes: 4096,
+                allocated_bytes: Some(allocated_bytes),
+                created_at: None,
+                modified_at: None,
+                file_kind: FileKind::Other,
+                is_placeholder: false,
+                is_symlink: false,
+            },
+            rel_path: format!("{id}.bin"),
+            folder_id: "folder".into(),
+            root: PathBuf::from("/"),
+            is_hidden: false,
+            content_hash: Some("same".into()),
+            partial_hash: None,
+            file_identity: identity.map(str::to_string),
+            hard_link_count,
+            private_bytes: None,
+            clone_identity: None,
+        }
+    }
+
+    #[test]
+    fn hard_linked_duplicate_paths_do_not_claim_recoverable_bytes() {
+        let first = file("first", 2048, Some("volume:inode"), Some(2));
+        let second = file("second", 2048, Some("volume:inode"), Some(2));
+
+        assert_eq!(estimate_recoverable_bytes(&[&first, &second]), 0);
+    }
+
+    #[test]
+    fn separate_duplicate_copies_use_allocated_bytes() {
+        let first = file("first", 2048, Some("volume:inode-1"), Some(1));
+        let second = file("second", 3072, Some("volume:inode-2"), Some(1));
+
+        assert_eq!(estimate_recoverable_bytes(&[&first, &second]), 2048);
+    }
+
+    #[test]
+    fn separate_copies_without_allocation_metadata_keep_size_estimate() {
+        let mut first = file("first", 4096, None, None);
+        let mut second = file("second", 4096, None, None);
+        first.item.allocated_bytes = None;
+        second.item.allocated_bytes = None;
+
+        assert_eq!(estimate_recoverable_bytes(&[&first, &second]), 4096);
+    }
+
+    #[test]
+    fn external_hard_link_is_not_counted_as_reclaimable() {
+        let externally_linked = file("linked", 2048, Some("volume:inode-1"), Some(2));
+        let separate = file("separate", 3072, Some("volume:inode-2"), Some(1));
+
+        assert_eq!(
+            estimate_recoverable_bytes(&[&externally_linked, &separate]),
+            3072
+        );
+    }
+
+    #[test]
+    fn full_clone_recovery_uses_private_bytes_not_shared_allocation() {
+        let mut first = file("first", 4096, None, Some(1));
+        let mut second = file("second", 4096, None, Some(1));
+        first.clone_identity = Some("volume:clone".into());
+        second.clone_identity = first.clone_identity.clone();
+        first.private_bytes = Some(64);
+        second.private_bytes = Some(32);
+
+        assert_eq!(estimate_recoverable_bytes(&[&first, &second]), 32);
+    }
+
+    #[test]
+    fn full_clone_without_private_size_is_not_reported_as_freed() {
+        let mut first = file("first", 4096, None, Some(1));
+        let mut second = file("second", 4096, None, Some(1));
+        first.clone_identity = Some("volume:clone".into());
+        second.clone_identity = first.clone_identity.clone();
+
+        assert_eq!(estimate_recoverable_bytes(&[&first, &second]), 0);
+    }
 }

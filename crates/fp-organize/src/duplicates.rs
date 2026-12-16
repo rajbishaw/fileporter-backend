@@ -1,5 +1,7 @@
 //! Duplicate detection (size → first 64 KB → full BLAKE3) and plans that
-//! remove duplicates while always keeping at least one copy.
+//! remove duplicates while always keeping at least one copy. Recovery bytes
+//! are estimates based on filesystem-reported allocation; unobserved hard
+//! links are excluded, but APFS clone-shared extents aren't measurable here.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -82,7 +84,7 @@ pub fn find_scoped(
                 "No duplicates found.".to_string()
             } else {
                 let mut d = format!(
-                    "Found {groups} group{} of duplicates. {} can be freed.",
+                    "Found {groups} group{} of duplicates. About {} may be recoverable (estimate; APFS clone-shared extents aren't measured).",
                     if groups == 1 { "" } else { "s" },
                     human_bytes(freeable)
                 );
