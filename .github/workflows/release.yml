@@ -66,7 +66,63 @@ jobs:
           node --test tests/*.test.mjs
           npm run build
 
-      - name: Installers (tauri build)
+      - name: Installers (signed and notarized macOS release)
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        working-directory: fileporter-backend
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE" || -z "$APPLE_CERTIFICATE_PASSWORD" ||
+                -z "$APPLE_SIGNING_IDENTITY" || -z "$APPLE_ID" ||
+                -z "$APPLE_PASSWORD" || -z "$APPLE_TEAM_ID" ]]; then
+            echo "::error::Missing Apple signing or notarization secrets. See docs/legal/RELEASE_SIGNOFF.md."
+            exit 1
+          fi
+          if [[ "$APPLE_SIGNING_IDENTITY" != "Developer ID Application: "* ]]; then
+            echo "::error::APPLE_SIGNING_IDENTITY must be a Developer ID Application identity."
+            exit 1
+          fi
+          if [[ ! "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "::error::APPLE_TEAM_ID must be the 10-character Apple Developer team ID."
+            exit 1
+          fi
+          npx --yes @tauri-apps/cli@2 build --ci
+
+      - name: Verify macOS release signature and notarization
+        if: runner.os == 'macOS' && startsWith(github.ref, 'refs/tags/v')
+        working-directory: fileporter-backend
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          apps=(target/release/bundle/macos/*.app)
+          if [[ ${#apps[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one macOS application bundle."
+            exit 1
+          fi
+          codesign --verify --deep --strict --verbose=2 "${apps[0]}"
+          signature=$(codesign -dv --verbose=2 "${apps[0]}" 2>&1)
+          if [[ "$signature" != *"Authority=Developer ID Application:"* ]] ||
+             ! grep -Fxq "TeamIdentifier=$APPLE_TEAM_ID" <<< "$signature"; then
+            echo "::error::Application is not signed with the expected Developer ID team."
+            exit 1
+          fi
+          xcrun stapler validate "${apps[0]}"
+          spctl --assess --type execute --verbose=2 "${apps[0]}"
+
+      - name: Installers (development macOS and Windows)
+        if: runner.os != 'macOS' || !startsWith(github.ref, 'refs/tags/v')
         working-directory: fileporter-backend
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -191,8 +247,4 @@ jobs:
             - **Mac (Apple silicon):** FilePorter-mac.dmg
             - **Windows 10/11:** FilePorter-windows-setup.exe (or the .msi)
 
-            Install without security warnings (same files, checked against this release's SHA-256):
-            - **Mac (Terminal):** `curl -fsSL https://fileporter-website.yashwantsinghrandhir.workers.dev/install.sh | sh`
-            - **Windows (PowerShell):** `irm https://fileporter-website.yashwantsinghrandhir.workers.dev/install.ps1 | iex`
-
-            Downloading the files directly works too; the app isn't code-signed yet, so the first time: on a Mac, System Settings → Privacy & Security → Open Anyway; on Windows, More info → Run anyway.
+            Mac releases are signed with Developer ID and notarized by Apple. The Windows installer is not yet code-signed.
