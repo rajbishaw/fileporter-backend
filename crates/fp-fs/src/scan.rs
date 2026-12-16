@@ -251,6 +251,7 @@ fn platform_cloud_roots(_root: &Path) -> Vec<PathBuf> {
     Vec::new()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn cloud_roots_to_skip(root: &Path, home: &Path) -> Vec<PathBuf> {
     [
         home.join("Library/CloudStorage"),

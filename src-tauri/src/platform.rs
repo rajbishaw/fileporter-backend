@@ -181,9 +181,9 @@ pub fn open_privacy_settings(pane: PrivacySettingsPane) -> AppResult<()> {
         if status.success() {
             return Ok(());
         }
-        return Err(AppError::internal(
+        Err(AppError::internal(
             "macOS couldn't open the requested Privacy & Security settings pane.",
-        ));
+        ))
     }
     #[cfg(not(target_os = "macos"))]
     {
