@@ -1,0 +1,40 @@
+# Contract changelog
+
+## 0.14.0 — draft
+
+- **BREAKING:** `LifetimeTotals.bytesFreed` is nullable. `null` means actual reclaimed bytes are unavailable; journaled file sizes and Trash moves are not evidence of freed space.
+- Mark scans stale when watcher monitoring is unavailable, interrupted or stopped, including on restart; nested changes invalidate ancestor scans. A zero `changedSinceScan` does not mean files definitely changed. Open views may need a refresh after monitoring stops.
+- Preserve History item counts consistently when operation journals are pruned.
+
+## 0.13.0 — draft
+
+- Clarify that scan allocation totals deduplicate hard links but may count exact full APFS clones more than once.
+
+## 0.12.0 — draft
+
+- Add APFS `snapshotCount` and `purgeableSnapshotCount` per mounted volume, using structured `diskutil` output.
+- Add `privateBytes` and `allocatedBytes` scan metrics; 0.13.0 clarifies that they do not form a guaranteed range.
+
+## 0.11.0 — draft
+
+- Add `space_insights_preview` for explicitly selected cache/temp insight IDs, using granted scans and the existing Trash-backed cleanup plan.
+- Expand the bounded insights catalog with Xcode support/cache paths, Windows DirectX cache and WER, and Linux thumbnail cache.
+- Restrict cleanup previews to cache/temp IDs; backups, archives, simulator devices, application data, and diagnostics remain measurement-only.
+
+## 0.10.0 — draft
+- Enumerate mounted local volumes on Linux and Windows (including removable drives), and omit hidden mounts on macOS.
+- Add macOS `VolumeStorage.importantUsageAvailableBytes` as a separate Foundation capacity estimate; do not infer purgeable bytes.
+
+## 0.9.0 — draft
+
+- Add optional `ScanSummary.privateBytes` for filesystem-reported immediate-free bytes on APFS clone-mapping volumes.
+- Count exact full clones once in scan allocation totals and use private bytes for duplicate recovery estimates when available; partial APFS extent sharing remains approximate.
+
+## 0.8.0 — 2026-12-16
+
+- Add `ScanSummary.skippedProtected` and `skippedProtectedCount` so scans report protected or unavailable subfolders and continue scanning the rest.
+- Add `computer_access_status` for best-effort macOS Full Disk Access and common protected-folder checks.
+- Add `open_privacy_settings({ pane })` for Files & Folders and Full Disk Access panes on macOS.
+- Make `overview_summary.duplicates` use the same default filters and user exclusions as `duplicates_list`.
+- Skip macOS cloud-provider roots during broad ancestor scans and cloud-placeholder directories on Windows to avoid downloading online-only files; report them as `cloud` skipped paths. Explicit scans rooted inside a granted cloud folder remain available.
+- Add optional filesystem-reported allocated bytes alongside logical sizes; scan totals count hard links once and remain absent when allocation metadata is unavailable. APFS clone-shared extents are explicitly not inferred.

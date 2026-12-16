@@ -1159,6 +1159,7 @@ dependencies = [
  "image",
  "libc",
  "objc2-foundation",
+ "plist",
  "same-file",
  "tempfile",
  "thiserror 2.0.21",

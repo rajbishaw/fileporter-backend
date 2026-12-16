@@ -306,7 +306,7 @@ function dupConfirm(mode){
   const bin=S.plat==='mac'?'Trash':'Recycle Bin';
   modal(`<div class="mh"><div style="font-size:24px">🗑️</div><div><h2>${mode==='trash'?'Move '+sel.length+' duplicates to the '+bin+'?':'Move '+sel.length+' duplicates to a review folder?'}</h2></div></div>
   <div class="mb">${mode==='trash'?`They will go to the ${bin}, not be permanently deleted. You can Undo from History while the files are still there.`:`They will be moved to <span class="path">${esc(pathOf([S.scan.folder,'FilePorter Duplicates'],''))}</span> so you can check them before deleting.`}
-  <ul class="small">${sel.slice(0,6).map(x=>`<li>${esc(x.name)}</li>`).join('')}${sel.length>6?`<li>…and ${sel.length-6} more</li>`:''}</ul>Space freed: <b>${fmt(sel.reduce((a,b)=>a+b.size,0))}</b></div>
+  <ul class="small">${sel.slice(0,6).map(x=>`<li>${esc(x.name)}</li>`).join('')}${sel.length>6?`<li>…and ${sel.length-6} more</li>`:''}</ul>Space reclaimed: <b>Unavailable</b></div>
   <div class="mf"><button class="btn" onclick="closeModal()">Cancel</button><button class="btn pri" data-focus onclick="runDup('${mode}')">${mode==='trash'?'Move to '+bin:'Move to folder'}</button></div>`);
 }
 function runDup(mode){

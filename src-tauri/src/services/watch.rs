@@ -73,6 +73,8 @@ struct Batch {
     lost: Vec<PathBuf>,
     /// Lost changes without a path: every watched folder.
     lost_all: bool,
+    errors: Vec<PathBuf>,
+    error_all: bool,
 }
 
 impl Batch {
@@ -90,16 +92,20 @@ impl Batch {
             Err(e) => {
                 tracing::warn!(error = %e, "folder watch error; changes may have been missed");
                 if e.paths.is_empty() {
-                    self.lost_all = true;
+                    self.error_all = true;
                 } else {
-                    self.lost.extend(e.paths);
+                    self.errors.extend(e.paths);
                 }
             }
         }
     }
 
     fn is_empty(&self) -> bool {
-        self.paths.is_empty() && self.lost.is_empty() && !self.lost_all
+        self.paths.is_empty()
+            && self.lost.is_empty()
+            && !self.lost_all
+            && self.errors.is_empty()
+            && !self.error_all
     }
 }
 
@@ -137,7 +143,7 @@ fn batch_events(ctx: Arc<Ctx>, rx: mpsc::Receiver<notify::Result<notify::Event>>
     }
 }
 
-struct Ctx {
+pub(super) struct Ctx {
     store: Arc<Store>,
     jobs: Arc<JobRegistry>,
     sink: Mutex<Option<Arc<dyn EventSink>>>,
@@ -149,6 +155,34 @@ struct Ctx {
 }
 
 impl Ctx {
+    pub(super) fn create_scan(
+        &self,
+        scan_id: &str,
+        operation_id: &str,
+        folder_id: &str,
+        include_hidden: bool,
+    ) -> fp_store::StoreResult<()> {
+        let roots = lock(&self.roots);
+        let enabled = self
+            .store
+            .settings_get(&fp_core::dto::Settings::defaults(""))?
+            .watch_folders;
+        self.store
+            .scan_create(scan_id, operation_id, folder_id, include_hidden)?;
+        if !enabled || !roots.iter().any(|(id, _)| id == folder_id) {
+            if let Err(error) = self.store.scans_mark_unverified(folder_id) {
+                if let Err(abort_error) = self
+                    .store
+                    .scan_abort(scan_id, fp_store::scans::ScanStatus::Failed)
+                {
+                    tracing::error!(%abort_error, %scan_id, "couldn't abort unverified scan");
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn sink(&self) -> Option<Arc<dyn EventSink>> {
         lock(&self.sink).clone()
     }
@@ -159,11 +193,33 @@ impl Ctx {
     }
 
     /// A debounced batch from the OS.
-    fn on_batch(self: &Arc<Self>, batch: Batch) {
-        if batch.is_empty() || self.ignoring() {
+    fn on_batch(self: &Arc<Self>, mut batch: Batch) {
+        if batch.is_empty() {
             return;
         }
-        let roots = lock(&self.roots).clone();
+        if self.ignoring() {
+            batch.paths.clear();
+        }
+        let mut watched = lock(&self.roots);
+        let roots = watched.clone();
+        let errors: HashSet<String> = roots
+            .iter()
+            .filter(|(_, root)| {
+                batch.error_all
+                    || batch
+                        .errors
+                        .iter()
+                        .any(|path| path.starts_with(root) || root.starts_with(path))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &errors {
+            if let Err(error) = self.store.scans_mark_unverified(id) {
+                tracing::warn!(%error, "couldn't mark the scan unverified");
+            }
+        }
+        watched.retain(|(id, _)| !errors.contains(id));
+        drop(watched);
         // Longest root first, so a folder granted inside another wins.
         let best = |p: &Path| {
             roots
@@ -171,32 +227,36 @@ impl Ctx {
                 .filter(|(_, r)| p.starts_with(r))
                 .max_by_key(|(_, r)| r.as_os_str().len())
         };
-        let mut lost: HashSet<String> = HashSet::new();
+        let mut lost: HashSet<String> = errors.clone();
         if batch.lost_all {
             lost.extend(roots.iter().map(|(id, _)| id.clone()));
         }
         for p in &batch.lost {
-            match best(p) {
-                Some((id, _)) => {
-                    lost.insert(id.clone());
-                }
-                // Reported for a folder above the granted ones.
-                None => lost.extend(
-                    roots
-                        .iter()
-                        .filter(|(_, r)| r.starts_with(p))
-                        .map(|(id, _)| id.clone()),
-                ),
-            }
+            lost.extend(
+                roots
+                    .iter()
+                    .filter(|(_, r)| p.starts_with(r) || r.starts_with(p))
+                    .map(|(id, _)| id.clone()),
+            );
         }
         let mut by_folder: HashMap<String, Vec<String>> = HashMap::new();
+        let mut ancestors: HashMap<String, Vec<String>> = HashMap::new();
         for p in &batch.paths {
             if let Some((id, root)) = best(p) {
-                let rel = rel(root, p);
-                if is_temporary(&rel) {
+                let relative = rel(root, p);
+                if is_temporary(&relative) {
                     continue;
                 }
-                by_folder.entry(id.clone()).or_default().push(rel);
+                by_folder.entry(id.clone()).or_default().push(relative);
+                for (other_id, other_root) in roots
+                    .iter()
+                    .filter(|(other_id, r)| other_id != id && p.starts_with(r))
+                {
+                    ancestors
+                        .entry(other_id.clone())
+                        .or_default()
+                        .push(rel(other_root, p));
+                }
             }
         }
         for (folder_id, mut rels) in by_folder {
@@ -206,19 +266,44 @@ impl Ctx {
             rels.sort();
             rels.dedup();
             rels.retain(|r| !r.is_empty());
-            self.folder_changed(&folder_id, rels, false);
+            self.folder_changed(&folder_id, rels, false, false);
         }
-        for folder_id in lost {
+        for folder_id in &lost {
             tracing::warn!(folder_id = %folder_id, "not every change was reported: rescanning the folder");
-            self.folder_changed(&folder_id, Vec::new(), true);
+            self.folder_changed(folder_id, Vec::new(), true, errors.contains(folder_id));
+        }
+        for (folder_id, mut rels) in ancestors {
+            if lost.contains(&folder_id) {
+                continue;
+            }
+            rels.sort();
+            rels.dedup();
+            rels.retain(|r| !r.is_empty());
+            if let Err(e) = self
+                .store
+                .scans_mark_changed(&folder_id, rels.len().max(1) as u32)
+            {
+                tracing::warn!(error = %e, "couldn't mark the scan stale");
+            }
         }
     }
 
     /// `rescan`: changes were lost, so rescan even without `onChange` rules
     /// (only a folder that has been scanned before).
-    fn folder_changed(self: &Arc<Self>, folder_id: &str, rels: Vec<String>, rescan: bool) {
+    fn folder_changed(
+        self: &Arc<Self>,
+        folder_id: &str,
+        rels: Vec<String>,
+        rescan: bool,
+        unverified: bool,
+    ) {
         let count = rels.len().max(1) as u32;
-        if let Err(e) = self.store.scans_mark_changed(folder_id, count) {
+        let marked = if unverified {
+            self.store.scans_mark_unverified(folder_id)
+        } else {
+            self.store.scans_mark_changed(folder_id, count)
+        };
+        if let Err(e) = marked {
             tracing::warn!(error = %e, "couldn't mark the scan stale");
         }
         if let Some(sink) = self.sink() {
@@ -317,15 +402,15 @@ impl Ctx {
         if picked.is_empty() && !rescan {
             return;
         }
-        let scan_id = match super::scan::rescan_blocking(&self.store, &*sink, &self.jobs, folder_id)
-        {
-            Ok(Some(id)) => id,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::info!(code = %e.code, "triggered rules skipped: folder not scanned");
-                return;
-            }
-        };
+        let scan_id =
+            match super::scan::rescan_blocking(&self.store, &*sink, &self.jobs, self, folder_id) {
+                Ok(Some(id)) => id,
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::info!(code = %e.code, "triggered rules skipped: folder not scanned");
+                    return;
+                }
+            };
         if !picked.is_empty() {
             suggest(&self.store, &*sink, folder_id, &scan_id, &rules, &picked);
         }
@@ -435,7 +520,7 @@ impl Drop for PauseGuard {
 }
 
 pub struct WatchService {
-    ctx: Arc<Ctx>,
+    pub(super) ctx: Arc<Ctx>,
     watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
@@ -453,6 +538,17 @@ impl WatchService {
             }),
             watcher: Mutex::new(None),
         }
+    }
+
+    pub fn create_scan(
+        &self,
+        scan_id: &str,
+        operation_id: &str,
+        folder_id: &str,
+        include_hidden: bool,
+    ) -> fp_store::StoreResult<()> {
+        self.ctx
+            .create_scan(scan_id, operation_id, folder_id, include_hidden)
     }
 
     /// Start watching and the daily-rule clock. Until then (tests) nothing
@@ -506,6 +602,9 @@ impl WatchService {
         let mut roots = lock(&self.ctx.roots);
         for (id, path) in roots.iter() {
             if !wanted.iter().any(|(w, p)| w == id && p == path) {
+                if let Err(error) = store.scans_mark_unverified(id) {
+                    tracing::warn!(%error, "couldn't mark the scan unverified");
+                }
                 let _ = watcher.unwatch(path);
             }
         }
@@ -718,12 +817,12 @@ mod tests {
         batch.add(Err(
             notify::Error::generic("overflow").add_path(root.join("x"))
         ));
-        assert_eq!(batch.lost, vec![root.join("x")]);
-        assert!(!batch.lost_all);
+        assert_eq!(batch.errors, vec![root.join("x")]);
+        assert!(!batch.error_all);
     }
 
     #[test]
-    fn changes_inside_watched_folders_mark_scans_stale_and_emit() {
+    fn nested_changes_mark_ancestors_stale_without_extra_triggers() {
         let dir = tempfile::tempdir().unwrap();
         let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
         std::fs::create_dir(root.join("inner")).unwrap();
@@ -752,7 +851,9 @@ mod tests {
         let i = store.scan_latest_for(&inner.id).unwrap().unwrap();
         assert!(i.stale);
         assert_eq!(i.changed_since_scan, 2);
-        assert!(!store.scan_latest_for(&outer.id).unwrap().unwrap().stale);
+        let o = store.scan_latest_for(&outer.id).unwrap().unwrap();
+        assert!(o.stale);
+        assert_eq!(o.changed_since_scan, 2);
         let sent = rec.all(events::FOLDER_CHANGED);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["folderId"], inner.id.as_str());
@@ -765,7 +866,14 @@ mod tests {
             root.join(".DS_Store"),
             root.join("inner/~$budget.xlsx"),
         ]));
-        assert!(!store.scan_latest_for(&outer.id).unwrap().unwrap().stale);
+        assert_eq!(
+            store
+                .scan_latest_for(&outer.id)
+                .unwrap()
+                .unwrap()
+                .changed_since_scan,
+            2
+        );
         assert_eq!(rec.all(events::FOLDER_CHANGED).len(), 1);
 
         // Our own changes are ignored while paused and just after.
@@ -773,8 +881,189 @@ mod tests {
         svc.ctx.on_batch(paths(vec![root.join("c.txt")]));
         drop(guard);
         svc.ctx.on_batch(paths(vec![root.join("d.txt")]));
-        assert!(!store.scan_latest_for(&outer.id).unwrap().unwrap().stale);
+        assert_eq!(
+            store
+                .scan_latest_for(&outer.id)
+                .unwrap()
+                .unwrap()
+                .changed_since_scan,
+            2
+        );
         assert_eq!(rec.all(events::FOLDER_CHANGED).len(), 1);
+    }
+
+    #[test]
+    fn scan_creation_propagates_settings_errors_without_creating_a_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.db");
+        let store = Arc::new(Store::open(&db_path).unwrap());
+        let folder = store.folder_grant(dir.path(), "Docs").unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("INSERT INTO settings (key, value) VALUES ('app', '{')", [])
+            .unwrap();
+        let watcher = WatchService::new(store.clone(), Arc::new(JobRegistry::default()));
+
+        assert!(matches!(
+            watcher.create_scan("scan-error", "op-error", &folder.id, false),
+            Err(fp_store::StoreError::Json(_))
+        ));
+        assert!(store.scan_get("scan-error").unwrap().is_none());
+        assert!(store.scan_running_for(&folder.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn unmonitored_scan_is_unverified_in_store_and_completion_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("file.txt"), b"data").unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let folder = store.folder_grant(&root, "Docs").unwrap();
+        let jobs = Arc::new(JobRegistry::default());
+        let watcher = WatchService::new(store.clone(), jobs.clone());
+        let rec = fp_core::events::Recorder::default();
+
+        // No watcher is also the state after watcher setup fails.
+        let id = super::super::scan::rescan_blocking(&store, &rec, &jobs, &watcher.ctx, &folder.id)
+            .unwrap()
+            .unwrap();
+        let summary = store.scan_summary(&id).unwrap().unwrap();
+        assert!(summary.stale);
+        assert_eq!(summary.changed_since_scan, 0);
+        let event = rec.last(events::SCAN_COMPLETED).unwrap();
+        assert_eq!(event["summary"]["stale"], true);
+        assert_eq!(event["summary"]["changedSinceScan"], 0);
+
+        // An established watch before scan creation retains normal behavior.
+        *lock(&watcher.ctx.roots) = vec![(folder.id.clone(), root)];
+        let id = super::super::scan::rescan_blocking(&store, &rec, &jobs, &watcher.ctx, &folder.id)
+            .unwrap()
+            .unwrap();
+        assert!(!store.scan_summary(&id).unwrap().unwrap().stale);
+    }
+
+    #[test]
+    fn watcher_error_invalidates_running_and_completed_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let folder = store.folder_grant(&root, "Docs").unwrap();
+        let watcher = WatchService::new(store.clone(), Arc::new(JobRegistry::default()));
+        *lock(&watcher.ctx.roots) = vec![(folder.id.clone(), root)];
+        watcher
+            .create_scan("completed", "op-1", &folder.id, false)
+            .unwrap();
+        store
+            .scan_complete("completed", fp_store::scans::ScanCounts::default())
+            .unwrap();
+        watcher
+            .create_scan("running", "op-2", &folder.id, false)
+            .unwrap();
+
+        let pause = watcher.pause();
+        let mut batch = Batch::default();
+        batch.add(Err(notify::Error::generic("watch failed")));
+        watcher.ctx.on_batch(batch);
+        drop(pause);
+        let previous = store.scan_summary("completed").unwrap().unwrap();
+        assert!(previous.stale);
+        assert_eq!(previous.changed_since_scan, 0);
+        assert!(lock(&watcher.ctx.roots).is_empty());
+        store
+            .scan_complete("running", fp_store::scans::ScanCounts::default())
+            .unwrap();
+        let running = store.scan_summary("running").unwrap().unwrap();
+        assert!(running.stale);
+        assert_eq!(running.changed_since_scan, 0);
+    }
+
+    #[test]
+    fn scoped_watch_error_invalidates_nested_roots_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("inner")).unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let outer = store.folder_grant(&root, "Outer").unwrap();
+        let inner = store.folder_grant(&root.join("inner"), "Inner").unwrap();
+        let other = store.folder_grant(&root.join("other"), "Other").unwrap();
+        let watcher = WatchService::new(store.clone(), Arc::new(JobRegistry::default()));
+        *lock(&watcher.ctx.roots) = vec![
+            (outer.id.clone(), root.clone()),
+            (inner.id.clone(), root.join("inner")),
+            (other.id.clone(), root.join("other")),
+        ];
+        for folder in [&outer, &inner, &other] {
+            watcher
+                .create_scan(&folder.id, &folder.id, &folder.id, false)
+                .unwrap();
+            store
+                .scan_complete(&folder.id, fp_store::scans::ScanCounts::default())
+                .unwrap();
+        }
+
+        let mut batch = Batch::default();
+        batch.add(Err(
+            notify::Error::generic("watch failed").add_path(root.join("inner/file"))
+        ));
+        watcher.ctx.on_batch(batch);
+        for folder in [&outer, &inner] {
+            let summary = store.scan_summary(&folder.id).unwrap().unwrap();
+            assert!(summary.stale);
+            assert_eq!(summary.changed_since_scan, 0);
+        }
+        assert!(!store.scan_summary(&other.id).unwrap().unwrap().stale);
+        assert_eq!(lock(&watcher.ctx.roots).len(), 1);
+        assert_eq!(lock(&watcher.ctx.roots)[0].0, other.id);
+    }
+
+    #[test]
+    fn disabling_watching_invalidates_completed_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let folder = store.folder_grant(&root, "Docs").unwrap();
+        let watcher = WatchService::new(store.clone(), Arc::new(JobRegistry::default()));
+        *lock(&watcher.ctx.roots) = vec![(folder.id.clone(), root)];
+        *lock(&watcher.watcher) =
+            Some(RecommendedWatcher::new(|_| {}, notify::Config::default()).unwrap());
+        watcher
+            .create_scan("completed", "op", &folder.id, false)
+            .unwrap();
+        store
+            .scan_complete("completed", fp_store::scans::ScanCounts::default())
+            .unwrap();
+        store
+            .settings_update(
+                &fp_core::dto::Settings::defaults("test"),
+                fp_core::dto::SettingsPatch {
+                    watch_folders: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // The setting can change before refresh removes the old watch.
+        watcher
+            .create_scan("during", "op-during", &folder.id, false)
+            .unwrap();
+        watcher.refresh();
+        let summary = store.scan_summary("completed").unwrap().unwrap();
+        assert!(summary.stale);
+        assert_eq!(summary.changed_since_scan, 0);
+        store
+            .scan_complete("during", fp_store::scans::ScanCounts::default())
+            .unwrap();
+        let summary = store.scan_summary("during").unwrap().unwrap();
+        assert!(summary.stale);
+        assert_eq!(summary.changed_since_scan, 0);
+        watcher
+            .create_scan("after", "op-after", &folder.id, false)
+            .unwrap();
+        store
+            .scan_complete("after", fp_store::scans::ScanCounts::default())
+            .unwrap();
+        let summary = store.scan_summary("after").unwrap().unwrap();
+        assert!(summary.stale);
+        assert_eq!(summary.changed_since_scan, 0);
     }
 }
 
@@ -789,13 +1078,15 @@ mod suggest_tests {
         let root = fp_fs::paths::canonicalize(dir.path()).unwrap();
         std::fs::write(root.join("a.pdf"), b"a").unwrap();
         std::fs::write(root.join("b.txt"), b"b").unwrap();
-        let store = Store::open_in_memory().unwrap();
+        let store = Arc::new(Store::open_in_memory().unwrap());
         let folder = store.folder_grant(&root, "Docs").unwrap();
         let jobs = JobRegistry::default();
+        let watcher = WatchService::new(store.clone(), Arc::new(JobRegistry::default()));
         let rec = fp_core::events::Recorder::default();
-        let scan = super::super::scan::rescan_blocking(&store, &rec, &jobs, &folder.id)
-            .unwrap()
-            .unwrap();
+        let scan =
+            super::super::scan::rescan_blocking(&store, &rec, &jobs, &watcher.ctx, &folder.id)
+                .unwrap()
+                .unwrap();
         let save = |name: &str, exts: &[&str]| {
             store
                 .rule_save(&Rule {
@@ -852,9 +1143,10 @@ mod suggest_tests {
 
         // Nothing left to do: the suggestion goes away.
         std::fs::remove_file(root.join("b.txt")).unwrap();
-        let scan2 = super::super::scan::rescan_blocking(&store, &rec, &jobs, &folder.id)
-            .unwrap()
-            .unwrap();
+        let scan2 =
+            super::super::scan::rescan_blocking(&store, &rec, &jobs, &watcher.ctx, &folder.id)
+                .unwrap()
+                .unwrap();
         suggest(&store, &rec, &folder.id, &scan2, &rules, &picked[1..]);
         assert_eq!(store.rule_suggestions_list().unwrap().len(), 1);
     }

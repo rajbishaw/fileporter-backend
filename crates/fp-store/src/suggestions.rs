@@ -20,6 +20,7 @@ pub fn kind_str(k: SuggestionKind) -> &'static str {
     match k {
         SuggestionKind::Large => "large",
         SuggestionKind::Temporary => "temporary",
+        SuggestionKind::Installer => "installer",
         SuggestionKind::Duplicates => "duplicates",
         SuggestionKind::Old => "old",
     }
@@ -125,6 +126,21 @@ fn kind_sql(
             format!(
                 "{base} WHERE {live} AND fl.extension IN {TEMP_EXTS}
                    AND (fl.extension <> 'fporter-part' OR fl.modified_at < ?2)"
+            ),
+            "fl.size_bytes DESC, fl.rel_path",
+            vec![scan, Box::new(q.part_before.clone())],
+        ),
+        SuggestionKind::Installer => (
+            format!(
+                "{base} WHERE {live} AND {visible} AND fl.modified_at < ?2
+                 AND (('/' || lower(fl.rel_path)) LIKE '%/downloads/%'
+                   OR ('/' || lower(fl.rel_path)) LIKE '%/desktop/%'
+                   OR lower(replace(rtrim(g.path, '/\\'), '\\', '/')) LIKE '%/downloads'
+                   OR lower(replace(rtrim(g.path, '/\\'), '\\', '/')) LIKE '%/desktop')
+                 AND (lower(fl.extension) IN ('dmg', 'pkg', 'mpkg', 'iso', 'xip', 'msi')
+                   OR ({} AND lower(fl.extension) = 'exe'
+                     AND (lower(fl.name) LIKE '%setup%' OR lower(fl.name) LIKE '%installer%')))",
+                if cfg!(windows) { "1" } else { "0" }
             ),
             "fl.size_bytes DESC, fl.rel_path",
             vec![scan, Box::new(q.part_before.clone())],
@@ -420,6 +436,11 @@ mod tests {
             extension: name.rsplit_once('.').map(|(_, e)| e.to_lowercase()),
             name,
             size_bytes: size,
+            allocated_bytes: None,
+            file_identity: None,
+            hard_link_count: None,
+            private_bytes: None,
+            clone_identity: None,
             created: None,
             modified: Some(UNIX_EPOCH + Duration::from_secs(mtime_s)),
             kind: FileKind::Other,
@@ -519,6 +540,66 @@ mod tests {
             suggestion_id("large", "fld-1", "a/b.mov", 10, Some("t2"))
         );
         assert_ne!(a, suggestion_id("old", "fld-1", "a/b.mov", 10, Some("t1")));
+    }
+
+    #[test]
+    fn installers_are_old_visible_downloads_and_support_dismissal() {
+        let s = Store::open_in_memory().unwrap();
+        let f = s.folder_grant(Path::new("/x"), "x").unwrap();
+        s.scan_create("scan-installers", "op", &f.id, false)
+            .unwrap();
+        let mut link = file("Downloads/link.pkg", 20, 1);
+        link.is_symlink = true;
+        let mut cloud = file("Desktop/cloud.dmg", 20, 1);
+        cloud.is_placeholder = true;
+        s.files_insert(
+            "scan-installers",
+            &[
+                file("Downloads/old.DMG", 30, 1),
+                file("Desktop/sub/install.pkg", 20, 1),
+                file("Downloads/new.iso", 40, 10 * 86_400),
+                file("Documents/not-download.dmg", 50, 1),
+                file("Downloads/.private/secret.dmg", 50, 1),
+                file("Downloads/readme.zip", 50, 1),
+                link,
+                cloud,
+            ],
+        )
+        .unwrap();
+        let q = query("scan-installers");
+        assert_eq!(
+            s.suggestion_totals(SuggestionKind::Installer, &q).unwrap(),
+            (2, 50)
+        );
+        let page = s
+            .suggestion_rows(SuggestionKind::Installer, &q, 1, 1)
+            .unwrap();
+        assert_eq!(page[0].name, "install.pkg");
+        s.suggestions_dismiss(&[page[0].suggestion_id.clone()])
+            .unwrap();
+        assert_eq!(
+            s.suggestion_totals(SuggestionKind::Installer, &q).unwrap(),
+            (1, 30)
+        );
+        s.suggestions_restore(None).unwrap();
+        assert_eq!(
+            s.suggestion_totals(SuggestionKind::Installer, &q).unwrap(),
+            (2, 50)
+        );
+
+        let downloads = s
+            .folder_grant(Path::new("/y/Downloads"), "Downloads")
+            .unwrap();
+        s.scan_create("scan-root-downloads", "op", &downloads.id, false)
+            .unwrap();
+        s.files_insert("scan-root-downloads", &[file("archive.xip", 10, 1)])
+            .unwrap();
+        let root_query = query("scan-root-downloads");
+        assert_eq!(
+            s.suggestion_totals(SuggestionKind::Installer, &root_query)
+                .unwrap(),
+            (1, 10)
+        );
     }
     /// Timing on a real database, opened read-only and immutable (never
     /// migrated or written; the dismissals table lives in TEMP). Without

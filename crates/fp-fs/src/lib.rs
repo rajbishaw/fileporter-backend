@@ -9,6 +9,7 @@ pub mod categorize;
 pub mod disk;
 pub mod guard;
 pub mod hash;
+pub mod insights;
 pub mod ops;
 pub mod paths;
 pub mod platform;

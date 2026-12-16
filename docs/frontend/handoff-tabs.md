@@ -6,7 +6,7 @@ What each screen can use now. The full contract is in `docs/contracts/0.7.0/tabs
 
 - Replace the separate calls with one call to `overview_summary`.
 - Use `folders[].freeBytes` and `totalBytes` for a disk-space bar. When `available: false`, show the folder as unavailable.
-- Show `lifetime.bytesFreed`, `duplicatesRemoved` and `filesOrganised` as running totals.
+- Show `lifetime.bytesFreed` as a running total only when non-null; show “Unavailable” when null. Do not infer reclaimed bytes from Trash item sizes. `duplicatesRemoved` and `filesOrganised` remain running totals.
 - `duplicates` is absent until a duplicate check has run for the latest scan.
 
 ## Scan

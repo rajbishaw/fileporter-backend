@@ -3,7 +3,7 @@ import type { SuggestionKind } from "./SuggestionKind";
 
 /**
  * `suggestions_list` request: one page of suggestions for a scan. Kinds are
- * listed in the order given (default: large, temporary, duplicates, old).
+ * listed in the order given (default: large, temporary, installer, duplicates, old).
  */
 export type SuggestionsListRequest = { scanId: string, kinds?: Array<SuggestionKind>, 
 /**

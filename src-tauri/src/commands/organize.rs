@@ -8,7 +8,7 @@ use fp_core::dto::{
     HistoryListRequest, HistoryPruneRequest, HistoryPruneResult, IdRequest, JobStarted,
     OperationDetail, OperationDetailRequest, OperationSummary, OverviewSummary, Page, PageRequest,
     Plan, PlanActionsRequest, PlannedAction, RegenerableFolders, Rule, RulePreviewRequest,
-    RuleSuggestion, RulesReorderRequest, ScanRef, UndoRequest,
+    RuleSuggestion, RulesReorderRequest, ScanRef, SpaceInsightsPreviewRequest, UndoRequest,
 };
 use fp_core::{ids, AppError, AppResult};
 use fp_organize::apply::{self, Env};
@@ -58,6 +58,7 @@ pub async fn categories_summary(
 #[tauri::command]
 pub async fn overview_summary(state: State<'_, AppState>) -> AppResult<OverviewSummary> {
     let store = state.store.clone();
+    let duplicate_exclusions = exclusions(&state);
     // Reachability lives in the sharing node (not the database).
     let devices = match &state.node {
         Some(node) => {
@@ -78,22 +79,34 @@ pub async fn overview_summary(state: State<'_, AppState>) -> AppResult<OverviewS
             online: 0,
         },
     };
-    blocking(move || overview(&store, devices)).await
+    blocking(move || overview(&store, devices, &duplicate_exclusions)).await
 }
 
 pub(crate) fn overview(
     store: &fp_store::Store,
     devices: DeviceCounts,
+    duplicate_exclusions: &DuplicateExclusions,
 ) -> AppResult<OverviewSummary> {
     let latest_scan = store.scan_latest()?;
     let (categories, duplicates) = match &latest_scan {
         Some(s) => {
             let dups = if store.scan_dupes_checked(&s.scan_id)? {
-                let (group_count, file_count, recoverable_bytes) = store.dup_totals(&s.scan_id)?;
+                let page = duplicates::page_with(
+                    store,
+                    &DuplicatesListRequest {
+                        scan_id: s.scan_id.clone(),
+                        page: PageRequest {
+                            cursor: None,
+                            limit: Some(1),
+                        },
+                        ..Default::default()
+                    },
+                    duplicate_exclusions,
+                )?;
                 Some(DuplicateTotals {
-                    group_count,
-                    file_count,
-                    recoverable_bytes,
+                    group_count: page.group_count,
+                    file_count: page.file_count,
+                    recoverable_bytes: page.recoverable_bytes,
                 })
             } else {
                 None
@@ -160,6 +173,19 @@ pub async fn categorize_preview(
     blocking(move || {
         let _ = store.plans_prune(&fp_core::time::now());
         Ok(plan::categorize(&store, &req)?.into_preview())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn space_insights_preview(
+    state: State<'_, AppState>,
+    req: SpaceInsightsPreviewRequest,
+) -> AppResult<Plan> {
+    let store = state.store.clone();
+    blocking(move || {
+        let _ = store.plans_prune(&fp_core::time::now());
+        Ok(fp_organize::insights_cleanup::preview(&store, &req)?.into_preview())
     })
     .await
 }

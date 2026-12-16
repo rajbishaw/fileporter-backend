@@ -68,6 +68,7 @@ fn rescan(store: &Store, root: &Path) -> String {
                 folders: 0,
                 bytes: 0,
                 skipped: 0,
+                ..Default::default()
             },
         )
         .unwrap();

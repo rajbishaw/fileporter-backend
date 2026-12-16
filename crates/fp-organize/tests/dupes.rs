@@ -44,6 +44,10 @@ fn set_age(p: &Path, days: u64) {
 
 /// Scan `root` (granting it if needed); returns the new scan id.
 fn scan(store: &Store, root: &Path) -> String {
+    scan_with_hidden(store, root, false)
+}
+
+fn scan_with_hidden(store: &Store, root: &Path, include_hidden: bool) -> String {
     let folder = match store
         .folders_list()
         .unwrap()
@@ -62,7 +66,10 @@ fn scan(store: &Store, root: &Path) -> String {
     let mut found = vec![];
     fp_fs::scan(
         root,
-        &Default::default(),
+        &fp_fs::scan::ScanOptions {
+            include_hidden,
+            ..Default::default()
+        },
         &|| false,
         &mut |f| found.push(f),
         &mut |_| {},
@@ -239,7 +246,21 @@ fn groups_get_context_confidence_reason_and_default_filters() {
     assert!(p.checked);
     assert_eq!(p.group_count, 3, "{:?}", p.items);
     assert_eq!(p.file_count, 6);
-    assert_eq!(p.recoverable_bytes, 100_000 + 90_000 + 80_000);
+    let files = f.store.files_for_scan(f.scan_id()).unwrap();
+    let allocated = |path: &str| {
+        let file = files.iter().find(|file| file.rel_path == path).unwrap();
+        assert!(file.hard_link_count.is_none_or(|count| count == 1));
+        file.item.allocated_bytes.unwrap_or(file.item.size_bytes)
+    };
+    let expected_recoverable_bytes = [
+        ("photo.jpg", "Pictures/photo.jpg"),
+        ("report.pdf", "old/report (1).pdf"),
+        ("a/tool.py", "b/helper.py"),
+    ]
+    .into_iter()
+    .map(|(first, second)| allocated(first).min(allocated(second)))
+    .sum::<u64>();
+    assert_eq!(p.recoverable_bytes, expected_recoverable_bytes);
     assert_eq!(p.small_group_count, 1, "x.txt / y.txt hidden by size");
     assert_eq!(p.kept_group_count, 0);
     let counts: Vec<(CopyContext, u32, u32)> = p
@@ -651,9 +672,62 @@ fn regen_tree() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
+fn age_tree(path: &Path) {
+    let metadata = fs::symlink_metadata(path).unwrap();
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).unwrap() {
+            age_tree(&entry.unwrap().path());
+        }
+    }
+    if !metadata.is_symlink() {
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+        fs::File::open(path).unwrap().set_modified(t).unwrap();
+    }
+}
+
+fn aged_regen_fixture() -> Fx {
+    let mut f = fx(&[&regen_tree()]);
+    age_tree(f.root());
+    f.rescan();
+    f
+}
+
+fn has_lsof() -> bool {
+    std::process::Command::new("lsof")
+        .arg("-v")
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(unix)]
+#[test]
+fn recently_created_dependencies_are_not_suggested_until_old_enough() {
+    if !has_lsof() {
+        return;
+    }
+    let tree = vec![
+        ("web/package.json", b"{}".to_vec()),
+        ("web/node_modules/a/LICENSE", bytes(900, 2)),
+        ("web/node_modules/b/LICENSE", bytes(900, 2)),
+    ];
+    let mut f = fx(&[&tree]);
+    let list = cleanup::regenerable_list(&f.store, f.scan_id()).unwrap();
+    assert!(list.items.is_empty(), "fresh folders must not be suggested");
+
+    age_tree(&f.root().join("web/node_modules"));
+    f.rescan();
+    let list = cleanup::regenerable_list(&f.store, f.scan_id()).unwrap();
+    assert_eq!(list.items.len(), 1);
+    assert_eq!(list.items[0].rel_path, "web/node_modules");
+}
+
+#[cfg(unix)]
 #[test]
 fn regenerable_folders_list_preview_apply_and_undo() {
-    let f = fx(&[&regen_tree()]);
+    if !has_lsof() {
+        return;
+    }
+    let f = aged_regen_fixture();
     let list = cleanup::regenerable_list(&f.store, f.scan_id()).unwrap();
     let got: Vec<(&str, RegenerableKind, &str, u32)> = list
         .items
@@ -710,6 +784,14 @@ fn regenerable_folders_list_preview_apply_and_undo() {
     }
     let abs = f.root().join("tool/target").to_string_lossy().into_owned();
     let sp = cleanup::regenerable_preview(&f.store, &req(&["web/node_modules", &abs])).unwrap();
+    let mut legacy = sp.clone();
+    legacy.keepers.clear();
+    assert_eq!(
+        apply::check_ready(&f.store, &legacy, false)
+            .unwrap_err()
+            .code,
+        ErrorCode::PlanStale
+    );
     assert_eq!(sp.plan.title, "Move 2 dependency folders to Trash");
     assert!(sp
         .plan
@@ -773,9 +855,13 @@ fn regenerable_folders_list_preview_apply_and_undo() {
     assert_eq!(e.message, "This was already undone.");
 }
 
+#[cfg(unix)]
 #[test]
 fn regenerable_folder_plan_is_refused_when_stale_and_undo_needs_location() {
-    let f = fx(&[&regen_tree()]);
+    if !has_lsof() {
+        return;
+    }
+    let f = aged_regen_fixture();
     let req = FolderPathsRequest {
         scan_id: f.scan_id().into(),
         folder_paths: vec!["py/venv".into()],
@@ -795,6 +881,141 @@ fn regenerable_folder_plan_is_refused_when_stale_and_undo_needs_location() {
     let e = undo::check(&f.store, &op).unwrap_err();
     assert_eq!(e.code, ErrorCode::UndoUnavailable);
     assert!(e.message.contains("Restore it from there"), "{}", e.message);
+}
+
+#[cfg(unix)]
+#[test]
+fn regenerable_safeguards_markers_content_age_open_files_and_staleness() {
+    if !has_lsof() {
+        return;
+    }
+    let tag = b"Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+    let tree: Vec<(&str, Vec<u8>)> = vec![
+        ("web/package.json", b"{}".to_vec()),
+        ("web/.vite/cache.bin", bytes(10, 1)),
+        ("web/build/notes.ts", bytes(10, 1)),
+        ("nomarker/.vite/cache.bin", bytes(10, 1)),
+        ("safe-cache/CACHEDIR.TAG", tag.to_vec()),
+        ("safe-cache/data.bin", bytes(10, 1)),
+        (
+            "backup/CACHEDIR.TAG",
+            b"Signature: 8a477f597d28d172789f06886806bc55\n# backup of cargo data\n".to_vec(),
+        ),
+        ("backup/data.bin", bytes(10, 1)),
+        ("web/dist/secret.key", bytes(10, 1)),
+        ("web/node_modules/pkg/x.js", bytes(10, 1)),
+        ("web/.turbo/file.bin", bytes(10, 1)),
+    ];
+    let mut f = fx(&[&tree]);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        f.root().join("web/package.json"),
+        f.root().join("web/dist/link"),
+    )
+    .unwrap();
+    age_tree(f.root());
+    // A recent file makes its otherwise eligible folder ineligible.
+    fs::File::open(f.root().join("web/.turbo/file.bin"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::now())
+        .unwrap();
+    f.scans[0] = scan_with_hidden(&f.store, f.root(), true);
+    let paths = || {
+        cleanup::regenerable_list(&f.store, f.scan_id())
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.rel_path)
+            .collect::<Vec<_>>()
+    };
+    let listed = paths();
+    assert!(listed.contains(&"web/.vite".into()), "{listed:?}");
+    assert!(listed.contains(&"safe-cache".into()), "{listed:?}");
+    for rejected in [
+        "web/build",
+        "web/dist",
+        "nomarker/.vite",
+        "backup",
+        "web/.turbo",
+    ] {
+        assert!(!listed.contains(&rejected.into()), "{rejected}: {listed:?}");
+    }
+
+    let open = fs::File::open(f.root().join("web/node_modules/pkg/x.js")).unwrap();
+    assert!(!paths().contains(&"web/node_modules".into()));
+    drop(open);
+    assert!(paths().contains(&"web/node_modules".into()));
+    let req = FolderPathsRequest {
+        scan_id: f.scan_id().into(),
+        folder_paths: vec!["web/.vite".into()],
+    };
+    let sp = cleanup::regenerable_preview(&f.store, &req).unwrap();
+    write(f.root(), "web/.vite/new.bin", b"new");
+    assert_eq!(f.apply(&sp).unwrap_err().code, ErrorCode::PlanStale);
+    assert!(f.exists("web/.vite/new.bin"));
+    let node_req = FolderPathsRequest {
+        scan_id: f.scan_id().into(),
+        folder_paths: vec!["web/node_modules".into()],
+    };
+    let node_plan = cleanup::regenerable_preview(&f.store, &node_req).unwrap();
+    apply::check_ready(&f.store, &node_plan, false).unwrap();
+    let open = fs::File::open(f.root().join("web/node_modules/pkg/x.js")).unwrap();
+    let done =
+        f.run(|env| apply::apply(env, "op-open-folder", &node_plan, &CancellationToken::new()));
+    assert_eq!(done.status, OperationStatus::Failed);
+    let detail = history::detail(
+        &f.store,
+        &OperationDetailRequest {
+            id: "op-open-folder".into(),
+            page: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(detail.items.len(), 1);
+    assert_eq!(detail.items[0].outcome, ItemOutcome::Failed);
+    drop(open);
+    fs::remove_file(f.root().join("web/package.json")).unwrap();
+    assert_eq!(f.apply(&node_plan).unwrap_err().code, ErrorCode::PlanStale);
+    assert!(f.exists("web/node_modules/pkg/x.js"));
+}
+
+#[cfg(unix)]
+#[test]
+fn regenerable_refuses_git_tracked_build_output() {
+    if !has_lsof()
+        || std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+    {
+        return;
+    }
+    let tree = vec![
+        ("project/package.json", b"{}".to_vec()),
+        ("project/build/output.bin", bytes(10, 1)),
+    ];
+    let mut f = fx(&[&tree]);
+    let project = f.root().join("project");
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&project)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .arg("-C")
+        .arg(&project)
+        .args(["add", "-f", "build/output.bin"])
+        .status()
+        .unwrap()
+        .success());
+    age_tree(f.root());
+    f.rescan();
+    assert!(cleanup::regenerable_list(&f.store, f.scan_id())
+        .unwrap()
+        .items
+        .is_empty());
 }
 
 // ------------------------------------------------- folder duplicates
@@ -1022,7 +1243,9 @@ fn replace_moves_the_row_and_duplicate_groups_follow() {
     assert_eq!(&dst[0].content_hash, new_hash, "the moved file's hash");
 
     // The incrementally rebuilt groups are what a whole rebuild finds.
-    let after = group_paths(&f.page(|_| {}));
+    let incremental = f.page(|_| {});
+    let after = group_paths(&incremental);
+    let incremental_bytes = incremental.items[0].recoverable_bytes;
     let want = vec![vec![
         rel_to_path(f.root(), "Images/photo.jpg")
             .to_string_lossy()
@@ -1033,7 +1256,9 @@ fn replace_moves_the_row_and_duplicate_groups_follow() {
     ]];
     assert_eq!(after, want);
     f.store.dup_sets_mark_stale(f.scan_id()).unwrap();
-    assert_eq!(group_paths(&f.page(|_| {})), want, "a whole rebuild agrees");
+    let rebuilt = f.page(|_| {});
+    assert_eq!(group_paths(&rebuilt), want, "a whole rebuild agrees");
+    assert_eq!(rebuilt.items[0].recoverable_bytes, incremental_bytes);
     let undo_store_rows = f.store.files_for_scan(f.scan_id()).unwrap().len();
 
     // Undo restores the replaced file's row (parked, not lost).

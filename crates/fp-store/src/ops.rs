@@ -180,7 +180,6 @@ pub struct JournalCounts {
 #[serde(rename_all = "camelCase", default)]
 struct PrunedTotals {
     counts: JournalCounts,
-    bytes_freed: u64,
     duplicates_removed: u32,
     files_organised: u32,
 }
@@ -190,8 +189,6 @@ struct PrunedTotals {
 const REPLACE_TRASH: &str = "EXISTS (SELECT 1 FROM journal c WHERE c.operation_id = j.operation_id
     AND c.seq = j.seq - 1 AND c.action <> 'trash' AND c.dst_path = j.src_path)";
 
-/// Lifetime contributions of journal rows, grouped by operation (`j`
-/// joined to `o`). Undone rows have status `undone` and don't count.
 struct JournalWrite<'a>(&'a Store);
 
 impl Drop for JournalWrite<'_> {
@@ -202,10 +199,13 @@ impl Drop for JournalWrite<'_> {
     }
 }
 
+/// Lifetime contributions of journal rows, grouped by operation (`j`
+/// joined to `o`). Undone rows have status `undone` and don't count.
+/// Journaled file sizes are intentionally not counted as freed bytes:
+/// moving an item to Trash doesn't establish that storage was reclaimed.
 fn lifetime_sql(cond: &str) -> String {
     format!(
         "SELECT
-            COALESCE(SUM(CASE WHEN j.action = 'trash' AND j.status = 'done' THEN j.size_bytes END), 0),
             COALESCE(SUM(o.kind = 'duplicates' AND j.status = 'done'
                 AND (j.action = 'move' OR (j.action = 'trash' AND NOT {REPLACE_TRASH}))), 0),
             COALESCE(SUM(o.kind IN ('categorize', 'rule') AND j.status = 'done'
@@ -213,6 +213,37 @@ fn lifetime_sql(cond: &str) -> String {
          FROM journal j JOIN operations o ON o.id = j.operation_id
          WHERE o.kind NOT IN ('undo', 'scan') AND {cond}"
     )
+}
+
+fn journal_counts_for(conn: &rusqlite::Connection, op: &str) -> StoreResult<JournalCounts> {
+    Ok(conn.query_row(
+        "WITH j AS (
+            SELECT j.status,
+                   NOT (j.action = 'archive'
+                        OR (j.action = 'trash' AND EXISTS (
+                            SELECT 1 FROM journal p
+                             WHERE p.operation_id = j.operation_id AND p.seq = j.seq - 1
+                               AND p.action IN ('move', 'copy', 'rename')
+                               AND p.dst_path = j.src_path))) AS item
+              FROM journal j WHERE j.operation_id = ?1)
+         SELECT
+            COALESCE(SUM(item), 0),
+            COALESCE(SUM(item AND status IN ('done', 'undone')), 0),
+            COALESCE(SUM(item AND status = 'failed'), 0),
+            COALESCE(SUM(item AND status = 'skipped'), 0),
+            COALESCE(SUM(status = 'done'), 0)
+         FROM j",
+        params![op],
+        |r| {
+            Ok(JournalCounts {
+                items: r.get(0)?,
+                succeeded: r.get(1)?,
+                failed: r.get(2)?,
+                skipped: r.get(3)?,
+                done_rows: r.get(4)?,
+            })
+        },
+    )?)
 }
 
 /// `%` and `_` match themselves in a LIKE with `ESCAPE '\\'`.
@@ -707,34 +738,7 @@ impl Store {
         if let Some(t) = self.pruned_totals(op)? {
             return Ok(t.counts);
         }
-        Ok(self.read().query_row(
-            "WITH j AS (
-                SELECT j.status,
-                       NOT (j.action = 'archive'
-                            OR (j.action = 'trash' AND EXISTS (
-                                SELECT 1 FROM journal p
-                                 WHERE p.operation_id = j.operation_id AND p.seq = j.seq - 1
-                                   AND p.action IN ('move', 'copy', 'rename')
-                                   AND p.dst_path = j.src_path))) AS item
-                  FROM journal j WHERE j.operation_id = ?1)
-             SELECT
-                COALESCE(SUM(item), 0),
-                COALESCE(SUM(item AND status IN ('done', 'undone')), 0),
-                COALESCE(SUM(item AND status = 'failed'), 0),
-                COALESCE(SUM(item AND status = 'skipped'), 0),
-                COALESCE(SUM(status = 'done'), 0)
-             FROM j",
-            params![op],
-            |r| {
-                Ok(JournalCounts {
-                    items: r.get(0)?,
-                    succeeded: r.get(1)?,
-                    failed: r.get(2)?,
-                    skipped: r.get(3)?,
-                    done_rows: r.get(4)?,
-                })
-            },
-        )?)
+        journal_counts_for(&self.read(), op)
     }
 
     fn pruned_totals(&self, op: &str) -> StoreResult<Option<PrunedTotals>> {
@@ -799,32 +803,14 @@ impl Store {
         };
         let now = fp_core::time::now();
         for id in &ids {
-            let mut counts: JournalCounts = tx.query_row(
-                "SELECT
-                    COALESCE(SUM(action <> 'trash'), 0),
-                    COALESCE(SUM(action <> 'trash' AND status IN ('done', 'undone')), 0),
-                    COALESCE(SUM(action <> 'trash' AND status = 'failed'), 0),
-                    COALESCE(SUM(action <> 'trash' AND status = 'skipped'), 0)
-                 FROM journal WHERE operation_id = ?1",
-                params![id],
-                |r| {
-                    Ok(JournalCounts {
-                        items: r.get(0)?,
-                        succeeded: r.get(1)?,
-                        failed: r.get(2)?,
-                        skipped: r.get(3)?,
-                        done_rows: 0,
-                    })
-                },
-            )?;
+            let mut counts = journal_counts_for(&tx, &id)?;
             counts.done_rows = 0;
-            let (bytes, dups, organised): (i64, i64, i64) =
+            let (dups, organised): (i64, i64) =
                 tx.query_row(&lifetime_sql("o.id = ?1"), params![id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?))
                 })?;
             let kept = PrunedTotals {
                 counts,
-                bytes_freed: bytes.max(0) as u64,
                 duplicates_removed: dups.clamp(0, u32::MAX as i64) as u32,
                 files_organised: organised.clamp(0, u32::MAX as i64) as u32,
             };
@@ -842,7 +828,6 @@ impl Store {
         Ok(ids.len() as u32)
     }
 
-    /// Space freed, duplicates removed and files organised so far.
     /// Marks a write that can change the lifetime totals; the counter moves
     /// when the guard drops, i.e. after the write committed, so a total
     /// computed from a snapshot before the commit is never cached as current.
@@ -874,12 +859,14 @@ impl Store {
 
     fn lifetime_totals_uncached(&self) -> StoreResult<LifetimeTotals> {
         let conn = self.read();
-        let (bytes, dups, organised): (i64, i64, i64) =
+        let (dups, organised): (i64, i64) =
             conn.query_row(&lifetime_sql("o.pruned_at IS NULL"), [], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?))
             })?;
         let mut t = LifetimeTotals {
-            bytes_freed: bytes.max(0) as u64,
+            // The current journal has no operation-attributable reclaimed-byte
+            // measurement. In particular, Trash row sizes are not free space.
+            bytes_freed: None,
             duplicates_removed: dups.clamp(0, u32::MAX as i64) as u32,
             files_organised: organised.clamp(0, u32::MAX as i64) as u32,
         };
@@ -892,7 +879,6 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         for raw in kept {
             let p: PrunedTotals = serde_json::from_str(&raw).unwrap_or_default();
-            t.bytes_freed = t.bytes_freed.saturating_add(p.bytes_freed);
             t.duplicates_removed = t.duplicates_removed.saturating_add(p.duplicates_removed);
             t.files_organised = t.files_organised.saturating_add(p.files_organised);
         }
@@ -1182,11 +1168,11 @@ mod tests {
         assert_eq!(
             before,
             LifetimeTotals {
-                bytes_freed: 107,
+                bytes_freed: None,
                 duplicates_removed: 1,
                 files_organised: 2,
             },
-            "undone rows and Replace trash don't count as duplicates"
+            "journal sizes are not evidence of reclaimed bytes"
         );
         let counts = s.journal_counts("op-old").unwrap();
         assert_eq!(
@@ -1205,6 +1191,26 @@ mod tests {
             before,
             "pruning keeps the totals"
         );
+        s.conn()
+            .execute(
+                "UPDATE operations SET pruned_totals = ?2 WHERE id = ?1",
+                params![
+                    "op-old",
+                    serde_json::json!({
+                        "counts": kept,
+                        "bytesFreed": 107,
+                        "duplicatesRemoved": 0,
+                        "filesOrganised": 0
+                    })
+                    .to_string()
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            s.lifetime_totals().unwrap().bytes_freed,
+            None,
+            "legacy Trash-size estimates are not reported as freed bytes"
+        );
         assert_eq!(s.history_prune("2026-01-15T00:00:00Z").unwrap(), 0);
     }
 
@@ -1222,8 +1228,9 @@ mod tests {
             error_code: None,
         };
         // Duplicates sent to the Trash: every row is an item.
-        s.operation_insert(&op("op-t", "2026-01-01T00:00:00Z"))
-            .unwrap();
+        let mut trash_op = op("op-t", "2026-01-01T00:00:00Z");
+        trash_op.status = OperationStatus::Completed;
+        s.operation_insert(&trash_op).unwrap();
         for (i, st) in [ItemOutcome::Done, ItemOutcome::Done, ItemOutcome::Failed]
             .into_iter()
             .enumerate()
@@ -1239,8 +1246,9 @@ mod tests {
 
         // A Replace: the trash row that cleared the destination isn't an item,
         // but a later unrelated trash row is.
-        s.operation_insert(&op("op-r", "2026-01-01T00:00:00Z"))
-            .unwrap();
+        let mut replace_op = op("op-r", "2026-01-01T00:00:00Z");
+        replace_op.status = OperationStatus::Completed;
+        s.operation_insert(&replace_op).unwrap();
         let rows = [
             row(0, ActionKind::Move, "/a/x", Some("/b/x"), ItemOutcome::Done),
             row(1, ActionKind::Trash, "/b/x", None, ItemOutcome::Done),
@@ -1262,5 +1270,29 @@ mod tests {
             .filter(|&i| JournalRow::is_item(&rows, i))
             .collect();
         assert_eq!(items, [0, 2], "Rust rule matches the SQL one");
+
+        assert_eq!(s.history_prune("2026-01-02T00:00:00Z").unwrap(), 2);
+        assert_eq!(
+            s.journal_counts("op-t").unwrap(),
+            JournalCounts {
+                items: 3,
+                succeeded: 2,
+                failed: 1,
+                skipped: 0,
+                done_rows: 0,
+            },
+            "pruning preserves standalone Trash rows in History counts"
+        );
+        assert_eq!(
+            s.journal_counts("op-r").unwrap(),
+            JournalCounts {
+                items: 2,
+                succeeded: 2,
+                failed: 0,
+                skipped: 0,
+                done_rows: 0,
+            },
+            "pruning excludes Replace Trash and archive rows just like live counts"
+        );
     }
 }

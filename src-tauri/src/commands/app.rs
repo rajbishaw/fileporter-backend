@@ -3,8 +3,9 @@
 use std::time::Instant;
 
 use fp_core::dto::{
-    CancelRequest, Capabilities, JobStarted, OperationStatus, Os, PingResponse, Settings,
-    SettingsPatch, SimulateJobRequest, UpdateInfo,
+    CancelRequest, Capabilities, ComputerAccessStatus, JobStarted, OpenPrivacySettingsRequest,
+    OperationStatus, Os, PingResponse, Settings, SettingsPatch, SimulateJobRequest,
+    SpaceInsightsSummary, UpdateInfo, VolumeStorageSummary,
 };
 use fp_core::events::{self, OpCompleted, OpPhase, OpProgress};
 use fp_core::{ids, AppError, AppResult, ErrorCode};
@@ -109,6 +110,30 @@ pub async fn app_update_install<R: Runtime>(app: AppHandle<R>) -> AppResult<()> 
     // Windows: the installer has already closed the app. macOS: the new
     // app is in place; start it.
     app.restart();
+}
+
+#[tauri::command]
+pub async fn storage_volumes() -> AppResult<VolumeStorageSummary> {
+    blocking(|| {
+        fp_fs::disk::volumes()
+            .map_err(|e| AppError::internal(format!("Could not list local volumes: {e}")))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn space_insights() -> AppResult<SpaceInsightsSummary> {
+    blocking(|| Ok(fp_fs::insights::measure())).await
+}
+
+#[tauri::command]
+pub async fn computer_access_status() -> AppResult<ComputerAccessStatus> {
+    blocking(platform::computer_access_status).await
+}
+
+#[tauri::command]
+pub async fn open_privacy_settings(req: OpenPrivacySettingsRequest) -> AppResult<()> {
+    platform::open_privacy_settings(req.pane)
 }
 
 // ------------------------------------------------------------ settings

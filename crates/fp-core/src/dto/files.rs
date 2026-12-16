@@ -55,6 +55,11 @@ pub struct FileItem {
     pub extension: Option<String>,
     #[ts(type = "number")]
     pub size_bytes: u64,
+    /// Filesystem-reported allocation; APFS clone-shared extents may be
+    /// counted more than once. Absent when the platform doesn't report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub allocated_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub created_at: Option<Timestamp>,
@@ -157,6 +162,17 @@ pub struct ScanSummary {
     pub folders_scanned: u32,
     #[ts(type = "number")]
     pub total_bytes: u64,
+    /// Filesystem-reported allocation sums, deduplicating hard links only.
+    /// APFS clones (including exact full clones) and partially shared extents may
+    /// be counted more than once; this is not a guaranteed upper bound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub allocated_bytes: Option<u64>,
+    /// Filesystem-reported lower-bound estimate of bytes exclusively owned
+    /// by scanned files (currently APFS). This is separate from allocatedBytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub private_bytes: Option<u64>,
     pub finished_at: Timestamp,
     /// `true` once a watched folder changed after this scan finished (or
     /// while it ran). Rescan to refresh. Best effort: watching may be off.
@@ -166,4 +182,30 @@ pub struct ScanSummary {
     /// effort; one file can count more than once).
     #[serde(default)]
     pub changed_since_scan: u32,
+    /// Protected, unavailable, or cloud-only paths skipped during the scan. Capped at 50.
+    #[serde(default)]
+    pub skipped_protected: Vec<SkippedProtectedPath>,
+    /// Total protected, unavailable, or intentionally skipped paths, including
+    /// those omitted from `skippedProtected` due to the cap.
+    #[serde(default)]
+    pub skipped_protected_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SkippedProtectedPath {
+    /// Path relative to the scanned folder, using `/` separators.
+    pub path: String,
+    pub reason: ProtectedFolderSkipReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum ProtectedFolderSkipReason {
+    Tcc,
+    Permission,
+    Unavailable,
+    Cloud,
 }

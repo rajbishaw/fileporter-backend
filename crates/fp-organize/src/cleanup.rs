@@ -3,7 +3,10 @@
 //! only ever move whole folders to the Trash, never part of one.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::Path;
+use std::process::Command;
+use std::time::{Duration, SystemTime};
 
 use fp_core::dto::{
     DuplicateFolder, FolderDuplicateSet, FolderDuplicatesListRequest, FolderDuplicatesPage,
@@ -39,6 +42,12 @@ const SIBLING_MARKERS: &[&str] = &[
     "Gemfile",
     "Podfile",
     "bower.json",
+    "pubspec.yaml",
+    "Package.swift",
+    "Cartfile",
+    ".terraform.lock.hcl",
+    "ruff.toml",
+    ".ruff.toml",
 ];
 
 /// Names of every file per folder, for the marker checks.
@@ -57,7 +66,12 @@ impl Markers {
 
 /// Is folder `name` in `dir` regenerable? Returns its kind and how to
 /// restore it.
-fn regenerable(m: &Markers, dir: &str, name: &str) -> Option<(RegenerableKind, String)> {
+fn regenerable(
+    m: &Markers,
+    root: &Path,
+    dir: &str,
+    name: &str,
+) -> Option<(RegenerableKind, String)> {
     let full = if dir.is_empty() {
         name.to_string()
     } else {
@@ -80,9 +94,15 @@ fn regenerable(m: &Markers, dir: &str, name: &str) -> Option<(RegenerableKind, S
     ];
     let python = ["requirements.txt", "pyproject.toml", "setup.py", "Pipfile"];
     let found = match name {
-        "node_modules" => (RegenerableKind::Packages, js().to_string()),
-        "bower_components" => (RegenerableKind::Packages, "bower install".into()),
-        ".terraform" => (RegenerableKind::Terraform, "terraform init".into()),
+        "node_modules" if m.has(dir, "package.json") => {
+            (RegenerableKind::Packages, js().to_string())
+        }
+        "bower_components" if m.has(dir, "bower.json") => {
+            (RegenerableKind::Packages, "bower install".into())
+        }
+        ".terraform" if m.has(dir, ".terraform.lock.hcl") => {
+            (RegenerableKind::Terraform, "terraform init".into())
+        }
         "venv" | ".venv" => {
             if !(m.has(&full, "pyvenv.cfg") || m.any(dir, &python)) {
                 return None;
@@ -102,6 +122,10 @@ fn regenerable(m: &Markers, dir: &str, name: &str) -> Option<(RegenerableKind, S
             RegenerableKind::Cache,
             "Nothing to do: Python creates it again when needed".into(),
         ),
+        ".ruff_cache" if m.any(dir, &["pyproject.toml", "ruff.toml", ".ruff.toml"]) => (
+            RegenerableKind::Cache,
+            "Nothing to do: Ruff creates it again when needed".into(),
+        ),
         ".tox" => (RegenerableKind::Cache, "tox".into()),
         ".gradle" if m.any(dir, &gradle) => (RegenerableKind::Cache, "gradle build".into()),
         "target" if m.has(dir, "Cargo.toml") => {
@@ -118,6 +142,25 @@ fn regenerable(m: &Markers, dir: &str, name: &str) -> Option<(RegenerableKind, S
         ".next" | ".nuxt" if m.has(dir, "package.json") => {
             (RegenerableKind::BuildOutput, "npm run build".into())
         }
+        ".turbo" | ".vite" | ".parcel-cache" | ".nx" | ".svelte-kit" | ".angular" | ".astro"
+        | ".docusaurus" | "coverage" | ".nyc_output"
+            if m.has(dir, "package.json") =>
+        {
+            (RegenerableKind::Cache, "npm run build".into())
+        }
+        ".dart_tool" if m.has(dir, "pubspec.yaml") => {
+            (RegenerableKind::Packages, "dart pub get".into())
+        }
+        ".build" if m.has(dir, "Package.swift") => {
+            (RegenerableKind::BuildOutput, "swift build".into())
+        }
+        "Build" if dir.rsplit('/').next() == Some("Carthage") && m.has(parent(dir), "Cartfile") => {
+            (RegenerableKind::Vendor, "carthage bootstrap".into())
+        }
+        "DerivedData" if has_xcode_project(&fp_fs::scan::rel_to_path(root, dir)) => (
+            RegenerableKind::BuildOutput,
+            "Build the Xcode project again".into(),
+        ),
         "Pods" if m.has(dir, "Podfile") => (RegenerableKind::Vendor, "pod install".into()),
         "vendor" if m.has(dir, "composer.json") => {
             (RegenerableKind::Vendor, "composer install".into())
@@ -129,18 +172,190 @@ fn regenerable(m: &Markers, dir: &str, name: &str) -> Option<(RegenerableKind, S
     Some(found)
 }
 
+fn has_xcode_project(dir: &Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_string_lossy().ends_with(".xcodeproj")
+                && std::fs::symlink_metadata(entry.path()).is_ok_and(|m| m.is_dir())
+                && std::fs::symlink_metadata(entry.path().join("project.pbxproj"))
+                    .is_ok_and(|m| m.is_file())
+        })
+    })
+}
+
+const MIN_AGE: Duration = Duration::from_secs(7 * 86_400);
+
+fn protected_content(name: &str, build_output: bool) -> bool {
+    let name = name.to_ascii_lowercase();
+    name == ".git"
+        || name == ".hg"
+        || name == ".svn"
+        || name == ".ssh"
+        || name == ".env"
+        || name.starts_with(".env.")
+        || name.contains("tfstate")
+        || name.ends_with(".pem")
+        || name.ends_with(".key")
+        || name.ends_with(".p12")
+        || name.ends_with(".pdf")
+        || name.ends_with(".docx")
+        || (build_output
+            && [
+                ".js", ".jsx", ".ts", ".tsx", ".rs", ".py", ".java", ".swift", ".dart", ".md",
+            ]
+            .iter()
+            .any(|ext| name.ends_with(ext)))
+}
+
+/// Validate the entire live tree, including entries omitted by the scan.
+/// Unknown, changed, recent, linked, or potentially authored content is not
+/// safe to offer as a whole-folder cleanup.
+fn safe_tree(
+    root: &Path,
+    rel: &str,
+    records: &HashMap<String, fp_store::files::FileRecord>,
+    expected_count: u32,
+) -> bool {
+    let base = fp_fs::scan::rel_to_path(root, rel);
+    let build_output = matches!(
+        base.file_name().and_then(|n| n.to_str()),
+        Some("build" | "dist")
+    );
+    let mut pending = vec![base.clone()];
+    let mut count = 0usize;
+    while let Some(dir) = pending.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            return false;
+        };
+        if !meta.is_dir()
+            || !meta
+                .modified()
+                .ok()
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .is_some_and(|age| age >= MIN_AGE)
+        {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            if protected_content(&entry.file_name().to_string_lossy(), build_output) {
+                return false;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.is_file() {
+                let Ok(relative) = path.strip_prefix(root) else {
+                    return false;
+                };
+                let key = relative
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let Some(record) = records.get(&key) else {
+                    return false;
+                };
+                let modified = meta.modified().ok();
+                if record.item.is_symlink
+                    || record.item.is_placeholder
+                    || meta.len() != record.item.size_bytes
+                    || modified.map(fp_core::time::to_rfc3339) != record.item.modified_at
+                    || !modified
+                        .and_then(|t| SystemTime::now().duration_since(t).ok())
+                        .is_some_and(|age| age >= MIN_AGE)
+                {
+                    return false;
+                }
+                count += 1;
+            } else {
+                return false;
+            }
+        }
+    }
+    count == expected_count as usize && !tracked_content(&base) && !in_use_or_unknown(&base)
+}
+
+fn tracked_content(path: &Path) -> bool {
+    if !path.ancestors().any(|p| p.join(".git").exists()) {
+        return false;
+    }
+    Command::new("git")
+        .args(["-C"])
+        .arg(path)
+        .args(["ls-files", "-z", "--", "."])
+        .output()
+        .map_or(true, |out| !out.status.success() || !out.stdout.is_empty())
+}
+
+fn in_use_or_unknown(path: &Path) -> bool {
+    // lsof's exit status 1 means no matching open files. Other failures
+    // leave the state unknown and are treated as unsafe.
+    Command::new("lsof")
+        .args(["-n", "-P", "-F", "n", "+D"])
+        .arg(path)
+        .output()
+        .map_or(true, |out| {
+            !out.stdout.is_empty()
+                || !out.stderr.is_empty()
+                || !(out.status.success() || out.status.code() == Some(1))
+        })
+}
+
+fn known_cache_tag(path: &Path) -> bool {
+    let tag = path.join("CACHEDIR.TAG");
+    if !std::fs::symlink_metadata(&tag).is_ok_and(|m| m.is_file() && m.len() <= 4096) {
+        return false;
+    }
+    let mut text = String::new();
+    std::fs::File::open(tag)
+        .and_then(|f| f.take(4097).read_to_string(&mut text))
+        .is_ok()
+        && text.lines().next().map(str::trim_end)
+            == Some("Signature: 8a477f597d28d172789f06886806bc55")
+        && {
+            let text = text.to_ascii_lowercase();
+            text.lines().any(|line| {
+                matches!(
+                    line.trim(),
+                    "# this file is a cache directory tag created by cargo."
+                        | "# this file is a cache directory tag created by swiftpm."
+                        | "# this file is a cache directory tag created by swift package manager."
+                )
+            })
+        }
+}
+
 /// Top-most regenerable folders of a scan, biggest first.
 pub fn regenerable_list(store: &Store, scan_id: &str) -> Result<RegenerableFolders, AppError> {
     let (scan, root) = completed_scan(store, scan_id)?;
     let rows = store.files_tree(scan_id)?;
     let mut by_dir: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut tagged = HashSet::new();
     for r in &rows {
         let (dir, name) = r.rel_path.rsplit_once('/').unwrap_or(("", &r.rel_path));
-        if SIBLING_MARKERS.contains(&name) || name == "pyvenv.cfg" {
+        let path = fp_fs::scan::rel_to_path(&root, &r.rel_path);
+        if r.plain
+            && (SIBLING_MARKERS.contains(&name) || name == "pyvenv.cfg")
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        {
             by_dir
                 .entry(dir.to_string())
                 .or_default()
                 .insert(name.to_string());
+        }
+        if name == "CACHEDIR.TAG"
+            && r.plain
+            && !dir.is_empty()
+            && known_cache_tag(&fp_fs::scan::rel_to_path(&root, dir))
+        {
+            tagged.insert(dir.to_string());
         }
     }
     let m = Markers { by_dir };
@@ -168,7 +383,15 @@ pub fn regenerable_list(store: &Store, scan_id: &str) -> Result<RegenerableFolde
             if no.contains(here) {
                 continue;
             }
-            match regenerable(&m, up, seg) {
+            let candidate = regenerable(&m, &root, up, seg).or_else(|| {
+                tagged.contains(here).then(|| {
+                    (
+                        RegenerableKind::Cache,
+                        "Rebuild with Cargo or SwiftPM".into(),
+                    )
+                })
+            });
+            match candidate {
                 Some((kind, hint)) => {
                     found.insert(here.to_string(), (kind, hint, r.size, 1));
                     break;
@@ -179,8 +402,14 @@ pub fn regenerable_list(store: &Store, scan_id: &str) -> Result<RegenerableFolde
             }
         }
     }
+    let records: HashMap<_, _> = store
+        .files_for_scan(scan_id)?
+        .into_iter()
+        .map(|r| (r.rel_path.clone(), r))
+        .collect();
     let mut items: Vec<RegenerableFolder> = found
         .into_iter()
+        .filter(|(rel, (_, _, _, count))| safe_tree(&root, rel, &records, *count))
         .map(|(rel, (kind, hint, bytes, files))| {
             let project = parent(&rel).to_string();
             let project_name = if project.is_empty() {
@@ -294,6 +523,12 @@ pub fn regenerable_preview(
         "Move {n} dependency folder{} to Trash",
         if n == 1 { "" } else { "s" }
     );
+    // Directory keepers with this sentinel identify regenerable plans for
+    // revalidation; ordinary duplicate keepers are files with real sizes.
+    let safety_checks = rels
+        .iter()
+        .map(|rel| (fp_fs::scan::rel_to_path(&root, rel), u64::MAX))
+        .collect();
     b.finish(
         store,
         PlanKind::Duplicates,
@@ -302,7 +537,7 @@ pub fn regenerable_preview(
         vec![scan.folder.id],
         &req.scan_id,
         root,
-        vec![],
+        safety_checks,
     )
 }
 
@@ -422,4 +657,40 @@ pub fn folder_duplicates_preview(
         root,
         vec![],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_project_folders_require_their_own_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty = Markers {
+            by_dir: HashMap::new(),
+        };
+        let cases = [
+            (".vite", "package.json"),
+            ("coverage", "package.json"),
+            (".dart_tool", "pubspec.yaml"),
+            (".build", "Package.swift"),
+            (".ruff_cache", "ruff.toml"),
+        ];
+        for (name, marker) in cases {
+            assert!(regenerable(&empty, dir.path(), "", name).is_none());
+            let markers = Markers {
+                by_dir: HashMap::from([("".into(), HashSet::from([marker.into()]))]),
+            };
+            assert!(regenerable(&markers, dir.path(), "", name).is_some());
+        }
+        let markers = Markers {
+            by_dir: HashMap::from([("".into(), HashSet::from(["Cartfile".into()]))]),
+        };
+        assert!(regenerable(&markers, dir.path(), "", "Carthage").is_none());
+        assert!(regenerable(&markers, dir.path(), "Carthage", "Build").is_some());
+        assert!(regenerable(&empty, dir.path(), "", "DerivedData").is_none());
+        std::fs::create_dir(dir.path().join("App.xcodeproj")).unwrap();
+        std::fs::write(dir.path().join("App.xcodeproj/project.pbxproj"), b"").unwrap();
+        assert!(regenerable(&empty, dir.path(), "", "DerivedData").is_some());
+    }
 }

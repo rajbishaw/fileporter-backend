@@ -1,0 +1,44 @@
+{
+  "command": "space_insights",
+  "cases": [
+    {
+      "name": "measured",
+      "response": {
+        "supported": true,
+        "measuredAt": "2026-12-12T09:41:00Z",
+        "measuredBytes": 104857600,
+        "complete": false,
+        "items": [
+          {
+            "id": "user-caches",
+            "label": "User application caches",
+            "location": "~/Library/Caches",
+            "status": "measured",
+            "bytes": 104857600,
+            "fileCount": 83,
+            "sizeBasis": "allocated"
+          },
+          {
+            "id": "xcode-archives",
+            "label": "Xcode Archives",
+            "location": "~/Library/Developer/Xcode/Archives",
+            "status": "unavailable",
+            "fileCount": 0,
+            "sizeBasis": "allocated",
+            "note": "The known location does not exist."
+          }
+        ]
+      }
+    },
+    {
+      "name": "unsupported",
+      "response": {
+        "supported": false,
+        "measuredAt": "2026-12-12T09:41:00Z",
+        "measuredBytes": 0,
+        "complete": false,
+        "items": []
+      }
+    }
+  ]
+}

@@ -19,6 +19,9 @@ pub enum SuggestionKind {
     /// `crdownload`, `download`), or a FilePorter `.fporter-part` file older
     /// than 7 days.
     Temporary,
+    /// An older installer or disk image in a Downloads or Desktop folder.
+    /// This does not imply that the application is installed.
+    Installer,
     /// A copy in a duplicate group other than the copy suggested to keep.
     /// Only from a scan whose duplicate check finished.
     Duplicates,
@@ -32,7 +35,7 @@ pub const LARGE_FILE_BYTES: u64 = 500_000_000;
 pub const OLD_FILE_DAYS: u32 = 365;
 
 /// `suggestions_list` request: one page of suggestions for a scan. Kinds are
-/// listed in the order given (default: large, temporary, duplicates, old).
+/// listed in the order given (default: large, temporary, installer, duplicates, old).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]

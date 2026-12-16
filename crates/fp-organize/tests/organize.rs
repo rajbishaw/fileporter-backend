@@ -95,6 +95,7 @@ fn rescan_marking(store: &Store, root: &Path, online_only: &[&str]) -> String {
                 folders: 0,
                 bytes: 0,
                 skipped: 0,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -636,6 +637,30 @@ fn find_dupes(fx: &Fixture) -> fp_core::events::OpCompleted {
     )
 }
 
+fn allocated_recoverable_bytes(store: &Store, scan_id: &str, paths: &[String]) -> u64 {
+    let files = store.files_for_scan(scan_id).unwrap();
+    let mut identities = Vec::new();
+    let allocations: Vec<u64> = paths
+        .iter()
+        .map(|path| {
+            let file = files
+                .iter()
+                .find(|file| file.rel_path == *path)
+                .unwrap_or_else(|| panic!("missing scanned fixture file {path}"));
+            assert!(file.hard_link_count.is_none_or(|count| count == 1));
+            if let Some(identity) = &file.file_identity {
+                assert!(
+                    !identities.contains(identity),
+                    "fixture paths unexpectedly share a hard-link identity"
+                );
+                identities.push(identity.clone());
+            }
+            file.item.allocated_bytes.unwrap_or(file.item.size_bytes)
+        })
+        .collect();
+    allocations.iter().sum::<u64>() - allocations.iter().max().copied().unwrap_or(0)
+}
+
 fn dup_fixture() -> Fixture {
     let big = vec![7u8; 100_000];
     let mut near = big.clone();
@@ -686,7 +711,11 @@ fn duplicate_detection_groups_and_suggests_oldest() {
         "near.jpg differs after 64 KB: not a duplicate"
     );
     assert_eq!(img.size_bytes, 100_000);
-    assert_eq!(img.recoverable_bytes, 200_000);
+    let image_paths = ["IMG.jpg", "copies/IMG copy.jpg", "IMG (1).jpg"].map(str::to_string);
+    assert_eq!(
+        img.recoverable_bytes,
+        allocated_recoverable_bytes(&fx.store, &fx.scan_id, &image_paths)
+    );
     let keep = img
         .files
         .iter()
@@ -796,8 +825,16 @@ fn duplicate_groups_are_paged_and_large_groups_capped() {
     };
     let p1 = duplicates::page(&store, &req(None)).unwrap();
     assert_eq!((p1.group_count, p1.file_count), (3, 64));
-    assert_eq!(p1.recoverable_bytes, 59 * 1000 + 50_000 + 10);
-    // Most space to free first: 59 x 1000 bytes, then 50,000.
+    let many_paths: Vec<String> = (0..60).map(|i| format!("many/copy {i:02}.bin")).collect();
+    let expected_recoverable_bytes = allocated_recoverable_bytes(&store, &scan_id, &many_paths)
+        + allocated_recoverable_bytes(&store, &scan_id, &["big1.bin".into(), "big2.bin".into()])
+        + allocated_recoverable_bytes(
+            &store,
+            &scan_id,
+            &["small1.bin".into(), "small2.bin".into()],
+        );
+    assert_eq!(p1.recoverable_bytes, expected_recoverable_bytes);
+    // The many-copy group has the largest estimated recovery.
     assert_eq!(p1.items[0].file_count, 60);
     assert_eq!(p1.items[0].files.len(), DUPLICATE_GROUP_FILES, "capped");
     assert_eq!(
@@ -2051,6 +2088,48 @@ fn summary(fx: &Fixture, op: &str) -> OperationSummary {
 }
 
 #[test]
+fn insight_cleanup_rechecks_each_item_after_prior_mutations() {
+    for revoke_grant in [false, true] {
+        let fx = fixture(&[("a.tmp", b"a"), ("b.tmp", b"b")]);
+        let mut sp = file_cleanup::preview(
+            &fx.store,
+            &cleanup_req(&fx, &["a.tmp", "b.tmp"], CleanupAction::Trash),
+        )
+        .unwrap();
+        sp.insight_roots = vec![fx.root.clone()];
+        sp.insight_policy_version = 1;
+        apply::check_ready(&fx.store, &sp, false).unwrap();
+        let second = sp.items[1].src.clone();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let trash = |path: &Path| {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                if revoke_grant {
+                    fx.store.folder_revoke(&sp.folder_ids[0]).unwrap();
+                } else {
+                    fs::write(&second, b"changed").unwrap();
+                }
+            }
+            fp_fs::trash::move_to_folder(fx.bin.path(), path)
+        };
+        let env = Env {
+            store: &fx.store,
+            sink: &fx.rec,
+            trash: &trash,
+        };
+        let done = apply::apply(&env, "op-insight-check", &sp, &CancellationToken::new());
+        assert_eq!(
+            (done.status, done.succeeded, done.failed),
+            (OperationStatus::Partial, 1, 1)
+        );
+        assert!(second.exists());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let detail = history::detail(&fx.store, &detail_req("op-insight-check")).unwrap();
+        assert_eq!(detail.items.len(), 2);
+        assert_eq!(detail.items[1].outcome, ItemOutcome::Failed);
+    }
+}
+
+#[test]
 fn cleanup_trash_and_move_with_undo() {
     let fx = fixture(&[("a.tmp", b"a"), ("dl/b.crdownload", b"bb"), ("c.txt", b"c")]);
     let sp = file_cleanup::preview(
@@ -2521,6 +2600,62 @@ fn expired_plan_and_partial_failure_then_undo() {
 }
 
 #[test]
+fn installer_suggestion_uses_cleanup_preview_history_and_undo() {
+    let mut fx = fixture(&[
+        ("Downloads/setup.dmg", b"installer"),
+        ("Downloads/fresh.pkg", b"new"),
+        ("Documents/other.dmg", b"other"),
+    ]);
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 86_400);
+    fs::File::open(fx.root.join("Downloads/setup.dmg"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    fs::File::open(fx.root.join("Documents/other.dmg"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    fx.scan_id = rescan(&fx.store, &fx.root);
+    let page = suggest::list(
+        &fx.store,
+        &SuggestionsListRequest {
+            scan_id: fx.scan_id.clone(),
+            kinds: Some(vec![SuggestionKind::Installer]),
+            large_file_bytes: None,
+            older_than_days: None,
+            page: Default::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].name, "setup.dmg");
+    assert!(page.items[0].reason.contains("check"));
+    let sp = file_cleanup::preview(
+        &fx.store,
+        &CleanupPreviewRequest {
+            scan_id: fx.scan_id.clone(),
+            file_ids: vec![page.items[0].file_id.clone()],
+            action: CleanupAction::Trash,
+            dest_folder_id: None,
+            archive_name: None,
+        },
+    )
+    .unwrap();
+    assert!(fx.exists("Downloads/setup.dmg"));
+    assert_eq!(
+        fx.apply(&sp.plan.plan_id, false).unwrap().status,
+        OperationStatus::Completed
+    );
+    assert!(!fx.exists("Downloads/setup.dmg"));
+    assert!(history::list(&fx.store, &Default::default()).unwrap().items[0].undoable);
+    let check = undo::check(&fx.store, "op-1").unwrap();
+    let done =
+        fx.run(|env| undo::undo(env, "op-undo-installer", &check, &CancellationToken::new()));
+    assert_eq!(done.status, OperationStatus::Completed);
+    assert!(fx.exists("Downloads/setup.dmg"));
+}
+
+#[test]
 fn suggestions_list_pages_across_kinds_and_dismissals() {
     let big = vec![1u8; 1_500_000];
     let fx = fixture(&[
@@ -2545,7 +2680,7 @@ fn suggestions_list_pages_across_kinds_and_dismissals() {
     assert!(!p1.duplicates_checked);
     assert_eq!(
         p1.totals.iter().map(|t| t.count).collect::<Vec<_>>(),
-        [1, 2, 0, 0]
+        [1, 2, 0, 0, 0]
     );
     assert_eq!(p1.items[0].kind, SuggestionKind::Large);
     assert_eq!(p1.items[0].reason, "Large file (1.5 MB)");
